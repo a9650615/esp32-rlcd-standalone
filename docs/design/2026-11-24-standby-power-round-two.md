@@ -253,3 +253,98 @@ every figure below is a count or a share of time, not a current.
   render without leaving the LVGL object tree out of step with what is on the
   glass, which is the part with real risk: label-only updates target objects that
   a skipped render would not have built.
+
+## 9. Round three
+
+### 9.1 "Charging" on a board that is on battery
+
+Reported by the owner: on battery for hours, panel shows charging. Captured on the
+board: `battery charging=1 (level_high=1 slope=-13.1 mV/h ... falling=0 rising=0)` at
+4156 mV, the 120 mV charger offset taken off its percentage (91% shown, ~97% real),
+"Charging" on the Runtime row.
+
+Hypothesis confirmed. The rule was `rising || (level_high && !falling)`, with
+"falling" meaning a slope under -20 mV/hour, a threshold sized when the board
+drained at -40 mV/hour. Standby now drains a few mV/hour, so a full cell at
+4.15-4.19 V never fell by 20 and read as charging as long as it stayed above
+4.15 V. Section 5 of `2026-08-25-standby-power.md` describes this class; the standby
+work then did it again.
+
+There is no hardware signal. Checked against the Waveshare schematic
+(`ESP32-S3-RLCD-4.2-schematic.pdf`): the ETA6098 charger's STAT pin drives the CHG
+LED through a resistor and nothing else, VBUS is not sensed, and the only analogue
+input from the power path is BAT_ADC on GPIO4 (the GPIO list has no charge-detect or
+VBUS net). USB-Serial-JTAG can say whether a USB *host* is present, but not a wall
+adapter, and it does not survive light sleep, so it is not a signal for this.
+
+So the fix is the rule. `app_core::battery_is_charging()` is the one owner and
+says charging only on positive evidence: a fresh cable step (believed in both
+directions) or a slope above +60 mV/hour. A high level that has not fallen is not
+evidence. Deleted: `voltage_suggests_charging`, `voltage_is_falling`,
+`voltage_is_rising`, the 4150 mV and -20 mV/hour constants,
+`BatteryData::direction_known`, and the history trend's say in the icon and in the
+Runtime row. Stated cost: a charger holding a full cell flat reads "not charging",
+which is right (current tapered to nothing, LED off); the one stretch it
+under-reports is the CV taper.
+
+Verified on the board (0.1.54, cable out, 4149-4156 mV): `charging=0`, percent
+96-97% instead of 91%, and 19 minutes later with the slope fitted at -10 mV/hour:
+still `charging=0`.
+
+One loose end: the runtime estimator's `history:` line still reads `trend=1`
+(Charging, +2.4 %/h) on this board. Its fit walks back from the newest slot to the
+last charge, and the stored history contains the false-charging era, including the
+one-off 91% to 97% step this fix produced when the offset stopped being subtracted.
+It is decaying (3.43 to 2.39 to 2.37 %/h) as discharge slots accumulate, and the
+Runtime row shows "--" meanwhile rather than a stale "Charging". It should be
+checked again after a few hours; if it does not clear, the stored history from
+before this fix should be discarded.
+
+### 9.2 What is actually running when the board is "idle" (per-task stats)
+
+`CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y` (with trace facility and the stats
+formatting functions) is now a measuring option next to `CONFIG_PM_PROFILING`; the
+power line prints one line per task. Offline, 19 minutes:
+
+| | share of wall time |
+| --- | --- |
+| IDLE1 | 99.98% (core 1 ran nothing) |
+| IDLE0 | 97.4% |
+| LVGL | 1.71% (30 repaints in 363 s at about 240 ms of CPU each) |
+| battery_monitor | 0.87%, which is the profiling dump's own log lines in that task |
+| everything else | under 0.03% each |
+
+Tasks account for about 1.3% of two cores. The power-management table says 9.4% at
+CPU_MAX. The difference is wakeups, not work: 3.3 light-sleep exits a second, of
+which the LVGL task's 500 ms UI timer made 2.0 (62%), and each exit holds the CPU at
+full speed for about 22 ms. The earlier "24 core-1 wakeups a second" was the idle
+task leaving and entering sleep around those exits, not a core-1 task. Fixed
+as far as is safe without new hooks: the UI timer is now 1 s (halving the UI's
+share). The deadline-driven version, which would remove the rest, needs the tray and
+media registries to announce their own changes; it is the next step.
+
+### 9.3 Rendered-page cache and partial flush: not done
+
+Approved this round and deliberately not built. What stopped it is not effort but
+correctness, in a place this repository has been bitten before (a screen that is
+silently stale is the "family of silent staleness" in the standby doc):
+
+- A cache hit that skips the LVGL render leaves LVGL's object tree describing a
+  different page from what is on the glass. Any later invalidation (a tray blip,
+  a label update) would flush the stale tree over the cached frame. Making that
+  safe needs a "tree is stale" state that every `lv_*`-touching path checks and that
+  forces a full render, which is a change to most of `ui_app.cpp`'s timer callback.
+- "The page declares its inputs" is the right owner, but a hand-written inputs hash
+  per page mirrors what the renderer reads, and the first renderer change that
+  forgets to update its hash produces a stale panel with no error. A generic
+  alternative (hash what the renderer actually read) means rendering first, which
+  defeats the point. The inputs also include everything the tray draws, and battery
+  millivolts change every 30 s, so a coarse hash never hits.
+- Partial flush needs LVGL in direct or partial render mode and a flush that
+  respects the ST7305's 2x4-pixel block layout and its column windows; the current
+  port is full-frame by construction.
+
+What it would buy, measured: a repaint is about 240 ms of CPU (LVGL render and
+the 28 ms conversion), once per 12-14 s, which is the LVGL task's 1.7% of wall
+time above, and about 30% of the time the board is not asleep. That is worth doing
+carefully, with a physical check of the glass for every transition, and not blind.
