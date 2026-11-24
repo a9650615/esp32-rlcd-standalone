@@ -212,29 +212,11 @@ struct BatteryData {
   uint8_t percent = 0;
   bool overvoltage_warning = false;
   // True when recent voltage readings suggest external power is present -
-  // see voltage_suggests_charging() below. This board has no charge-detect
-  // line to read (Waveshare documents the CHG pin as an LED only; the
-  // charger IC's own STAT output, confirmed against the schematic, does not
-  // reach any ESP32-S3 GPIO either), so this is inferred from the one thing
-  // available: the terminal voltage a charger holds up near its CV setpoint
-  // regardless of the cell's actual state of charge. Deliberately separate
-  // from AppSnapshot::battery_runtime's PowerTrend::Charging (a slower,
-  // slope-based signal from a different task's history) rather than folded
-  // into it - see that field's own comment on why the two must not merge.
-  // A caller wanting the fuller picture reads both; this field alone
-  // answers "should the percentage be trusted right now".
+  // see battery_is_charging() below, which is the one rule: a charger is
+  // present only on positive evidence (a cable step, a rising voltage), never
+  // because the voltage is merely high. The one owner of the answer, with no
+  // second opinion from the history trend.
   bool charging = false;
-  // Whether `charging` above was decided from a measurement or from nothing.
-  //
-  // False only while the slope window has not yet spanned
-  // kChargingSlopeMinSpanSeconds - the first eleven minutes of a boot - where
-  // voltage_is_falling() and voltage_is_rising() are both false for want of
-  // data rather than because the cell is flat. Those two bools cannot tell
-  // those apart, and a renderer that treats "no data" as "not charging"
-  // silently outranks the only signal that does know: see
-  // ui::battery_is_charging(), which uses this to decide whether the
-  // two-hour trend still gets a say.
-  bool direction_known = false;
   // No RuntimeEstimate here on purpose - see AppSnapshot::battery_runtime
   // below for where it lives and why. This struct is republished wholesale
   // every ~30 s by the battery sampler; a field belonging to a different
@@ -330,138 +312,70 @@ constexpr int battery_open_circuit_millivolts(int millivolts,
 // any order - only the values are used - and `count` must be > 0.
 int smoothed_battery_millivolts(const int* recent_millivolts, int count);
 
-// Fast charging signal from voltage alone: evidence within the couple of
-// minutes it takes to collect `count` readings, not the hour
-// PowerTrend::Charging (history.hpp) needs to see a slope. A cell under any
-// real load does not sit at or above kChargingVoltageThresholdMillivolts
-// (~4.15 V - comfortably below a single-cell charger's ~4.20 V CV
-// regulation point, and above where a real load pulls a full cell down
-// within a few minutes of being unplugged), so every one of the caller's
-// last `count` raw readings landing up there - not just one - is treated as
-// evidence external power is present.
+// Whether the cell is being charged, decided from evidence that something is
+// pushing current in and from nothing else.
 //
-// Honest false positive, stated rather than hidden: a genuinely full cell,
-// unplugged moments ago, reads identically to one still charging for as
-// long as it takes a real load to pull it back down - typically a couple
-// of minutes, which is also roughly this function's own reaction time.
-// There is no hardware signal on this board to tell the two cases apart -
-// Waveshare documents the CHG pin as an LED only, and the charger IC's own
-// STAT output (confirmed against the schematic) does not reach any
-// ESP32-S3 GPIO either.
+// There is no hardware signal to read. The charger (ETA6098) drives its STAT
+// pin into the CHG LED and nowhere else, and VBUS is not sensed: confirmed again
+// against the Waveshare schematic (ESP32-S3-RLCD-4.2-schematic.pdf), where the
+// only analogue input from the power path is BAT_ADC on GPIO4. So this is
+// inferred from the one thing the ADC can see, and the rule is built around what
+// that inference can honestly claim.
 //
-// Takes raw (unsmoothed) readings deliberately, not
-// smoothed_battery_millivolts()'s output: smoothing lags a real voltage
-// step by close to its own window, which would slow down the one signal
-// this function exists to make fast.
-inline constexpr int kChargingVoltageThresholdMillivolts = 4150;
-bool voltage_suggests_charging(const int* recent_millivolts, int count);
+// Two kinds of evidence say "charging", and only two:
+//
+//  - A cable step: the terminal voltage jumps by tens of millivolts in one
+//    sample when a charger is attached or removed (62 mV measured on unplug),
+//    the only evidence that answers within a sample. While it is fresh it is
+//    believed in either direction.
+//  - A rising slope: nothing but a charger makes a cell gain voltage, and a cell
+//    charging below its CV setpoint gains it fast (100 mV/hour and up).
+//
+// Everything else is *not charging*, and in particular "the voltage is high
+// and has not fallen" is not evidence. That was the previous rule
+// (level >= 4150 mV and not falling), and it was calibrated against a board that
+// drained at 40 mV/hour. Standby now drains a few mV/hour, so a full cell on
+// battery at 4.15-4.19 V never fell by the 20 mV/hour the rule needed, and the
+// panel showed a charging icon, a 120 mV charger offset taken off its percentage,
+// and a "Charging" runtime for as long as the cell stayed above 4.15 V: observed
+// on the board for hours, on battery, with the slope reading -13 to +9 mV/hour.
+//
+// The cost of the new rule is stated, not hidden: a charger holding a full cell
+// at its CV setpoint is flat, so it reads "not charging". That is physically
+// right - at the end of the charge the current has tapered to nothing and the
+// charger's own LED is off - and the one stretch it under-reports is the CV
+// taper, when the cell is nearly but not fully full and the percentage is read
+// without the charger offset. A false "not charging" costs that; the old false
+// "charging" cost the whole of every standby.
+struct ChargingEvidence {
+  // A cable step seen within the hold window: +1 plugged in, -1 unplugged,
+  // 0 none (or expired).
+  int fresh_cable_step = 0;
+  // The fitted slope over the window, if it spans enough to be fitted at all.
+  bool slope_known = false;
+  float slope_mv_per_hour = 0.0f;
+};
+inline constexpr float kChargingRiseMillivoltsPerHour = 60.0f;
+bool battery_is_charging(const ChargingEvidence& evidence);
 
-// The other half of the charging signal, and the half that was missing.
+// The slope window: 133 samples five seconds apart. 133, not 132: the span of a
+// window is (count - 1) intervals, and 132 samples cover 655 s, five short of
+// the minimum, which once refused every full window and left the feature absent
+// while all of its code was present. The sampler asserts the relationship (see
+// kBatterySlopePeriodMs in app_main.cpp).
 //
-// voltage_suggests_charging() above cannot tell a charger at its CV setpoint
-// from a full cell that was unplugged, because at one instant they read the
-// same. Its own comment predicted the resulting false positive would clear
-// "typically a couple of minutes". Measured on this board, 69 samples over
-// 34.5 minutes with the cable out: 4214 mV -> 4196 mV, a slope of
-// -0.66 mV/min = -40 mV/hour. From a full 4210 mV that is an hour before the
-// reading crosses back under 4150 mV - not a couple of minutes, and long
-// enough that the panel shows a charging icon for an hour after unplugging.
-//
-// Direction is the discriminator. A charger holds the terminal voltage at CV
-// (slope ~0, or positive on a cell that is not yet full); nothing makes an
-// unplugged cell gain voltage. So charging is "high AND not falling", and
-// this is the "not falling" part.
-//
-// It is necessarily slow, and the full window is the minimum rather than a
-// nicety. Single readings carry about +/-10 mV of ADC noise against a
-// 0.66 mV/min signal, so a short window is movement smaller than its own
-// noise floor - a host test over the real measured series confirms the fit
-// correctly declines to call ten minutes of it.
-//
-// Sizing this is not "more samples is better". The standard error of a
-// least-squares slope goes as sigma * sqrt(dt) / span^1.5, so the *span*
-// dominates and the sample interval barely matters:
-//
-//   40 samples at 30 s = 20 min span -> SE about 16 mV/hour
-//  132 samples at  5 s = 11 min span -> SE about 16 mV/hour
-//
-// Six times the samples buys a span 6^(1/3) = 1.8x shorter, not 6x. The
-// window below takes that trade because eleven minutes of a wrong charging
-// icon is better than twenty, and 528 bytes is cheap - but it is worth
-// writing down that the first estimate of this was "about eight minutes",
-// from assuming sample count drove the precision. It does not.
-//
-// The boundary sits at -20 mV/hour: between a charger's ~0 and a real
-// discharge's measured -40, and far enough from zero not to be noise given
-// the SE above.
-//
-// There is no fast version of this on hardware with no charge-detect line.
-// A slow signal that is right beats the fast one that was wrong for an hour.
-//
-// `ordered_millivolts` must be oldest-first with even spacing - unlike
-// smoothed_battery_millivolts(), which only uses the values, a slope needs
-// the order.
-//
-// The refusal threshold is a minimum *span*, not a minimum count, for the
-// same reason the sizing arithmetic above is about span: forty samples thirty
-// seconds apart and a hundred and thirty-two five seconds apart carry the same
-// information, and a rule written in samples would accept one and reject the
-// other. Returns false below it, because "unknown" must not read as "falling"
-// - that would suppress the charging icon for the first eleven minutes after
-// every boot spent on a charger.
-// 133, not 132. The span of a window is (count - 1) intervals, not count:
-// 132 samples 5 s apart cover 655 s, five short of the minimum below, so a
-// full window was refused and voltage_is_falling() could never fire on
-// hardware at all - which left charging = level_high && !falling reading as
-// plain level_high, the exact false positive that whole function was added to
-// kill. The sampler asserts the relationship rather than restating the
-// arithmetic; see kBatterySlopePeriodMs in app_main.cpp.
+// The refusal threshold is a minimum *span*, not a count: the standard error of a
+// least-squares slope goes as sigma * sqrt(dt) / span^1.5, so 40 samples 30 s
+// apart and 132 samples 5 s apart carry the same information (about 16 mV/hour
+// of noise on +/-10 mV readings). Eleven minutes is the shortest span that
+// clears the 60 mV/hour bar by nearly four sigma. Below it the answer is
+// "unknown", which is not the same as "flat".
 inline constexpr int kChargingSlopeWindow = 133;          // sampler's buffer
 inline constexpr int kChargingSlopeMinSpanSeconds = 660;  // 11 minutes
-inline constexpr float kDischargeSlopeMillivoltsPerHour = -20.0f;
-bool voltage_is_falling(const int* ordered_millivolts, int count,
-                        int seconds_per_sample);
 
-// The same fit read the other way, and the answer to the question
-// voltage_suggests_charging() cannot reach: is a cell that is nowhere near
-// full being charged right now.
-//
-// That function fires only at or above 4150 mV, within about 50 mV of a full
-// cell. A cell at half charge sits around 3.85 V on the charger, so for the
-// entire hours-long climb from empty to nearly full - the whole span where
-// someone actually wants to know a charger is attached - the level rule reads
-// exactly like a cell on nothing. Direction is what separates them: nothing
-// makes an unplugged cell gain voltage, and a charging one gains it fast.
-//
-// Sizing, against the same measured series that sized the falling threshold
-// (-0.66 mV/min unplugged, +/-10 mV of ADC noise per reading, so a standard
-// error near 16 mV/hour over the 11-minute minimum span):
-//
-//   this board discharging, measured        -40 mV/hour
-//   noise alone, 1 sigma                    +/-16 mV/hour
-//   kChargingRiseMillivoltsPerHour           +60 mV/hour  <- the bar
-//   a cell charging below its CV setpoint   +100 mV/hour and up
-//
-// The bar sits at nearly four sigma of noise and still well under the
-// slowest part of a real charge - the plateau between 3.7 V and 3.9 V, which
-// is where a charging cell spends most of its time and moves slowest. It is
-// deliberately three times further from zero than the falling threshold:
-// falling is a confirmation that only ever suppresses an icon the level rule
-// already raised, while this raises one on its own, and the failure it has to
-// survive is a big load dropping off (the panel or the radio going idle),
-// which lets the terminal voltage rebound and fits as a positive slope.
-//
-// Same span rule and same refusal below it as voltage_is_falling(): "unknown"
-// must not read as "rising" either.
-inline constexpr float kChargingRiseMillivoltsPerHour = 60.0f;
-bool voltage_is_rising(const int* ordered_millivolts, int count,
-                       int seconds_per_sample);
-
-// The least-squares fit both of the above read, in millivolts per hour.
-// Exposed because they are two thresholds on one number and a caller (or a
-// test) reading that number directly is clearer than inferring it from two
-// bools. Returns false, leaving `out` untouched, when the window spans less
-// than kChargingSlopeMinSpanSeconds - the same refusal, in the same place.
+// The least-squares fit, in millivolts per hour. `ordered_millivolts` must be
+// oldest-first with even spacing. Returns false, leaving `out` untouched, when
+// the window spans less than kChargingSlopeMinSpanSeconds.
 bool battery_voltage_slope(const int* ordered_millivolts, int count,
                            int seconds_per_sample, float* out);
 

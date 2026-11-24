@@ -628,14 +628,11 @@ static_assert((app_core::kChargingSlopeWindow - 1) *
                   app_core::kChargingSlopeMinSpanSeconds,
               "a full slope window must span kChargingSlopeMinSpanSeconds");
 
-// Both smoothing (item 3: consecutive 30 s samples moved 4078/4050/4069 mV on
-// real hardware) and the fast charging signal (item 1: a sustained high
-// reading, not a single one) read from the same short rolling window of raw
-// millivolts - see app_core::smoothed_battery_millivolts() and
-// app_core::voltage_suggests_charging(). 4 samples is 2 minutes at this
-// task's cadence: long enough to tell noise from a real reading, short
-// enough that a charger being plugged in is still noticed in a couple of
-// minutes rather than the hour PowerTrend::Charging needs.
+// Smoothing (consecutive 30 s samples moved 4078/4050/4069 mV on real
+// hardware) reads a short rolling window of raw millivolts - see
+// app_core::smoothed_battery_millivolts(). 4 samples is 2 minutes at this task's
+// cadence: long enough to tell noise from a real reading, short enough that the
+// displayed percent tracks the cell.
 constexpr int kBatteryRecentWindow = 4;
 int g_battery_recent_mv[kBatteryRecentWindow] = {};
 int g_battery_recent_count = 0;
@@ -647,7 +644,7 @@ int g_battery_recent_count = 0;
 // of them is wrong.
 //
 // Oldest-first and shifted rather than circular, because a slope needs the
-// order - see app_core::voltage_is_falling(). Shifting 132 ints once every
+// order - see app_core::battery_voltage_slope(). Shifting 132 ints once every
 // 5 seconds is about 500 bytes of memmove per tick, which is nothing against
 // the ADC read that produced the sample.
 int g_battery_slope_mv[app_core::kChargingSlopeWindow] = {};
@@ -858,12 +855,12 @@ void log_pm_profile() {
         g_battery_recent_next = (g_battery_recent_next + 1) % kBatteryRecentWindow;
         if (g_battery_recent_count < kBatteryRecentWindow) ++g_battery_recent_count;
 
-        // Three ways to know, in order of how fast they can say it.
-        //
-        // The cable step is the only one that answers within a sample, and
-        // while its hold lasts it outranks the rest - it saw the event
-        // itself, where they are still inferring one from a window that is
-        // half pre-event.
+        // Charging is decided by app_core::battery_is_charging() from positive
+        // evidence only - a fresh cable step, or a rising slope - and from
+        // nothing else; see its comment for why "high and not falling" is not
+        // evidence and what that costs. The cable step is the only one that
+        // answers within a sample, and while its hold lasts it outranks the
+        // slope, which is still half pre-event.
         //
         // level_high && !falling is the cell parked at the charger's CV
         // setpoint: the level rules out a cell that is simply discharged, the
@@ -887,8 +884,8 @@ void log_pm_profile() {
         // are what let a window that could never be fitted look exactly like
         // a cell that was not moving, for weeks.
         const int slope_seconds = static_cast<int>(kBatterySlopePeriodMs / 1000);
-        float slope_mv_per_hour = 0.0f;
-        const bool direction_known = app_core::battery_voltage_slope(
+        app_core::ChargingEvidence evidence;
+        evidence.slope_known = app_core::battery_voltage_slope(
             g_battery_slope_mv, g_battery_slope_count, slope_seconds,
             &slope_mv_per_hour);
         const bool falling =
@@ -910,12 +907,12 @@ void log_pm_profile() {
         // "not high", and "climbing from half charge" are different states,
         // and the first two produce the same icon.
         ESP_LOGI(kTag,
-                 "battery charging=%d (level_high=%d slope=%.1f mV/h known=%d "
-                 "falling=%d rising=%d, cable hold %d, %d of %d slope samples)",
-                 static_cast<int>(battery.charging), static_cast<int>(level_high),
-                 static_cast<double>(slope_mv_per_hour),
-                 static_cast<int>(direction_known), static_cast<int>(falling),
-                 static_cast<int>(rising), g_cable_hold_ticks,
+                 "battery charging=%d (slope=%.1f mV/h known=%d, cable step "
+                 "%+d hold %d, %d of %d slope samples)",
+                 static_cast<int>(battery.charging),
+                 static_cast<double>(evidence.slope_mv_per_hour),
+                 static_cast<int>(evidence.slope_known),
+                 evidence.fresh_cable_step, g_cable_hold_ticks,
                  g_battery_slope_count, app_core::kChargingSlopeWindow);
         const int smoothed_mv = app_core::smoothed_battery_millivolts(
             g_battery_recent_mv, g_battery_recent_count);

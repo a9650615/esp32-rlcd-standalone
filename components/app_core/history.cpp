@@ -27,9 +27,9 @@ RuntimeEstimate estimate_runtime(const HistorySample* samples,
   // the direction first from the last few samples. Guessing needs a
   // tie-break for a flat cell and gets it wrong exactly when the readings are
   // quietest; running the same loop twice costs nothing and has no such case.
-  // Both matter: a board that booted onto a charger has nothing but the rising
-  // run, and it is the only thing that can tell the panel so for the first
-  // eleven minutes (see ui::battery_is_charging).
+  // Both matter for the runtime figure: a board that booted onto a charger has
+  // nothing but the rising run. (It no longer decides the charging icon - see
+  // ui::battery_is_charging, which has one owner, the voltage sampler.)
   //
   // The margin is what keeps quantisation from ending a run early: percent
   // has one-point resolution and the ADC noise under it is worth a point or

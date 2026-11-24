@@ -156,45 +156,6 @@ HOST_TEST(smoothed_battery_millivolts_is_order_independent) {
             app_core::smoothed_battery_millivolts(shuffled, 3));
 }
 
-HOST_TEST(voltage_suggests_charging_requires_every_recent_reading_above_threshold) {
-  // All at or above kChargingVoltageThresholdMillivolts (4150): sustained.
-  const int all_high[] = {4180, 4190, 4200, 4150};
-  EXPECT_TRUE(app_core::voltage_suggests_charging(all_high, 4));
-
-  // Exactly one below threshold - even briefly dropping below is not
-  // "sustained", the whole point of requiring every recent reading.
-  const int one_low[] = {4180, 4190, 4149, 4200};
-  EXPECT_TRUE(!app_core::voltage_suggests_charging(one_low, 4));
-
-  // A single high reading (count == 1) is enough evidence for this
-  // function - the "not a single sample" caution in its own comment is
-  // about the false-positive case, not about needing count > 1 to fire.
-  const int single[] = {4150};
-  EXPECT_TRUE(app_core::voltage_suggests_charging(single, 1));
-
-  // Normal discharging voltages, nowhere near the threshold.
-  const int discharging[] = {3820, 3800, 3790};
-  EXPECT_TRUE(!app_core::voltage_suggests_charging(discharging, 3));
-}
-
-HOST_TEST(voltage_suggests_charging_handles_the_exact_threshold_and_empty_input) {
-  const int exactly_at[] = {app_core::kChargingVoltageThresholdMillivolts};
-  EXPECT_TRUE(app_core::voltage_suggests_charging(exactly_at, 1));
-  const int one_below[] = {app_core::kChargingVoltageThresholdMillivolts - 1};
-  EXPECT_TRUE(!app_core::voltage_suggests_charging(one_below, 1));
-  EXPECT_TRUE(!app_core::voltage_suggests_charging(nullptr, 0));
-  EXPECT_TRUE(!app_core::voltage_suggests_charging(exactly_at, 0));
-}
-
-HOST_TEST(voltage_suggests_charging_honest_false_positive_a_full_cell_just_unplugged) {
-  // The exact case the function's own comment names: a genuinely full cell,
-  // disconnected moments ago, reads identically to one still charging.
-  // Documented behaviour, not a bug - this test exists so a future change
-  // that "fixes" it without a real signal to base the fix on gets noticed.
-  const int full_cell_off_charger[] = {4180, 4170, 4160};
-  EXPECT_TRUE(app_core::voltage_suggests_charging(full_cell_off_charger, 3));
-}
-
 // Locks down the ownership split app_snapshot.hpp documents on
 // AppSnapshot::battery_runtime: wifi_provision's set_battery() (every ~30 s,
 // a different task than the ~5 min history/runtime estimator) does exactly
@@ -236,9 +197,7 @@ HOST_TEST(publishing_a_battery_reading_does_not_erase_a_runtime_estimate) {
 }
 
 // The 69 readings measured on hardware over 34.5 minutes with the USB cable
-// out, oldest first, 30 s apart. Slope is -0.66 mV/min = -40 mV/hour, and the
-// whole series sits above kChargingVoltageThresholdMillivolts - which is
-// exactly the case that showed a charging icon for an hour after unplugging.
+// out, oldest first, 30 s apart: -0.66 mV/min = -40 mV/hour.
 constexpr int kMeasuredDischarge[] = {
     4214, 4211, 4208, 4199, 4205, 4208, 4199, 4202, 4193, 4202, 4205, 4217,
     4205, 4211, 4208, 4208, 4214, 4202, 4205, 4211, 4208, 4199, 4211, 4205,
@@ -249,160 +208,138 @@ constexpr int kMeasuredDischarge[] = {
 constexpr int kMeasuredCount =
     static_cast<int>(sizeof(kMeasuredDischarge) / sizeof(int));
 
-HOST_TEST(voltage_is_falling_recognises_the_measured_discharge) {
-  // The whole real series: 69 samples 30 s apart is a 34-minute span, well
-  // past kChargingSlopeMinSpanSeconds. This is the case the fix exists for.
-  EXPECT_TRUE(app_core::voltage_is_falling(kMeasuredDischarge, kMeasuredCount, 30));
+namespace {
+using app_core::ChargingEvidence;
 
-  // And the level alone does not, which is the whole point: every reading in
-  // that series is above the charging threshold, so the old signal calls it
-  // charging for the entire 34 minutes.
-  EXPECT_TRUE(
-      app_core::voltage_suggests_charging(kMeasuredDischarge, kMeasuredCount));
+ChargingEvidence from_window(const int* window, int count, int seconds) {
+  ChargingEvidence evidence;
+  evidence.slope_known = app_core::battery_voltage_slope(
+      window, count, seconds, &evidence.slope_mv_per_hour);
+  return evidence;
+}
+}  // namespace
+
+// --- the slope itself ------------------------------------------------------
+
+HOST_TEST(the_slope_recognises_the_measured_discharge) {
+  float slope = 0.0f;
+  EXPECT_TRUE(app_core::battery_voltage_slope(kMeasuredDischarge,
+                                              kMeasuredCount, 30, &slope));
+  EXPECT_TRUE(slope < -30.0f && slope > -50.0f);
 }
 
 HOST_TEST(a_full_slope_window_at_the_samplers_cadence_is_measurable) {
   // The regression test for a five-second off-by-one. The window and the
   // minimum span are two constants that have to agree, and they disagreed:
   // 132 samples 5 s apart span 655 s against a 660 s minimum, so a full
-  // window was refused and both direction signals were permanently false.
-  // Nothing failed visibly - the CV test below passed on the refusal instead
-  // of on the fit - so this asserts the span itself, in the units the
-  // sampler feeds.
+  // window was refused. Nothing failed visibly, so this asserts the span itself,
+  // in the units the sampler feeds.
   EXPECT_TRUE((app_core::kChargingSlopeWindow - 1) * 5 >=
               app_core::kChargingSlopeMinSpanSeconds);
-
-  // And that a real discharge over exactly that window is called: 132
-  // intervals of -1.7 mV each is the -20 mV/hour boundary crossed with room
-  // to spare, and it must not be refused for span.
   int falling[app_core::kChargingSlopeWindow];
   for (int i = 0; i < app_core::kChargingSlopeWindow; ++i) {
     falling[i] = 4205 - i / 3;
   }
-  EXPECT_TRUE(
-      app_core::voltage_is_falling(falling, app_core::kChargingSlopeWindow, 5));
-}
-
-HOST_TEST(voltage_is_falling_says_no_to_a_charger_holding_cv) {
-  // A charger at its CV setpoint holds the terminal voltage, so the only
-  // movement is ADC noise. Same +/-10 mV seen on hardware, no trend. Sized
-  // and spaced the way the sampler actually feeds it: 132 samples, 5 s apart.
-  int held[app_core::kChargingSlopeWindow];
-  for (int i = 0; i < app_core::kChargingSlopeWindow; ++i) {
-    held[i] = 4205 + ((i % 3) - 1) * 9;
-  }
-  EXPECT_TRUE(
-      !app_core::voltage_is_falling(held, app_core::kChargingSlopeWindow, 5));
+  float slope = 0.0f;
+  EXPECT_TRUE(app_core::battery_voltage_slope(
+      falling, app_core::kChargingSlopeWindow, 5, &slope));
+  EXPECT_TRUE(slope < 0.0f);
 }
 
 HOST_TEST(the_rule_is_span_not_sample_count) {
-  // The same forty real samples, read two ways. Fitted slopes, computed from
-  // this array:
-  //
-  //   40 samples at 30 s -> 1170 s span, -44.7 mV/hour -> falling
-  //   40 samples at  5 s ->  195 s span, six times steeper per hour, refused
-  //
-  // The second is refused by the span guard even though its per-hour slope is
-  // larger, which is the point: a rule written in sample count would have
-  // accepted it. Precision comes from how long you watched, not how often you
-  // looked.
+  // The same forty real samples read two ways: 1170 s apart-spanned at 30 s is
+  // fitted; at 5 s it spans 195 s and is refused, even though its per-hour slope
+  // would be larger. Precision comes from how long you watched, not how often.
   const int* window = kMeasuredDischarge + (kMeasuredCount - 40);
-  EXPECT_TRUE(app_core::voltage_is_falling(window, 40, 30));
-  EXPECT_TRUE(!app_core::voltage_is_falling(window, 40, 5));
+  float slope = 0.0f;
+  EXPECT_TRUE(app_core::battery_voltage_slope(window, 40, 30, &slope));
+  EXPECT_TRUE(!app_core::battery_voltage_slope(window, 40, 5, &slope));
 }
 
-HOST_TEST(ten_minutes_of_the_real_series_is_not_enough_to_call_it) {
-  // Why eleven minutes is a measurement and not a preference.
-  //
-  // Twenty samples spaced 40 s apart clears the span guard at 760 s, so the
-  // guard is not what answers here - the fit is. Ten minutes of this genuine
-  // discharge fits to -6.4 mV/hour, well inside the -20 boundary, because
-  // -0.66 mV/min over that span is 6.6 mV of movement buried in +/-10 mV of
-  // per-reading noise. The same series over 34 minutes fits to -40.7.
-  //
-  // If a future change shortens kChargingSlopeMinSpanSeconds, this is the test
-  // that should stop it.
-  EXPECT_TRUE(!app_core::voltage_is_falling(
-      kMeasuredDischarge + (kMeasuredCount - 20), 20, 40));
+HOST_TEST(the_slope_guards_its_arguments) {
+  float slope = 0.0f;
+  EXPECT_TRUE(!app_core::battery_voltage_slope(nullptr, 40, 30, &slope));
+  EXPECT_TRUE(!app_core::battery_voltage_slope(kMeasuredDischarge, 40, 0, &slope));
+  EXPECT_TRUE(!app_core::battery_voltage_slope(kMeasuredDischarge, 40, 30, nullptr));
+  EXPECT_TRUE(!app_core::battery_voltage_slope(kMeasuredDischarge, 1, 30, &slope));
 }
 
-HOST_TEST(voltage_is_falling_guards_its_arguments) {
-  EXPECT_TRUE(!app_core::voltage_is_falling(nullptr, 40, 30));
-  EXPECT_TRUE(!app_core::voltage_is_falling(kMeasuredDischarge, 40, 0));
-}
-
-// --- voltage_is_rising ----------------------------------------------------
+// --- the charging rule ------------------------------------------------------
 //
-// The half neither of the two above can answer: a cell nowhere near full,
-// with a charger attached. Everything up here reads 4180-4217 mV; a cell at
-// half charge on a charger reads 3850, and the level rule is blind to it.
+// Positive evidence only. The failure these exist for was observed on the board,
+// on battery: a full cell at 4150-4190 mV with a slope of -13 to +9 mV/hour read
+// as charging for hours, because the old rule called "high and not falling"
+// charging and standby no longer drains fast enough to fall.
 
-HOST_TEST(voltage_is_rising_sees_a_charger_below_the_level_threshold) {
-  // A cell climbing through the plateau at +120 mV/hour - the slowest part of
-  // a real charge - sampled the way the sampler feeds it: 132 samples, 5 s
-  // apart, 11 minutes, so about 22 mV of movement. Noise is the same +/-9 mV
-  // the measured series carries.
-  int climbing[app_core::kChargingSlopeWindow];
-  for (int i = 0; i < app_core::kChargingSlopeWindow; ++i) {
-    const double minutes = i * 5.0 / 60.0;
-    climbing[i] = 3850 + static_cast<int>(minutes * 2.0) + ((i % 3) - 1) * 9;
+HOST_TEST(a_full_cell_on_battery_with_a_tiny_drain_is_not_charging) {
+  // The board's own capture, 0.1.51 and 0.1.53: level 4156 mV, slope between
+  // -13 and +9 mV/hour. None of it is evidence of a charger.
+  const float observed[] = {-13.8f, -19.0f, -13.1f, -12.9f, -4.8f, -5.9f, -1.3f,
+                            -4.6f,  -6.6f,  -5.2f,  -0.9f,  -8.7f, -3.8f, -3.1f,
+                            -5.0f,  -3.0f,  0.9f,   9.3f};
+  for (const float slope : observed) {
+    ChargingEvidence evidence;
+    evidence.slope_known = true;
+    evidence.slope_mv_per_hour = slope;
+    EXPECT_TRUE(!app_core::battery_is_charging(evidence));
   }
-  EXPECT_TRUE(
-      app_core::voltage_is_rising(climbing, app_core::kChargingSlopeWindow, 5));
-  // Which is the whole reason this exists: the level rule calls this
-  // discharging for the entire climb.
-  EXPECT_TRUE(!app_core::voltage_suggests_charging(
-      climbing, app_core::kChargingSlopeWindow));
-  EXPECT_TRUE(
-      !app_core::voltage_is_falling(climbing, app_core::kChargingSlopeWindow, 5));
 }
 
-HOST_TEST(voltage_is_rising_says_no_to_the_measured_discharge_and_to_noise) {
-  // The real 34-minute discharge must never read as rising.
-  EXPECT_TRUE(
-      !app_core::voltage_is_rising(kMeasuredDischarge, kMeasuredCount, 30));
+HOST_TEST(a_real_standby_drain_and_the_old_measured_discharge_are_not_charging) {
+  EXPECT_TRUE(!app_core::battery_is_charging(
+      from_window(kMeasuredDischarge, kMeasuredCount, 30)));
+}
 
-  // Nor may noise alone. Same +/-9 mV, no trend: the bar sits at nearly four
-  // sigma of the noise floor precisely so this cannot flip the icon.
+HOST_TEST(a_charger_holding_a_full_cell_flat_reads_not_charging_by_design) {
+  // At its CV setpoint with the current tapered to nothing, which is also when
+  // the charger's own LED goes off. Flat is "full", not "charging".
   int held[app_core::kChargingSlopeWindow];
   for (int i = 0; i < app_core::kChargingSlopeWindow; ++i) {
-    held[i] = 3850 + ((i % 3) - 1) * 9;
+    held[i] = 4195 + ((i % 3) - 1) * 9;
   }
-  EXPECT_TRUE(
-      !app_core::voltage_is_rising(held, app_core::kChargingSlopeWindow, 5));
+  EXPECT_TRUE(!app_core::battery_is_charging(
+      from_window(held, app_core::kChargingSlopeWindow, 5)));
 }
 
-HOST_TEST(voltage_is_rising_refuses_a_span_it_cannot_measure) {
-  // Same span rule as falling, and the same reason: "unknown" must not read
-  // as "rising" either, or every boot spent on a charger would raise the icon
-  // from noise before the window has filled.
-  int climbing[40];
-  for (int i = 0; i < 40; ++i) climbing[i] = 3850 + i;
-  EXPECT_TRUE(!app_core::voltage_is_rising(climbing, 40, 5));  // 195 s span
-  EXPECT_TRUE(app_core::voltage_is_rising(climbing, 40, 30));  // 1170 s span
-  EXPECT_TRUE(!app_core::voltage_is_rising(nullptr, 40, 30));
-  EXPECT_TRUE(!app_core::voltage_is_rising(climbing, 40, 0));
+HOST_TEST(a_climbing_cell_is_charging_at_any_state_of_charge) {
+  // A cell at half charge on a charger: 3.85 V climbing 120 mV/hour. The level
+  // never mattered; the direction does.
+  int climbing[app_core::kChargingSlopeWindow];
+  for (int i = 0; i < app_core::kChargingSlopeWindow; ++i) {
+    climbing[i] = 3850 + (i * 120) / 720;  // 120 mV/hour at 5 s per sample
+  }
+  EXPECT_TRUE(app_core::battery_is_charging(
+      from_window(climbing, app_core::kChargingSlopeWindow, 5)));
 }
 
-HOST_TEST(the_two_thresholds_are_one_fit_read_two_ways) {
-  // battery_voltage_slope() is what both read, and the boundaries have to
-  // straddle zero with a dead band in between - a cell cannot be rising and
-  // falling at once, and a flat one must be neither.
-  EXPECT_TRUE(app_core::kDischargeSlopeMillivoltsPerHour < 0.0f);
-  EXPECT_TRUE(app_core::kChargingRiseMillivoltsPerHour > 0.0f);
+HOST_TEST(an_unknown_slope_is_not_evidence_either_way) {
+  ChargingEvidence evidence;  // the first eleven minutes of a boot
+  EXPECT_TRUE(!app_core::battery_is_charging(evidence));
+  evidence.slope_mv_per_hour = 500.0f;  // a number nobody measured
+  EXPECT_TRUE(!app_core::battery_is_charging(evidence));
+}
 
-  float per_hour = 0.0f;
-  EXPECT_TRUE(app_core::battery_voltage_slope(kMeasuredDischarge,
-                                              kMeasuredCount, 30, &per_hour));
-  // The measured -40 mV/hour, from the series the thresholds were sized on.
-  EXPECT_TRUE(per_hour < -30.0f && per_hour > -50.0f);
+HOST_TEST(the_slope_threshold_is_a_clean_boundary_well_clear_of_noise) {
+  ChargingEvidence evidence;
+  evidence.slope_known = true;
+  evidence.slope_mv_per_hour = app_core::kChargingRiseMillivoltsPerHour;
+  EXPECT_TRUE(!app_core::battery_is_charging(evidence));  // strictly above
+  evidence.slope_mv_per_hour = app_core::kChargingRiseMillivoltsPerHour + 1.0f;
+  EXPECT_TRUE(app_core::battery_is_charging(evidence));
+  // Noise alone (one sigma is about 16 mV/hour) must stay under it by a margin.
+  EXPECT_TRUE(app_core::kChargingRiseMillivoltsPerHour > 3 * 16.0f);
+}
 
-  // Refused spans leave the caller's value alone rather than reporting zero,
-  // which would read as a flat cell.
-  float untouched = 12345.0f;
-  EXPECT_TRUE(!app_core::battery_voltage_slope(kMeasuredDischarge, 20, 5,
-                                               &untouched));
-  EXPECT_EQ(untouched, 12345.0f);
-  EXPECT_TRUE(!app_core::battery_voltage_slope(kMeasuredDischarge,
-                                               kMeasuredCount, 30, nullptr));
+HOST_TEST(a_fresh_cable_step_outranks_the_slope_in_both_directions) {
+  ChargingEvidence evidence;
+  evidence.slope_known = true;
+  evidence.slope_mv_per_hour = -40.0f;
+  evidence.fresh_cable_step = +1;  // just plugged in; the window is pre-event
+  EXPECT_TRUE(app_core::battery_is_charging(evidence));
+  evidence.slope_mv_per_hour = +200.0f;  // still climbing from before
+  evidence.fresh_cable_step = -1;        // just unplugged
+  EXPECT_TRUE(!app_core::battery_is_charging(evidence));
+  // And once the hold has expired the slope decides again.
+  evidence.fresh_cable_step = 0;
+  EXPECT_TRUE(app_core::battery_is_charging(evidence));
 }

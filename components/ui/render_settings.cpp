@@ -33,7 +33,7 @@ std::string row_value(SettingsItem item, const app_core::BatteryData& battery,
       // needs the best part of an hour of five-minute slots to turn around,
       // and a runtime printed in that gap is the number someone plans their
       // afternoon around while the cell is in fact filling.
-      if (battery_is_charging(battery, runtime.trend)) {
+      if (battery_is_charging(battery)) {
         return text(Text::StatusCharging);
       }
       // Every branch that is not a measured projection says so rather than
@@ -41,8 +41,11 @@ std::string row_value(SettingsItem item, const app_core::BatteryData& battery,
       // believed and planned around, so the only case that produces one is
       // the one where the discharge was actually observed.
       switch (runtime.trend) {
+        // The history fit saw a charge. Whether one is happening now is the
+        // voltage sampler's to say, and it just said no (above), so this is a
+        // stale opinion and the row has no runtime to offer.
         case app_core::PowerTrend::Charging:
-          return text(Text::StatusCharging);
+          return "--";
         case app_core::PowerTrend::Unknown:
           return text(Text::StatusCollecting);
         case app_core::PowerTrend::Steady:

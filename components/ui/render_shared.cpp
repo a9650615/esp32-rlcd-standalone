@@ -427,7 +427,7 @@ void render_tray(lv_obj_t* parent, const app_core::AppSnapshot& snapshot,
   // shows how full it is - see battery_icon()'s own comment.
   const BatteryIconParts battery = battery_icon(
       parent, cells.battery, snapshot.battery.percent, snapshot.battery.valid,
-      battery_is_charging(snapshot.battery, snapshot.battery_runtime.trend));
+      battery_is_charging(snapshot.battery));
   TrayIndicatorIcon indicator_icons[app_core::kMaxTrayIndicators]{};
   for (int i = 0; i < app_core::kMaxTrayIndicators; ++i) {
     // Only drawn when system_tray_layout() actually gave this slot room -
@@ -660,7 +660,7 @@ bool update_visible_fields(UiContext& context,
   set_battery_icon_level(
       context.battery_icon_parts, snapshot.battery.percent,
       snapshot.battery.valid,
-      battery_is_charging(snapshot.battery, snapshot.battery_runtime.trend));
+      battery_is_charging(snapshot.battery));
   set_setup_status_if_changed(context.setup_status_label,
                               setup_status_text(snapshot.setup.status),
                               snapshot.setup.error);

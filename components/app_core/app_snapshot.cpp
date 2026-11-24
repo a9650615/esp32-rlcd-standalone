@@ -251,14 +251,6 @@ int smoothed_battery_millivolts(const int* recent_millivolts, int count) {
   return static_cast<int>(sum / count);
 }
 
-bool voltage_suggests_charging(const int* recent_millivolts, int count) {
-  if (recent_millivolts == nullptr || count <= 0) return false;
-  for (int i = 0; i < count; ++i) {
-    if (recent_millivolts[i] < kChargingVoltageThresholdMillivolts) return false;
-  }
-  return true;
-}
-
 bool battery_voltage_slope(const int* ordered_millivolts, int count,
                            int seconds_per_sample, float* out) {
   if (out == nullptr) return false;
@@ -289,24 +281,12 @@ bool battery_voltage_slope(const int* ordered_millivolts, int count,
   return true;
 }
 
-bool voltage_is_falling(const int* ordered_millivolts, int count,
-                        int seconds_per_sample) {
-  float per_hour = 0.0f;
-  if (!battery_voltage_slope(ordered_millivolts, count, seconds_per_sample,
-                             &per_hour)) {
-    return false;
-  }
-  return per_hour < kDischargeSlopeMillivoltsPerHour;
-}
-
-bool voltage_is_rising(const int* ordered_millivolts, int count,
-                       int seconds_per_sample) {
-  float per_hour = 0.0f;
-  if (!battery_voltage_slope(ordered_millivolts, count, seconds_per_sample,
-                             &per_hour)) {
-    return false;
-  }
-  return per_hour > kChargingRiseMillivoltsPerHour;
+bool battery_is_charging(const ChargingEvidence& evidence) {
+  // A fresh cable step outranks the slope: it saw the event itself, where the
+  // window is still half pre-event.
+  if (evidence.fresh_cable_step != 0) return evidence.fresh_cable_step > 0;
+  return evidence.slope_known &&
+         evidence.slope_mv_per_hour > kChargingRiseMillivoltsPerHour;
 }
 
 bool battery_overvoltage_warning(int millivolts) {
