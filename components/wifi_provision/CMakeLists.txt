@@ -7,6 +7,8 @@ idf_component_register(
         "dns_server.c"
     INCLUDE_DIRS
         "include"
+    REQUIRES
+        connectivity
     PRIV_REQUIRES
         app_core
         wifi_config

@@ -1,4 +1,5 @@
 #include "ota_pull.hpp"
+#include "connectivity.hpp"
 
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
@@ -218,6 +219,13 @@ void pull_task(void* argument) {
   // Owns the copy the caller handed over, so the URL cannot go out of scope
   // while the download is still running.
   std::unique_ptr<std::string> url(static_cast<std::string*>(argument));
+  // Started by a person, possibly long after the last scheduled window closed:
+  // bring the link up before the download needs it, and let go of it when it
+  // is over - a Session takes the same hold once the image starts arriving.
+  hold_link();
+  if (!connectivity::wait_online(30'000)) {
+    ESP_LOGW(kTag, "no network for the pull");
+  }
   const PullResult result = pull_from_url(*url);
   if (result == PullResult::Armed) {
     ESP_LOGW(kTag, "pulled firmware armed; restarting");
@@ -226,6 +234,7 @@ void pull_task(void* argument) {
   // pull_from_url already put the reason on the panel. Nothing to reboot for;
   // the running image is untouched and the carousel simply carries on.
   ESP_LOGE(kTag, "firmware pull failed: %s", pull_result_message(result));
+  release_link();
   xSemaphoreGive(g_pull_busy);
   vTaskDelete(nullptr);
 }

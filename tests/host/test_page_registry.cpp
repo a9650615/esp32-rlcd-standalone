@@ -316,9 +316,22 @@ HOST_TEST(auto_rotation_weekend_signal_requires_a_real_synced_clock) {
   AppSnapshot snapshot = make_mock_snapshot(DemoScenario::TaiwanSession);
   snapshot.taiwan_market.valid = true;
   snapshot.clock.date = "Sat, 15 Aug 2026";
-  snapshot.clock.source = "RTC fallback";
+  snapshot.clock.source = "BUILD";
   EXPECT_TRUE(
       app_core::page_relevant_for_auto_rotation(PageKey{PageId::TaiwanMarket, 0}, snapshot));
+}
+
+HOST_TEST(auto_rotation_weekend_signal_trusts_the_rtc_but_not_a_remembered_time) {
+  with_builtin_pages();
+  AppSnapshot snapshot = make_mock_snapshot(DemoScenario::TaiwanSession);
+  snapshot.taiwan_market.valid = true;
+  snapshot.clock.date = "Sat, 15 Aug 2026";
+  snapshot.clock.source = "PCF85063";
+  EXPECT_TRUE(!app_core::page_relevant_for_auto_rotation(
+      PageKey{PageId::TaiwanMarket, 0}, snapshot));
+  snapshot.clock.source = "LAST KNOWN";
+  EXPECT_TRUE(app_core::page_relevant_for_auto_rotation(
+      PageKey{PageId::TaiwanMarket, 0}, snapshot));
 }
 
 HOST_TEST(auto_rotation_invalid_data_is_skipped_on_any_page_kind) {

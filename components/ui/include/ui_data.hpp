@@ -859,13 +859,13 @@ inline std::string format_minute_clock(std::string clock) {
   return clock;
 }
 
-// Truthful per-source label - never claims "DEMO" for a real reading.
-// "PCF85063" is a real hardware RTC chip read; "SNTP" (net_time's sync
-// source, see components/net_time/net_time.cpp) is real network time; only
-// "RTC fallback" - the compile-time build-stamp clock used when no RTC chip
-// is present or its data looks implausible - is genuinely fake. Any other
-// input still gets an honest "UNKNOWN" rather than silently widening the old
-// DEMO net around it.
+// Truthful per-source label - never claims "DEMO" for a real reading. The
+// strings are net_time::label() (components/net_time/clock_source.hpp), the one
+// place that names them: "SNTP" is network time this boot, "PCF85063" the
+// hardware RTC, "LAST KNOWN" the time this board last wrote down before it lost
+// power (wrong by however long it was off), and "BUILD" the firmware's own build
+// stamp, genuinely fake and the last resort. Any other input still gets an
+// honest "UNKNOWN".
 // Empty when the clock is network-synced, which is the expected state and
 // needs no annotation. "SOURCE  SYNC" was developer vocabulary on a
 // user-facing screen: it told someone reading the time that a subsystem had
@@ -883,7 +883,8 @@ inline Text clock_warning_text(const std::string& source) {
 inline std::string compact_clock_source(const std::string& source) {
   if (source == "SNTP") return "SYNC";
   if (source == "PCF85063") return "RTC";
-  if (source == "RTC fallback") return "FALLBACK";
+  if (source == "LAST KNOWN") return "LAST";
+  if (source == "BUILD") return "BUILD";
   return "UNKNOWN";
 }
 

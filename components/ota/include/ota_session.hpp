@@ -30,6 +30,15 @@ void publish_progress(const app_core::OtaData& data);
 //
 // Not thread-safe and not meant to be: one update at a time, owned by the task
 // feeding it.
+// A firmware transfer keeps the radio up for exactly as long as a Session
+// exists, and for a pull, the task that feeds one. Both routes share this one
+// hold, so "the link stays up while firmware is moving" is a statement made in
+// a single place. Bounded: a transfer that never ends lets the radio go after
+// kOtaHoldMs rather than holding it for good.
+inline constexpr unsigned kOtaHoldMs = 15 * 60 * 1000;
+void hold_link();
+void release_link();
+
 class Session {
  public:
   // total_bytes 0 means the feeder never learned the size (no Content-Length),

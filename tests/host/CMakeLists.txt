@@ -61,6 +61,8 @@ add_executable(host_tests
     test_wifi_config.cpp
     test_battery.cpp
     test_net_time.cpp
+    test_clock_source.cpp
+    test_link_policy.cpp
     test_i2c_shtc3.cpp
     test_weather.cpp
     test_market.cpp
@@ -79,6 +81,8 @@ add_executable(host_tests
     ../../components/app_core/media_registry.cpp
     ../../components/wifi_config/wifi_config.cpp
     ../../components/net_time/net_time_convert.cpp
+    ../../components/net_time/clock_source.cpp
+    ../../components/connectivity/link_policy.cpp
     ../../components/weather/weather_parse.cpp
     ../../components/market/market_parse.cpp
     ../../components/market/market_schedule.cpp
@@ -102,6 +106,7 @@ target_include_directories(host_tests PRIVATE
     ../../components/ui/include
     ../../components/wifi_config/include
     ../../components/net_time/include
+    ../../components/connectivity/include
     ../../components/weather/include
     ../../components/market/include
     ../../components/net_log/include

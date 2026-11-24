@@ -67,22 +67,39 @@ std::string format_passphrase(const uint8_t* bytes, std::size_t length);
 // to the password one character at a time.
 bool constant_time_equal(std::string_view a, std::string_view b);
 
-// Provisioning lifecycle. Owns no timers or threads; callers drive it with
-// events observed elsewhere.
+// Provisioning and link lifecycle. Owns no timers or threads; callers drive it
+// with events observed elsewhere.
+//
+// Offline is the resting state of a configured board: the radio is deliberately
+// off, which is neither a failure nor a reason to show the setup page. The
+// connectivity scheduler (components/connectivity) moves it out with
+// on_radio_up() when something needs the network and back with on_radio_down().
 class StateMachine {
  public:
-  enum class State { Connecting, Connected, SetupAp };
+  enum class State { Connecting, Connected, SetupAp, Offline };
   static constexpr int kMaxRetries = 5;
 
+  // With saved credentials the board starts Connecting: the first thing it does
+  // is a scheduled window. Without any there is nothing to connect to and the
+  // only useful state is setup.
   explicit StateMachine(bool has_saved_credentials);
 
   State state() const { return state_; }
   int retries() const { return retries_; }
 
   void on_connected();
-  void on_disconnected();
+  // A failed attempt. When the retry budget runs out the board goes to setup if
+  // that can help (setup_would_help: the password was refused, which only a
+  // person can fix) and otherwise just back to Offline - an access point that is
+  // out of range or switched off is not cured by opening an access point of the
+  // board's own, and a scheduled window must not leave the radio running.
+  void on_disconnected(bool setup_would_help = true);
   void on_setup_gesture();
   void on_credentials_saved();
+  // The radio was switched off on purpose / is being switched on. Setup is
+  // never ended by either: its radio is what the setup page is for.
+  void on_radio_down();
+  void on_radio_up();
 
  private:
   State state_;

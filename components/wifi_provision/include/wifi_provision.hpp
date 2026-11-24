@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app_snapshot.hpp"
+#include "connectivity.hpp"
 
 #include <esp_err.h>
 
@@ -20,9 +21,14 @@ void toggle_setup();
 // app_main). Merges battery into the shared snapshot this component already
 // owns and republishes via ui::publish_snapshot() without touching
 // provisioning state, keeping a single snapshot publisher.
-// True once the station holds an IP. Network providers must gate their first
-// fetch on this; at boot they are running well before DHCP finishes.
+// True while the station holds an IP. The radio is off between scheduled
+// windows, so this is false most of the time by design: work that needs the
+// network registers a source or a hold with connectivity instead of polling it.
 bool station_has_ip();
+
+// The radio, as connectivity::start() needs it. Implemented here because this
+// component is the only one that touches esp_wifi; connectivity decides *when*.
+const connectivity::LinkDriver& link_driver();
 
 void set_battery(const app_core::BatteryData& battery);
 

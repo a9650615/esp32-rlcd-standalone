@@ -1,5 +1,6 @@
 #include "airplay.hpp"
 
+#include "connectivity.hpp"
 #include "ota_quiesce.hpp"
 
 #include "artwork.hpp"
@@ -19,7 +20,6 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <esp_wifi.h>
 
 namespace airplay {
 
@@ -200,29 +200,35 @@ void publish() {
   publish_locked();
 }
 
-// --- Wi-Fi power save: off for the whole streaming session, restored to
-// whatever it actually was once the session ends - not assumed back to
-// ESP-IDF's own WIFI_PS_MIN_MODEM default, in case something else in this
-// firmware ever sets a different mode. Sustained AirPlay audio over Wi-Fi
-// with power save on glitches - there is no low-power "wait for a packet,
-// sleep, wake" path through continuous RTP reception the way this board's
-// other, bursty network activity (a portal request, an OTA check) can get
-// away with.
-wifi_ps_type_t g_saved_wifi_ps_mode = WIFI_PS_MIN_MODEM;
+// --- The link, for the whole streaming session ---------------------------
+//
+// A session needs the radio up and Wi-Fi modem sleep off: sustained AirPlay
+// audio over Wi-Fi with power save on glitches - there is no low-power "wait for
+// a packet, sleep, wake" path through continuous RTP reception the way this
+// board's other, bursty network activity can get away with.
+//
+// That is stated to connectivity as a *hold*, not done here. This used to save
+// the current power-save mode on CONNECTED, switch it off, and write the saved
+// value back on DISCONNECTED. Two things broke that and both were reproduced on
+// hardware: a second SETUP arriving before a TEARDOWN raised CONNECTED twice
+// and saved "off" over the saved "on", so the eventual restore wrote "off" back;
+// and a SETUP that fails after CONNECTED has fired never produces a
+// DISCONNECTED at all (raop.c only tears down a session that got as far as
+// having an RTP context). Either way Wi-Fi stayed in no-power-save for good,
+// the CPU could never again enter light sleep, and nothing on the panel said
+// so. A hold is idempotent in both directions, and this one is also timed, so
+// that a session that vanishes without a goodbye costs the lapse below and not
+// the battery.
+//
+// The grace covers SETUP to the first audio; the heartbeat in feed_audio()
+// renews it for as long as audio flows.
+constexpr uint32_t kSessionGraceMs = 60'000;
+constexpr uint32_t kSessionHeartbeatMs = 30'000;
 
-void disable_wifi_power_save() {
-  if (esp_wifi_get_ps(&g_saved_wifi_ps_mode) != ESP_OK) {
-    g_saved_wifi_ps_mode = WIFI_PS_MIN_MODEM;  // ESP-IDF's own default
-  }
-  const esp_err_t result = esp_wifi_set_ps(WIFI_PS_NONE);
-  ESP_LOGI(kTag, "wifi power save disabled for streaming: %s",
-           esp_err_to_name(result));
-}
-
-void restore_wifi_power_save() {
-  const esp_err_t result = esp_wifi_set_ps(g_saved_wifi_ps_mode);
-  ESP_LOGI(kTag, "wifi power save restored (mode %d): %s",
-           static_cast<int>(g_saved_wifi_ps_mode), esp_err_to_name(result));
+connectivity::HoldId session_hold() {
+  static const connectivity::HoldId id =
+      connectivity::add_hold("airplay", connectivity::Need::Streaming);
+  return id;
 }
 
 // Everything that has to come back to rest when a session ends, whichever
@@ -242,7 +248,7 @@ void release_session() {
   ESP_LOGI(kTag, "tray indicator: requesting slot %d active=false",
            static_cast<int>(g_tray_indicator.slot));
   app_core::set_tray_indicator_active(g_tray_indicator, false);
-  restore_wifi_power_save();
+  connectivity::release(session_hold());
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);
     g_now_playing = app_core::NowPlaying{};
@@ -317,6 +323,7 @@ void feed_audio(const uint8_t *data, size_t len, void * /*user_ctx*/) {
   const int64_t now_us = esp_timer_get_time();
   if (g_handle != nullptr && now_us - s_last_publish_us >= kRepublishIntervalUs) {
     s_last_publish_us = now_us;
+    connectivity::hold_for(session_hold(), kSessionHeartbeatMs);
     publish();
   }
 }
@@ -338,7 +345,7 @@ void handle_event(raop_event_t event, void *event_data,
                   void * /*user_ctx*/) {
   switch (event) {
     case RAOP_EVENT_CONNECTED: {
-      disable_wifi_power_save();
+      connectivity::hold_for(session_hold(), kSessionGraceMs);
       ESP_LOGI(kTag, "tray indicator: requesting slot %d active=true",
                static_cast<int>(g_tray_indicator.slot));
       app_core::set_tray_indicator_active(g_tray_indicator, true);

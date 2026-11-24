@@ -1,5 +1,6 @@
 #include "net_log.hpp"
 #include "net_log_ring.hpp"
+#include "connectivity.hpp"
 
 #include "sdkconfig.h"
 
@@ -123,6 +124,13 @@ int net_vprintf(const char* format, va_list args) {
   // Not a blanket "no light sleep when net_log is compiled in": that would
   // spend the saving permanently to make a facility that is used minutes a day
   // fast.
+  // An operator who is connected is also somebody who is using the link, so
+  // the same moment that holds light sleep off holds the radio on: with Wi-Fi
+  // off between scheduled windows, a log stream that the radio dropped under it
+  // would be no log at all. Both follow the one "operator present" state, in
+  // one place.
+  const connectivity::HoldId link_hold =
+      connectivity::add_hold("net_log", connectivity::Need::Online);
 #if CONFIG_PM_ENABLE
   esp_pm_lock_handle_t no_light_sleep = nullptr;
   bool holding_lock = false;
@@ -135,6 +143,11 @@ int net_vprintf(const char* format, va_list args) {
     no_light_sleep = nullptr;
   }
   const auto hold_for_client = [&](bool wanted) {
+    if (wanted) {
+      connectivity::hold(link_hold);
+    } else {
+      connectivity::release(link_hold);
+    }
     if (no_light_sleep == nullptr || wanted == holding_lock) return;
     const esp_err_t err = wanted ? esp_pm_lock_acquire(no_light_sleep)
                                  : esp_pm_lock_release(no_light_sleep);
@@ -149,7 +162,13 @@ int net_vprintf(const char* format, va_list args) {
              wanted ? "connected" : "gone");
   };
 #else
-  const auto hold_for_client = [](bool) {};
+  const auto hold_for_client = [&](bool wanted) {
+    if (wanted) {
+      connectivity::hold(link_hold);
+    } else {
+      connectivity::release(link_hold);
+    }
+  };
 #endif
   std::uint64_t send_cursor = 0;
 
@@ -162,9 +181,14 @@ int net_vprintf(const char* format, va_list args) {
       FD_SET(client_fd, &read_fds);
       if (client_fd > max_fd) max_fd = client_fd;
     }
-    // Bounded wait so the loop still wakes on its own to drain freshly
-    // pushed lines even with no socket activity at all.
-    timeval poll_timeout{0, 200 * 1000};
+    // With an operator connected, a bounded wait so the loop wakes on its own
+    // to drain freshly pushed lines even with no socket activity. With nobody
+    // connected there is nothing to drain to: the only thing worth waking for
+    // is an accept(), which the select below returns for at once, so waiting a
+    // long time costs nothing and saves five wakeups a second, for the life of
+    // the board, to look at an empty queue.
+    timeval poll_timeout = client_fd >= 0 ? timeval{0, 200 * 1000}
+                                          : timeval{30, 0};
     const int ready =
         select(max_fd + 1, &read_fds, nullptr, nullptr, &poll_timeout);
 

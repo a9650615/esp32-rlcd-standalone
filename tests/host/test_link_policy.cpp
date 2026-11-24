@@ -1,0 +1,181 @@
+#include "link_policy.hpp"
+
+#include "test_support.hpp"
+
+using connectivity::kForever;
+using connectivity::Need;
+using connectivity::Policy;
+
+namespace {
+constexpr connectivity::Ms kMin = 60 * 1000;
+}
+
+HOST_TEST(a_new_source_is_due_at_once_so_the_boot_batch_runs_everything) {
+  Policy p;
+  const int a = p.add_source("a");
+  EXPECT_EQ(p.due(a), 0u);
+  const auto d = p.decide(1000);
+  EXPECT_TRUE(d.batch_due);
+  EXPECT_TRUE(d.link_up);
+}
+
+HOST_TEST(with_nothing_due_and_nothing_held_the_radio_is_off_until_the_next_due_time) {
+  Policy p;
+  const int a = p.add_source("a");
+  const int b = p.add_source("b");
+  p.set_due(a, 30 * kMin);
+  p.set_due(b, 10 * kMin);
+  const auto d = p.decide(1 * kMin);
+  EXPECT_TRUE(!d.link_up);
+  EXPECT_TRUE(!d.batch_due);
+  EXPECT_EQ(d.wake_ms, 10 * kMin);
+}
+
+HOST_TEST(a_source_that_never_needs_the_network_again_never_wakes_the_radio) {
+  Policy p;
+  const int a = p.add_source("a");
+  p.set_due(a, kForever);
+  const auto d = p.decide(5 * kMin);
+  EXPECT_TRUE(!d.link_up);
+  EXPECT_EQ(d.wake_ms, kForever);
+}
+
+HOST_TEST(a_batch_takes_what_is_due_and_what_is_due_soon_but_not_what_is_far_off) {
+  Policy p;
+  const int due_now = p.add_source("now");
+  const int soon = p.add_source("soon");
+  const int far = p.add_source("far");
+  const int never = p.add_source("never");
+  p.set_due(due_now, 100 * kMin);
+  p.set_due(soon, 105 * kMin);
+  p.set_due(far, 100 * kMin + connectivity::kBatchSlackMs + 1);
+  p.set_due(never, kForever);
+  int ids[8];
+  const int n = p.batch(100 * kMin, ids, 8);
+  EXPECT_EQ(n, 2);
+  EXPECT_EQ(ids[0], due_now);
+  EXPECT_EQ(ids[1], soon);
+}
+
+HOST_TEST(reschedule_pushes_a_source_out_and_saturates_on_forever) {
+  Policy p;
+  const int a = p.add_source("a");
+  p.reschedule(a, 1000, 5 * kMin);
+  EXPECT_EQ(p.due(a), 1000 + 5 * kMin);
+  p.reschedule(a, 1000, kForever);
+  EXPECT_EQ(p.due(a), kForever);
+}
+
+HOST_TEST(a_hold_brings_the_radio_up_and_releasing_it_lets_it_go) {
+  Policy p;
+  const int h = p.add_hold("log", Need::Online);
+  EXPECT_TRUE(!p.decide(0).link_up);
+  p.hold(h, kForever);
+  EXPECT_TRUE(p.decide(10).link_up);
+  p.release(h);
+  EXPECT_TRUE(!p.decide(10).link_up);
+}
+
+HOST_TEST(holding_twice_is_holding_once_and_releasing_when_not_held_is_harmless) {
+  // The property that replaces save-and-restore: no sequence of requests can
+  // leave the link wedged on.
+  Policy p;
+  const int h = p.add_hold("airplay", Need::Streaming);
+  p.release(h);
+  p.hold(h, kForever);
+  p.hold(h, kForever);
+  EXPECT_TRUE(p.decide(0).link_up);
+  p.release(h);
+  EXPECT_TRUE(!p.decide(0).link_up);
+  EXPECT_TRUE(!p.decide(0).streaming);
+}
+
+HOST_TEST(a_timed_hold_lapses_on_its_own_which_is_what_bounds_a_missed_release) {
+  Policy p;
+  const int h = p.add_hold("airplay", Need::Streaming);
+  p.hold(h, 30 * 1000);
+  auto d = p.decide(10 * 1000);
+  EXPECT_TRUE(d.link_up);
+  EXPECT_TRUE(d.streaming);
+  EXPECT_EQ(d.wake_ms, 30u * 1000u);
+  d = p.decide(30 * 1000);
+  EXPECT_TRUE(!d.link_up);
+  EXPECT_TRUE(!d.streaming);
+}
+
+HOST_TEST(a_renewal_extends_and_never_shortens) {
+  Policy p;
+  const int h = p.add_hold("x", Need::Online);
+  p.hold(h, kForever);
+  p.hold(h, 5 * 1000);  // a heartbeat from the same owner
+  EXPECT_TRUE(p.decide(60 * 1000).link_up);
+  p.release(h);
+  p.hold(h, 5 * 1000);
+  p.hold(h, 20 * 1000);
+  EXPECT_TRUE(p.decide(10 * 1000).link_up);
+  EXPECT_TRUE(!p.decide(20 * 1000).link_up);
+}
+
+HOST_TEST(streaming_is_only_asked_for_by_a_streaming_hold) {
+  Policy p;
+  const int online = p.add_hold("log", Need::Online);
+  const int stream = p.add_hold("airplay", Need::Streaming);
+  p.hold(online, kForever);
+  EXPECT_TRUE(!p.decide(0).streaming);
+  p.hold(stream, kForever);
+  EXPECT_TRUE(p.decide(0).streaming);
+}
+
+HOST_TEST(an_untimed_hold_does_not_make_the_shell_wake_for_nothing) {
+  Policy p;
+  const int h = p.add_hold("log", Need::Online);
+  p.hold(h, kForever);
+  EXPECT_EQ(p.decide(0).wake_ms, kForever);
+}
+
+HOST_TEST(a_failed_association_backs_off_batches_but_never_holds) {
+  Policy p;
+  const int a = p.add_source("a");
+  const int h = p.add_hold("operator", Need::Online);
+  p.link_failed(0);
+  auto d = p.decide(1 * kMin);
+  EXPECT_TRUE(!d.link_up);
+  EXPECT_TRUE(!d.batch_due);
+  EXPECT_EQ(d.wake_ms, connectivity::kLinkBackoffMinMs);
+  // Somebody standing at the board is not made to wait.
+  p.hold(h, kForever);
+  EXPECT_TRUE(p.decide(1 * kMin).link_up);
+  p.release(h);
+  // After the backoff the batch is allowed again.
+  d = p.decide(connectivity::kLinkBackoffMinMs);
+  EXPECT_TRUE(d.batch_due);
+  EXPECT_TRUE(d.link_up);
+  (void)a;
+}
+
+HOST_TEST(the_backoff_doubles_up_to_its_cap_and_a_success_clears_it) {
+  Policy p;
+  p.add_source("a");
+  p.link_failed(0);
+  p.link_failed(0);
+  EXPECT_EQ(p.decide(0).wake_ms, 2 * connectivity::kLinkBackoffMinMs);
+  for (int i = 0; i < 20; ++i) p.link_failed(0);
+  EXPECT_EQ(p.decide(0).wake_ms, connectivity::kLinkBackoffMaxMs);
+  p.link_ok();
+  EXPECT_TRUE(p.decide(0).batch_due);
+}
+
+HOST_TEST(tables_refuse_a_ninth_source_rather_than_overrun) {
+  Policy p;
+  for (int i = 0; i < Policy::kMaxSources; ++i) EXPECT_TRUE(p.add_source("s") >= 0);
+  EXPECT_EQ(p.add_source("one too many"), -1);
+  for (int i = 0; i < Policy::kMaxHolds; ++i) {
+    EXPECT_TRUE(p.add_hold("h", Need::Online) >= 0);
+  }
+  EXPECT_EQ(p.add_hold("one too many", Need::Online), -1);
+  // And a bad id is ignored, not trusted.
+  p.hold(-1, kForever);
+  p.release(99);
+  p.set_due(-1, 0);
+  EXPECT_TRUE(!p.held(-1, 0));
+}

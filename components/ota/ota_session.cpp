@@ -1,5 +1,6 @@
 #include "ota_session.hpp"
 
+#include "connectivity.hpp"
 #include "ota_quiesce.hpp"
 
 #include <esp_log.h>
@@ -22,9 +23,23 @@ void publish_progress(const app_core::OtaData& data) {
   if (g_progress_handler != nullptr) g_progress_handler(data);
 }
 
-Session::Session(std::size_t total_bytes) : total_(total_bytes) {}
+namespace {
+connectivity::HoldId ota_hold_id() {
+  static const connectivity::HoldId id =
+      connectivity::add_hold("ota", connectivity::Need::Online);
+  return id;
+}
+}  // namespace
 
-Session::~Session() { abort(); }
+void hold_link() { connectivity::hold_for(ota_hold_id(), kOtaHoldMs); }
+void release_link() { connectivity::release(ota_hold_id()); }
+
+Session::Session(std::size_t total_bytes) : total_(total_bytes) { hold_link(); }
+
+Session::~Session() {
+  abort();
+  release_link();
+}
 
 void Session::publish(app_core::OtaPhase phase) {
   if (g_progress_handler == nullptr) return;

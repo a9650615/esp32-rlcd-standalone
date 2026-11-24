@@ -61,6 +61,7 @@ idf_component_register(
         # panel, rather than inventing its own texture. Private: only
         # artwork.cpp uses it, airplay.hpp says nothing about it.
         ui
+        connectivity
         esp_netif
         mdns
         mbedtls

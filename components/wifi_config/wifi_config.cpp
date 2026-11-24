@@ -153,11 +153,11 @@ void StateMachine::on_connected() {
   retries_ = 0;
 }
 
-void StateMachine::on_disconnected() {
+void StateMachine::on_disconnected(bool setup_would_help) {
   switch (state_) {
     case State::Connecting:
       if (++retries_ >= kMaxRetries) {
-        state_ = State::SetupAp;
+        state_ = setup_would_help ? State::SetupAp : State::Offline;
       }
       break;
     case State::Connected:
@@ -165,6 +165,7 @@ void StateMachine::on_disconnected() {
       retries_ = 0;
       break;
     case State::SetupAp:
+    case State::Offline:
       break;
   }
 }
@@ -173,6 +174,7 @@ void StateMachine::on_setup_gesture() {
   switch (state_) {
     case State::Connecting:
     case State::Connected:
+    case State::Offline:
       state_ = State::SetupAp;
       break;
     case State::SetupAp:
@@ -181,6 +183,20 @@ void StateMachine::on_setup_gesture() {
         retries_ = 0;
       }
       break;
+  }
+}
+
+void StateMachine::on_radio_down() {
+  if (state_ == State::Connecting || state_ == State::Connected) {
+    state_ = State::Offline;
+    retries_ = 0;
+  }
+}
+
+void StateMachine::on_radio_up() {
+  if (state_ == State::Offline) {
+    state_ = State::Connecting;
+    retries_ = 0;
   }
 }
 

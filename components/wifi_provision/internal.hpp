@@ -54,8 +54,18 @@ void wifi_manager_start_ap(const std::string& ssid);
 void wifi_manager_stop_ap();
 // Configures and (re)starts the STA connection attempt.
 void wifi_manager_connect_sta(const wifi_config::Credentials& creds);
-// Retries the STA connection with the already-configured credentials.
+// Retries the STA connection with the already-configured credentials, starting
+// the radio first if it is off.
 void wifi_manager_reconnect_sta();
+// Switches the radio off on purpose. The disconnect events this causes are
+// swallowed here rather than reaching the retry counter, which would otherwise
+// answer a deliberate stop by reconnecting.
+void wifi_manager_radio_off();
+// Modem sleep off while a stream needs the radio awake, on (the idle policy,
+// kIdlePowerSave in wifi_manager.cpp) otherwise. The only place power save is
+// decided: remembering "what it was" somewhere else and restoring it is how a
+// second request once left it off for good.
+void wifi_manager_set_streaming(bool streaming);
 std::array<uint8_t, 6> wifi_manager_ap_mac();
 
 // --- wifi_provision.cpp, called from wifi_manager.cpp's event handlers ---

@@ -48,7 +48,11 @@ bool now_playing_available(const AppSnapshot&, PageKey) {
 // weekday_name and the mock fixture), so the weekday abbreviation is always
 // its first three characters - no separate date parsing needed.
 bool clock_is_weekend(const ClockData& clock) {
-  if (clock.source != "SNTP") return false;
+  // A real local time: network time, or the RTC (which keeps true time through
+  // a restart and is what the clock shows between syncs, now that the radio is
+  // off most of the time). "LAST KNOWN" and "BUILD" are guesses - see
+  // net_time::trusted() - and say nothing about what day it is.
+  if (clock.source != "SNTP" && clock.source != "PCF85063") return false;
   if (clock.date.size() < 3) return false;
   const std::string weekday = clock.date.substr(0, 3);
   return weekday == "Sat" || weekday == "Sun";

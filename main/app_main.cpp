@@ -5,6 +5,7 @@
 #include "board_buttons.hpp"
 #include "board_i2c.hpp"
 #include "board_pins.hpp"
+#include "connectivity.hpp"
 #include "display_port.hpp"
 #include "lvgl_port.hpp"
 #include "market.hpp"
@@ -46,106 +47,6 @@
 namespace {
 
 constexpr char kTag[] = "app_main";
-constexpr uint8_t kRtcAddress = 0x51;
-constexpr uint8_t kRtcSecondsRegister = 0x04;
-
-app_core::RtcDateTime compile_clock() {
-  app_core::RtcDateTime result{};
-  char month[4]{};
-  unsigned day = 1;
-  unsigned year = 2000;
-  unsigned hour = 0;
-  unsigned minute = 0;
-  unsigned second = 0;
-  (void)std::sscanf(__DATE__, "%3s %u %u", month, &day, &year);
-  (void)std::sscanf(__TIME__, "%u:%u:%u", &hour, &minute, &second);
-  static constexpr const char* names[] = {"Jan", "Feb", "Mar", "Apr",
-                                           "May", "Jun", "Jul", "Aug",
-                                           "Sep", "Oct", "Nov", "Dec"};
-  for (uint8_t index = 0; index < 12; ++index) {
-    if (std::strncmp(month, names[index], 3) == 0) {
-      result.month = static_cast<uint8_t>(index + 1);
-      break;
-    }
-  }
-  result.year = static_cast<uint16_t>(year);
-  result.day = static_cast<uint8_t>(day);
-  result.hour = static_cast<uint8_t>(hour);
-  result.minute = static_cast<uint8_t>(minute);
-  result.second = static_cast<uint8_t>(second);
-  return result;
-}
-
-bool read_rtc(app_core::RtcDateTime& clock) {
-  // Shared bus (SDA13/SCL14): SHTC3 sits on the same lines at 0x70, so this
-  // owns the bus for the app's lifetime via board_i2c instead of creating
-  // (and tearing down) a second, competing bus master.
-  esp_err_t result = board::board_i2c_init();
-  if (result != ESP_OK) {
-    ESP_LOGW(kTag, "RTC probe bus unavailable: %s", esp_err_to_name(result));
-    return false;
-  }
-
-  i2c_master_dev_handle_t device = nullptr;
-  result = board::board_i2c_add_device(kRtcAddress, 100'000, device);
-  if (result != ESP_OK) {
-    ESP_LOGW(kTag, "RTC probe device unavailable: %s", esp_err_to_name(result));
-    return false;
-  }
-
-  // PCF85063 register-pointer selection followed by a receive is read-only:
-  // no RTC register is ever written by this probe.
-  uint8_t register_pointer = kRtcSecondsRegister;
-  uint8_t registers[7]{};
-  result = i2c_master_transmit_receive(device, &register_pointer,
-                                       sizeof(register_pointer), registers,
-                                       sizeof(registers), 100);
-  if (result != ESP_OK || (registers[0] & 0x80U) != 0 ||
-      !app_core::decode_pcf85063(registers, sizeof(registers), clock)) {
-    ESP_LOGW(kTag, "RTC absent or invalid; using compile-time fallback");
-    return false;
-  }
-  return true;
-}
-
-// Puts network time into the RTC so the next boot does not need a network.
-//
-// Nothing wrote this chip before, which is why every boot logged "RTC absent
-// or invalid": bit 7 of the seconds register is the oscillator-stop flag, the
-// PCF85063 sets it when it has lost timekeeping, and it clears only on a
-// write. A chip that has never been written therefore reads as invalid
-// forever, and the board fell back to its build timestamp - which is how a
-// freshly flashed device shows the time the firmware was compiled.
-bool write_rtc(const app_core::RtcDateTime& clock) {
-  uint8_t registers[7]{};
-  if (!app_core::encode_pcf85063(clock, registers, sizeof(registers))) {
-    ESP_LOGW(kTag, "RTC write refused: %04u-%02u-%02u %02u:%02u:%02u is out of range",
-             clock.year, clock.month, clock.day, clock.hour, clock.minute,
-             clock.second);
-    return false;
-  }
-  if (board::board_i2c_init() != ESP_OK) return false;
-  i2c_master_dev_handle_t device = nullptr;
-  if (board::board_i2c_add_device(kRtcAddress, 100'000, device) != ESP_OK) {
-    return false;
-  }
-  // Register pointer followed by the seven values, in one transaction: the
-  // chip auto-increments, and splitting it would let the seconds roll over
-  // between writes.
-  uint8_t payload[8];
-  payload[0] = kRtcSecondsRegister;
-  std::memcpy(payload + 1, registers, sizeof(registers));
-  const esp_err_t result =
-      i2c_master_transmit(device, payload, sizeof(payload), 100);
-  if (result != ESP_OK) {
-    ESP_LOGW(kTag, "RTC write failed: %s", esp_err_to_name(result));
-    return false;
-  }
-  ESP_LOGI(kTag, "RTC set from network time: %04u-%02u-%02u %02u:%02u:%02u",
-           clock.year, clock.month, clock.day, clock.hour, clock.minute,
-           clock.second);
-  return true;
-}
 
 [[noreturn]] void fatal_loop(const char* reason, esp_err_t error) {
   ESP_LOGE(kTag, "fatal: %s (%s); startup stopped", reason,
@@ -179,7 +80,6 @@ constexpr uint32_t kOtaVerifyWindowMs = 30'000;
 // purpose: this window elapsing means rolling back an image that may be fine,
 // so it should only expire when the network is genuinely not coming back.
 constexpr uint32_t kOtaVerifyNetworkMs = 90'000;
-constexpr uint32_t kOtaVerifyPollMs = 2'000;
 constexpr uint32_t kOtaVerifySettleMs = 2'000;
 
 // Runs once at boot and exits. Two jobs, both of which exist because this
@@ -220,6 +120,16 @@ void ota_guard_task(void*) {
   status.detail.clear();
   wifi_provision::set_ota(status);
 
+  // The verdict needs the network: an image that draws perfectly and cannot be
+  // reached is the failure that ends remote development, so reachability is
+  // part of the test. With the radio off between scheduled windows nothing else
+  // guarantees the link is up when the verdict is taken, so the guard holds it
+  // itself for as long as it needs, and lets go the moment it has decided.
+  const connectivity::HoldId guard_hold =
+      connectivity::add_hold("ota_guard", connectivity::Need::Online);
+  connectivity::hold_for(guard_hold, kOtaVerifySettleMs + kOtaVerifyWindowMs +
+                                         kOtaVerifyNetworkMs + 10'000);
+
   // Settle first: sampling the counter the instant this task starts can catch
   // the LVGL task before its first pass and read a false stall.
   vTaskDelay(pdMS_TO_TICKS(kOtaVerifySettleMs));
@@ -231,19 +141,9 @@ void ota_guard_task(void*) {
            static_cast<unsigned>(before), static_cast<unsigned>(after),
            renders);
 
-  // Polled rather than waited on an event: this task already owns a timeline
-  // and station_has_ip() is the same flag every provider gates its first fetch
-  // on, so there is nothing to subscribe to that is not already published.
-  bool reachable = false;
-  for (uint32_t waited = 0; waited < kOtaVerifyNetworkMs;
-       waited += kOtaVerifyPollMs) {
-    if (wifi_provision::station_has_ip()) {
-      reachable = true;
-      break;
-    }
-    vTaskDelay(pdMS_TO_TICKS(kOtaVerifyPollMs));
-  }
+  const bool reachable = connectivity::wait_online(kOtaVerifyNetworkMs);
   ESP_LOGI(kTag, "ota guard: reachable=%d", reachable);
+  connectivity::release(guard_hold);
 
   switch (ota::rollback_decision(readable, pending, renders, reachable)) {
     case ota::RollbackDecision::MarkValid:
@@ -265,6 +165,9 @@ void ota_guard_task(void*) {
   }
   vTaskDelete(nullptr);
 }
+
+// How long the settings update row keeps the radio up.
+constexpr uint32_t kOperatorWindowMs = 5 * 60 * 1000;
 
 // Runs one release check and reports the outcome to the settings page. Its own
 // task because the check is a blocking HTTPS round trip and the caller is the
@@ -435,6 +338,18 @@ std::string take_found_url() {
 // and self-deletion through it is explicitly supported (idf_additions.c's
 // prvTaskDeleteWithCapsTask()).
 void update_check_task(void*) {
+  // Pressing this row is the way a person brings a board that is offline onto
+  // the network on purpose, so the check is also an online window: the link
+  // comes up for the check and stays for kOperatorWindowMs, long enough to push
+  // firmware, read the log or install what the check found. The only buttons
+  // involved are the ones that already open the settings menu (BOOT held) and
+  // choose its update row (BOOT).
+  static const connectivity::HoldId window =
+      connectivity::add_hold("operator", connectivity::Need::Online);
+  connectivity::hold_for(window, kOperatorWindowMs);
+  if (!connectivity::wait_online(30'000)) {
+    ESP_LOGW(kTag, "update check: the network did not come up");
+  }
   const ota::ReleaseInfo release = ota::check_latest_release();
   ESP_LOGI(kTag, "update check: ok=%d newer=%d version=%s", release.ok,
            release.update_available, release.version.c_str());
@@ -1038,172 +953,95 @@ constexpr uint32_t kIndoorHistoryIntervalMs = 30 * 60'000;
   }
 }
 
-// Refreshes on the interval weather.hpp itself defines (30 min) and
-// publishes weather::current() unconditionally: on a failed refresh,
-// current() already applies the component's own valid/stale rules (a
-// previously-successful cached reading stays valid and goes stale; only a
-// never-successful fetch is invalid), so there is nothing extra to decide
-// here. This provider covers one location (see weather::refresh()'s IP
-// geolocation / manual override); AppSnapshot::new_york_weather is left
-// untouched (stays at its default-invalid state) rather than duplicating
-// this one reading into a second "city" that was never actually fetched.
-// A fetch issued before DHCP completes fails with ESP_ERR_HTTP_CONNECT, and
-// the provider then sleeps its full refresh interval - which is how a boot race
-// turned into half an hour of NO DATA on a network that was already up. Wait
-// for the address rather than guessing a startup delay.
-// stagger_ms holds a caller off for a while *after* the address arrives.
-// The three HTTPS providers used to be released by this function at the same
-// instant, so their TLS handshakes overlapped. mbedTLS takes handshake buffers
-// from internal RAM, which is also the only memory the display's SPI DMA can
-// use, and for about 1.3 s at boot the panel lost that race - five dropped
-// frames, logged as panel_io_spi_tx_color(395) queue failures from 6.6 s to
-// 7.9 s and never again afterwards. Spacing the first fetch costs nothing a
-// person can perceive; nobody notices weather arriving eight seconds later.
-// Callers that must not be delayed - net_log, which has to be able to explain
-// what starts after it, and the AirPlay bring-up - pass nothing and are
-// unaffected.
-void wait_for_station_ip(uint32_t stagger_ms = 0) {
-  while (!wifi_provision::station_has_ip()) {
-    vTaskDelay(pdMS_TO_TICKS(500));
-  }
-  if (stagger_ms != 0) vTaskDelay(pdMS_TO_TICKS(stagger_ms));
-}
-
-// Spacing between the first fetch of each HTTPS provider. Roughly twice the
-// ~2 s a handshake took when they were measured overlapping, so one finishes
-// and frees its buffers before the next begins.
-constexpr uint32_t kProviderStaggerMs = 4000;
-
-// A failed fetch retries sooner than the normal interval so a transient outage
-// does not cost a full cycle, but not so often that a rate-limited or broken
-// endpoint gets hammered.
-constexpr uint32_t kProviderRetryPeriodMs = 5 * 60'000;
-
-[[noreturn]] void weather_monitor_task(void*) {
-  wait_for_station_ip(2 * kProviderStaggerMs);
-  for (;;) {
-    const bool ok = weather::refresh();
-    const app_core::WeatherData current = weather::current();
-    // Logged on success as well as failure: a silent success and a silent
-    // failure are indistinguishable from a serial capture, and that ambiguity
-    // has cost this project several debugging cycles already.
-    ESP_LOGI(kTag, "weather refresh ok=%d valid=%d stale=%d temp_c=%.1f", ok,
-             current.valid, current.stale, current.current.temperature_c);
-    wifi_provision::set_weather(current);
-    vTaskDelay(pdMS_TO_TICKS(ok ? weather::kRefreshIntervalSeconds * 1000
-                                : kProviderRetryPeriodMs));
-  }
-}
-
-// Split from a single combined task into two independent ones: Taiwan's
-// interval is now market-hours-aware (a few minutes during the regular
-// session, the flat interval otherwise - see market_schedule.hpp's
-// taiwan_refresh_interval_seconds()) while US stays on the flat interval
-// unconditionally. A shared task can only sleep one duration between
-// iterations, so keeping them together would have meant either refreshing
-// US as often as Taiwan (paying for a cadence nothing asked for) or Taiwan
-// only as often as US (the exact staleness this split exists to fix).
+// --- Network sources ---------------------------------------------------------
 //
-// refresh_taiwan()/refresh_us() already set their own cache to invalid on
-// any total failure (network, bad shape, both sources down for Taiwan)
-// rather than leaving a stale or substituted value, so taiwan()/us() are
-// safe to publish unconditionally right after each refresh call.
-[[noreturn]] void taiwan_market_monitor_task(void*) {
-  wait_for_station_ip();
-  for (;;) {
-    const bool ok = market::refresh_taiwan();
-    const app_core::MarketData taiwan = market::taiwan();
-    const bool using_primary = market::taiwan_using_primary_source();
-    // taiwan.session_elapsed_fraction is already correct here - see its
-    // own comment in app_snapshot.hpp: market_parse.cpp's
-    // parse_yahoo_quote() computes it directly from Yahoo's own response
-    // metadata, not from anything this task needs to derive. An earlier
-    // version of this task computed it here instead, from the device's
-    // own RTC and market_schedule.hpp's hardcoded session bounds -
-    // superseded once the Yahoo-metadata approach turned out to need no
-    // clock at all and to cover the US market the RTC-based one could not.
-
-    // source= logged every cycle, not just on a fallback: without it, a
-    // silent, permanent Yahoo failure would look identical in the log to a
-    // working board that simply has no intraday chart today, and it would
-    // go unnoticed for weeks.
-    ESP_LOGI(kTag,
-             "taiwan refresh ok=%d valid=%d value=%d intraday=%d source=%s "
-             "session_fraction=%.2f",
-             ok, taiwan.valid, taiwan.primary_value, taiwan.has_intraday,
-             using_primary ? "Yahoo" : "TWSE",
-             static_cast<double>(taiwan.session_elapsed_fraction));
-    wifi_provision::set_taiwan_market(taiwan);
-
-    uint32_t interval_ms;
-    if (!ok) {
-      // Both sources failed - the same fast retry every other provider
-      // uses, not the fallback-only slow interval: a total outage needs to
-      // be noticed and re-tried soon, not treated as "fallback is fine".
-      interval_ms = kProviderRetryPeriodMs;
-    } else {
-      // Deciding how soon to poll again is the one thing here that still
-      // needs the device's own clock and market_schedule.hpp's session
-      // bounds - unlike session_elapsed_fraction above, this has to be
-      // answered before the next response exists to read metadata from.
-      app_core::RtcDateTime local_time{};
-      const bool have_clock = net_time::synced() && net_time::now(local_time);
-      // Without a synced clock there is no trustworthy local time to judge
-      // market hours by; the flat interval is the same safe default this
-      // refresh already used before market-hours awareness existed.
-      interval_ms = static_cast<uint32_t>(
-                        have_clock ? market::taiwan_refresh_interval_seconds(
-                                         local_time, using_primary)
-                                   : market::kRefreshIntervalSeconds) *
-                    1000;
-    }
-    vTaskDelay(pdMS_TO_TICKS(interval_ms));
-  }
-}
-
-// US keeps the flat interval market.hpp defines (30 min) - unlike Taiwan it
-// gets no faster during its session. Only the *phase* is adjusted: the one
-// sleep that would otherwise step over the open is cut short so a refresh
-// lands just after it, instead of the page holding the previous session -
-// complete, correctly dated, and read as "not open yet" - for up to half an
-// hour into the new one.
+// Each of these does one fetch and publishes the result, and returns how many
+// seconds until the data it owns is next worth fetching. None of them loops,
+// sleeps, or waits for an address: connectivity (components/connectivity) brings
+// the radio up when one is due, runs everything due in one batch, in
+// registration order, and takes the radio down again. The cadence belongs to
+// the owner of the data - what changes when is the market's and the weather's
+// to say - and the scheduling to connectivity.
 //
-// That needs no US timezone and no DST rules, which is what kept this page
-// on a blind flat interval until now: the exchange's own session start
-// arrives in the response as an epoch second (market::us_session_start()),
-// the device's clock is on that same scale, and the comparison is integer
-// arithmetic. See market_schedule.hpp's us_refresh_interval_seconds().
-[[noreturn]] void us_market_monitor_task(void*) {
-  wait_for_station_ip(kProviderStaggerMs);
-  for (;;) {
-    const bool ok = market::refresh_us();
-    const app_core::MarketData us = market::us();
-    ESP_LOGI(kTag, "us refresh ok=%d valid=%d value=%d intraday=%d", ok,
-             us.valid, us.primary_value, us.has_intraday);
-    wifi_provision::set_us_market(us);
+// A failed fetch retries sooner than the normal interval so that a transient
+// outage does not cost a full cycle, but not so soon that a rate-limited or
+// broken endpoint gets hammered.
+constexpr uint32_t kRetrySeconds = 5 * 60;
 
-    uint32_t interval_ms;
-    if (!ok) {
-      interval_ms = kProviderRetryPeriodMs;
-    } else {
-      // std::time() only once net_time has actually synced - the same rule
-      // net_time::now() enforces for the Taiwan task above. An unsynced
-      // system clock is not a slightly wrong instant, it is 1970, and
-      // handing that to a comparison against a real session boundary would
-      // silently pick a sleep from arithmetic on a number that means
-      // nothing. 0 tells us_refresh_interval_seconds() there is no clock,
-      // and it answers with the flat interval.
-      const long long now_epoch =
-          net_time::synced() ? static_cast<long long>(std::time(nullptr)) : 0;
-      interval_ms = static_cast<uint32_t>(market::us_refresh_interval_seconds(
-                        now_epoch, market::us_session_start())) *
-                    1000;
-    }
-    vTaskDelay(pdMS_TO_TICKS(interval_ms));
-  }
+// Publishes weather::current() unconditionally: on a failed refresh, current()
+// already applies the component's own valid/stale rules (a previously-
+// successful cached reading stays valid and goes stale; only a never-
+// successful fetch is invalid), so there is nothing extra to decide here. The
+// stale rule is two missed refresh cycles, and because this source asks for
+// the next refresh at the interval weather.hpp defines, an OLD marker still
+// means exactly "a scheduled refresh has been failing".
+uint32_t weather_source() {
+  const bool ok = weather::refresh();
+  const app_core::WeatherData current = weather::current();
+  // Logged on success as well as failure: a silent success and a silent
+  // failure are indistinguishable from a serial capture, and that ambiguity
+  // has cost this project several debugging cycles already.
+  ESP_LOGI(kTag, "weather refresh ok=%d valid=%d stale=%d temp_c=%.1f", ok,
+           current.valid, current.stale, current.current.temperature_c);
+  wifi_provision::set_weather(current);
+  return ok ? weather::kRefreshIntervalSeconds : kRetrySeconds;
 }
 
-constexpr uint32_t kNetTimeCheckPeriodMs = 60'000;
+// refresh_taiwan()/refresh_us() already set their own cache to invalid on any
+// total failure (network, bad shape, both sources down for Taiwan) rather than
+// leaving a stale or substituted value, so taiwan()/us() are safe to publish
+// unconditionally right after each refresh call.
+uint32_t taiwan_source() {
+  const bool ok = market::refresh_taiwan();
+  const app_core::MarketData taiwan = market::taiwan();
+  const bool using_primary = market::taiwan_using_primary_source();
+  // taiwan.session_elapsed_fraction is already correct here - see its own
+  // comment in app_snapshot.hpp: market_parse.cpp's parse_yahoo_quote()
+  // computes it from Yahoo's own response metadata, not from the device clock.
+  //
+  // source= logged every cycle, not just on a fallback: without it, a silent,
+  // permanent Yahoo failure would look identical in the log to a working board
+  // that simply has no intraday chart today.
+  ESP_LOGI(kTag,
+           "taiwan refresh ok=%d valid=%d value=%d intraday=%d source=%s "
+           "session_fraction=%.2f",
+           ok, taiwan.valid, taiwan.primary_value, taiwan.has_intraday,
+           using_primary ? "Yahoo" : "TWSE",
+           static_cast<double>(taiwan.session_elapsed_fraction));
+  wifi_provision::set_taiwan_market(taiwan);
+  // Both sources failed: the same fast retry every other source uses, not the
+  // fallback-only slow interval - a total outage needs to be noticed soon.
+  if (!ok) return kRetrySeconds;
+  // When the data next changes is a question for the device's own clock and
+  // market_schedule.hpp's session bounds, and only a trusted clock can answer
+  // it. Without one (booted with no RTC and no sync yet) the flat interval is
+  // the same safe default this refresh always had.
+  if (!net_time::trusted()) return market::kRefreshIntervalSeconds;
+  return static_cast<uint32_t>(market::taiwan_next_refresh_seconds(
+      net_time::read().local, using_primary));
+}
+
+// US keeps no timezone or DST table: the exchange's own session start arrives
+// in the response as an epoch second, the device's clock is on that same scale,
+// and market_schedule.hpp's us_next_refresh_seconds() is integer arithmetic on
+// the two.
+uint32_t us_source() {
+  const bool ok = market::refresh_us();
+  const app_core::MarketData us = market::us();
+  ESP_LOGI(kTag, "us refresh ok=%d valid=%d value=%d intraday=%d", ok, us.valid,
+           us.primary_value, us.has_intraday);
+  wifi_provision::set_us_market(us);
+  if (!ok) return kRetrySeconds;
+  // An untrusted clock is not a slightly wrong instant, it is a guess, and
+  // handing it to a comparison against a real session boundary would pick a
+  // schedule from arithmetic on a number that means nothing. 0 tells
+  // us_next_refresh_seconds() there is no clock, and it answers with the flat
+  // interval.
+  const long long now_epoch =
+      net_time::trusted() ? static_cast<long long>(net_time::read().epoch) : 0;
+  return static_cast<uint32_t>(
+      market::us_next_refresh_seconds(now_epoch, market::us_session_start()));
+}
 
 // 1 Jan 2000 was a Saturday; days-since then mod 7 gives the weekday. Local
 // to this file - components/ui's own copy of this formatting isn't a public
@@ -1234,71 +1072,56 @@ void format_clock(const app_core::RtcDateTime& clock, app_core::ClockData& out) 
                 clock.day, month_names[clock.month - 1], clock.year);
   out.hero = hero;
   out.date = date;
-  // Must match ui_data.hpp's compact_clock_source() exactly, or the tray
-  // silently falls through to UNKNOWN with no warning.
-  out.source = "SNTP";
+  // The source label is the caller's: net_time owns it (net_time::label()).
 }
 
-// Polls net_time::synced() roughly once a minute - the visible clock itself
-// only ever repaints on a minute rollover, so anything faster buys nothing.
-// Publishes only once synced; before that this does nothing at all, leaving
-// the RTC/compile-time fallback clock (and its own honest source string)
-// exactly as already set at startup.
-[[noreturn]] void net_time_monitor_task(void*) {
-  // Once on the first successful sync, then daily. The point is not to keep
-  // the RTC in step second by second - it is to leave a trustworthy time in
-  // the chip so a boot with no network still knows what time it is. Daily
-  // re-writes keep the crystal's drift from accumulating across the months a
-  // device like this stays powered.
-  bool rtc_written = false;
-  uint32_t since_rtc_write_ms = 0;
-  constexpr uint32_t kRtcRefreshMs = 24 * 60 * 60 * 1000;
-  for (;;) {
-    app_core::RtcDateTime clock{};
-    if (net_time::synced() && net_time::now(clock)) {
-      app_core::ClockData data;
-      format_clock(clock, data);
-      wifi_provision::set_clock(data);
+// Publishes the clock. net_time owns the time; this only formats it and hands
+// it to the one snapshot publisher, so the panel and the clock page can never
+// disagree about what it is or where it came from.
+void publish_clock() {
+  const net_time::Reading reading = net_time::read();
+  app_core::ClockData data;
+  format_clock(reading.local, data);
+  data.source = net_time::label(reading.source);
+  wifi_provision::set_clock(data);
+}
 
-      if (!rtc_written || since_rtc_write_ms >= kRtcRefreshMs) {
-        if (write_rtc(clock)) {
-          rtc_written = true;
-          since_rtc_write_ms = 0;
-        }
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(kNetTimeCheckPeriodMs));
-    since_rtc_write_ms += kNetTimeCheckPeriodMs;
+// Once a minute, on the minute: the visible clock only repaints on a minute
+// rollover, and a task that wakes at an arbitrary phase of the minute shows the
+// new minute up to 59 seconds late. This and the battery tick are the only
+// periodic wakeups the clock needs, and neither needs the network.
+[[noreturn]] void clock_task(void*) {
+  for (;;) {
+    publish_clock();
+    // Cheap when it is not due; writes flash about once an hour when it is.
+    net_time::persist_if_due();
+    const net_time::Reading reading = net_time::read();
+    const uint32_t to_next_minute_ms =
+        (60U - reading.local.second) * 1000U + 50U;
+    vTaskDelay(pdMS_TO_TICKS(to_next_minute_ms));
   }
 }
 
-// One-shot, same shape as net_log_startup_task below: airplay_init() either
-// starts the RAOP receiver for the rest of this boot or fails once - there
-// is nothing here to retry in a loop.
+// The time sync, as a source like any other: one SNTP exchange per window, and
+// the next one when clock_source.hpp says the clock needs it.
+uint32_t time_source() {
+  const bool ok = net_time::sync(15'000);
+  if (ok) publish_clock();
+  return static_cast<uint32_t>(
+      net_time::next_sync_seconds(net_time::read().source, ok));
+}
+
+// One-shot sources: due once, at the first window, and never again.
 //
-// Created after wifi_provision::start(), same as net_log_startup_task and
-// the weather/taiwan-market/us-market monitor tasks above, and for the
-// exact same reason: wait_for_station_ip() polls a mutex wifi_provision::
-// start() creates, so a task calling it must not exist before that call
-// returns. (A previous attempt got this backwards for net_log_startup_task
-// - see commit 4b330e1, reverted in c81d932 - and put the board into a boot
-// loop; do not move this task earlier than here without rereading that
-// history.)
-//
-// This is also why airplay_init() itself moved out of the fixed
-// display/audio/airplay diagnostics block earlier in app_main(): raop_init()
-// (esp-raop-receiver/src/raop_core.c) resolves the station's own IP via
-// esp_netif_get_ip_info() on WIFI_STA_DEF and fails immediately - no wait,
-// no retry - if that address is still 0.0.0.0, which it always is at the
-// point the old call site ran, long before wifi_provision::start() even
-// creates the station interface.
-//
-// 4096 B: raop_init() heap-allocates its own state and the RTSP/"search
-// remote" task stacks it embeds (esp_raop_receiver.h's own comment) rather
-// than putting them on this caller's stack, so this task's own frame stays
-// small - no TLS, no JSON, no large local buffers.
-void airplay_startup_task(void*) {
-  wait_for_station_ip();
+// airplay_init() either starts the RAOP receiver for the rest of this boot or
+// fails once; raop_init() (esp-raop-receiver/src/raop_core.c) resolves the
+// station's own IP via esp_netif_get_ip_info() on WIFI_STA_DEF and fails
+// immediately if that address is still 0.0.0.0, which is why it has to run
+// inside a window rather than at boot. The receiver is reachable only while the
+// radio is up - for the boot window, a scheduled window's linger, or while any
+// other hold keeps the link; a session in progress holds it itself (see
+// modules/airplay).
+uint32_t airplay_source() {
   const esp_err_t result = airplay::airplay_init();
   if (result == ESP_OK) {
     ESP_LOGI(kTag, "startup diagnostics airplay=ready");
@@ -1309,15 +1132,13 @@ void airplay_startup_task(void*) {
     ESP_LOGW(kTag, "startup diagnostics airplay=unavailable: %s",
              airplay::airplay_err_to_name(result));
   }
-  vTaskDelete(nullptr);
+  return connectivity::kNever;
 }
 
-// One-shot, not [[noreturn]] like the monitor tasks above: net_log::start()
-// installs its own log sink and sender task internally, so once that call
-// returns this task's job is done and it deletes itself rather than
-// looping forever for no reason.
-void net_log_startup_task(void*) {
-  wait_for_station_ip();
+// net_log::start() installs its own log sink and sender task, so once that call
+// returns there is nothing left to schedule. Registered first so that the log
+// is capturing before the sources that follow it have anything to say.
+uint32_t net_log_source() {
   const esp_err_t result = net_log::start();
   if (result == ESP_ERR_NOT_SUPPORTED) {
     ESP_LOGI(kTag, "net_log disabled (set CONFIG_NET_LOG_ENABLE=y to enable)");
@@ -1325,7 +1146,7 @@ void net_log_startup_task(void*) {
     // Non-fatal: serial logging is unaffected either way.
     ESP_LOGE(kTag, "net_log startup failed: %s", esp_err_to_name(result));
   }
-  vTaskDelete(nullptr);
+  return connectivity::kNever;
 }
 
 }  // namespace
@@ -1476,14 +1297,17 @@ extern "C" void app_main() {
   // early. See that task's own comment.
   airplay::airplay_register_tray();
 
-  app_core::RtcDateTime clock = compile_clock();
-  const bool rtc_ok = read_rtc(clock);
-  if (rtc_ok) {
-    ESP_LOGI(kTag, "RTC PCF85063 valid %04u-%02u-%02u %02u:%02u:%02u",
-             clock.year, clock.month, clock.day, clock.hour, clock.minute,
-             clock.second);
-  } else {
-    ESP_LOGW(kTag, "RTC fallback source=compile date/time");
+  // The clock, before anything reads the time. net_time picks the best time it
+  // has - the RTC if it kept it, else the last time this board wrote down, else
+  // the build stamp - seeds the system clock with it, and says which it was.
+  // Published into the snapshot before the UI starts so that the first frame
+  // already carries the time and where it came from; the UI keeps no clock of
+  // its own.
+  net_time::init();
+  {
+    const net_time::Reading reading = net_time::read();
+    format_clock(reading.local, snapshot.clock);
+    snapshot.clock.source = net_time::label(reading.source);
   }
 
   result = board::buttons_start();
@@ -1532,7 +1356,7 @@ extern "C" void app_main() {
   ui::set_volume_preset_store_handler(&store_volume_preset);
   audio::audio_set_volume(ui::volume_preset_percent(ui::volume_preset()));
 
-  if (!ui::start(snapshot, clock, !rtc_ok)) {
+  if (!ui::start(snapshot)) {
     fatal_loop("UI lifecycle initialization failed", ESP_FAIL);
   }
   ESP_LOGI(kTag, "startup diagnostics registry=ready cycle=1");
@@ -1559,13 +1383,14 @@ extern "C" void app_main() {
              esp_err_to_name(result));
   }
 
-  // Depends on the esp_netif/event-loop init wifi_provision::start() just
-  // performed. Safe to call before the station has an IP - SNTP just queues
-  // requests until Wi-Fi comes up.
-  result = net_time::start();
+  // Everything that needs the network from here on goes through connectivity:
+  // sources that say when their data is due, holds for work that is using the
+  // link. Started right after Wi-Fi is initialised, so its boot window (the
+  // radio stays up for kBootWindowMs after every boot) covers the rollback
+  // guard and the first batch.
+  result = connectivity::start(wifi_provision::link_driver());
   if (result != ESP_OK) {
-    // Non-fatal: the clock keeps showing the RTC/compile-time fallback.
-    ESP_LOGE(kTag, "net_time startup failed: %s", esp_err_to_name(result));
+    ESP_LOGE(kTag, "connectivity startup failed: %s", esp_err_to_name(result));
   }
 
   // Started after wifi_provision (it publishes through it) and before the
@@ -1593,68 +1418,22 @@ extern "C" void app_main() {
     ESP_LOGE(kTag, "indoor monitor task creation failed");
   }
 
-  // 3072 B: RTC-style date math and snprintf only, same shape as
-  // battery_monitor_task - no TLS, no JSON, no large buffers.
-  if (xTaskCreate(&net_time_monitor_task, "net_time_monitor", 3072, nullptr,
-                  tskIDLE_PRIORITY + 1, nullptr) != pdPASS) {
-    ESP_LOGE(kTag, "net_time monitor task creation failed");
+  // 3072 B: date math and snprintf only, same shape as battery_monitor_task.
+  if (xTaskCreate(&clock_task, "clock", 3072, nullptr, tskIDLE_PRIORITY + 1,
+                  nullptr) != pdPASS) {
+    ESP_LOGE(kTag, "clock task creation failed");
   }
 
-  // 16384 B: weather::refresh() itself puts an 8 KiB response buffer
-  // (kForecastBufferBytes) on the calling task's stack, on top of which
-  // esp_http_client's TLS handshake (mbedTLS) and cJSON parsing add their
-  // own several-KiB of depth. Doubling the raw buffer size is the margin.
-  //
-  // In PSRAM (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), same as update_check_task
-  // above (see its own comment) and for the same reason: HTTPS plus a JSON
-  // parse never touches flash or NVS, so nothing here ever runs with the
-  // cache disabled. Unlike update_check_task this loops forever and is never
-  // deleted, so vTaskDeleteWithCaps does not enter into it - that call only
-  // matters for freeing a WithCaps task's statically-allocated TCB/stack on
-  // deletion, and a task that is never deleted never needs it.
-  if (xTaskCreateWithCaps(&weather_monitor_task, "weather_monitor", 16384,
-                          nullptr, tskIDLE_PRIORITY + 1, nullptr,
-                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-    ESP_LOGE(kTag, "weather monitor task creation failed");
-  }
-
-  // 8192 B each: market::http_get() heap-allocates its response body
-  // (std::string), so unlike weather this task's stack only has to cover
-  // the TLS handshake and JSON parsing depth for a request or two, not a
-  // large local buffer. Two tasks, not one, now that Taiwan and US refresh
-  // on genuinely different cadences - see taiwan_market_monitor_task's own
-  // comment for why a shared task could not do that.
-  //
-  // In PSRAM for the same reason as weather_monitor_task just above: both
-  // are HTTPS+JSON fetchers that never touch flash/NVS (market::refresh_*
-  // only calls market::http_get() and the pure-parsing market_parse.cpp/
-  // market_schedule.cpp), and both loop forever so vTaskDeleteWithCaps is
-  // moot for them too.
-  if (xTaskCreateWithCaps(&taiwan_market_monitor_task, "taiwan_market_monitor",
-                          8192, nullptr, tskIDLE_PRIORITY + 1, nullptr,
-                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-    ESP_LOGE(kTag, "taiwan market monitor task creation failed");
-  }
-  if (xTaskCreateWithCaps(&us_market_monitor_task, "us_market_monitor", 8192,
-                          nullptr, tskIDLE_PRIORITY + 1, nullptr,
-                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-    ESP_LOGE(kTag, "us market monitor task creation failed");
-  }
-
-  // See airplay_startup_task's own comment for the stack size and why this
-  // has to be created here, after wifi_provision::start(), rather than
-  // alongside audio/airplay's other startup diagnostics earlier above.
-  if (xTaskCreate(&airplay_startup_task, "airplay_startup", 4096, nullptr,
-                  tskIDLE_PRIORITY + 1, nullptr) != pdPASS) {
-    ESP_LOGE(kTag, "airplay startup task creation failed");
-  }
-
-  // 4096 B: waits, then makes a handful of esp_netif/socket/task-creation
-  // calls and deletes itself - no TLS, no JSON, no large buffers.
-  if (xTaskCreate(&net_log_startup_task, "net_log_startup", 4096, nullptr,
-                  tskIDLE_PRIORITY + 1, nullptr) != pdPASS) {
-    ESP_LOGE(kTag, "net_log startup task creation failed");
-  }
+  // The network sources, in the order they run within a batch. net_log first,
+  // so the log is capturing before anything else has anything to say; the time
+  // sync before the markets, which decide their schedules from the clock. Each
+  // is due at once, so the first batch is the boot batch.
+  connectivity::add_source("net_log", &net_log_source);
+  connectivity::add_source("time", &time_source);
+  connectivity::add_source("weather", &weather_source);
+  connectivity::add_source("taiwan", &taiwan_source);
+  connectivity::add_source("us", &us_source);
+  connectivity::add_source("airplay", &airplay_source);
 
   // 4096 B: averages a handful of integers and hands a 3.5 KiB static buffer
   // to esp_partition. Nothing of its own goes on the stack.
@@ -1668,9 +1447,8 @@ extern "C" void app_main() {
   // buffers, the codec device, and every monitor task above that still
   // costs internal RAM - now exists. Note what this number does NOT
   // include: update_check_task's and the audio tone/sweep tasks' stacks
-  // (on demand, in PSRAM, see their own comments), and weather_monitor_task/
-  // taiwan_market_monitor_task/us_market_monitor_task's stacks (permanent,
-  // but also in PSRAM - see their own comments above) - none of these ever
+  // (on demand, in PSRAM, see their own comments), and connectivity's task stack
+  // (permanent, but in PSRAM - see connectivity::start()) - none of these ever
   // show up in this budget at all.
   ESP_LOGI(kTag,
            "startup diagnostics internal RAM free=%u largest_free_block=%u "

@@ -2,9 +2,14 @@ idf_component_register(
     SRCS
         "net_time.cpp"
         "net_time_convert.cpp"
+        "clock_source.cpp"
     INCLUDE_DIRS
         "include"
     PRIV_REQUIRES
         app_core
+        board_rlcd
         esp_netif
+        esp_app_format
+        nvs_flash
+        lwip
 )

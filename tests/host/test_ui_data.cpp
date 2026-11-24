@@ -96,7 +96,8 @@ HOST_TEST(mast_clock_source_is_compact_and_truthful) {
   // was itself untruthful.
   EXPECT_EQ(ui::compact_clock_source("SNTP"), std::string("SYNC"));
   EXPECT_EQ(ui::compact_clock_source("PCF85063"), std::string("RTC"));
-  EXPECT_EQ(ui::compact_clock_source("RTC fallback"), std::string("FALLBACK"));
+  EXPECT_EQ(ui::compact_clock_source("LAST KNOWN"), std::string("LAST"));
+  EXPECT_EQ(ui::compact_clock_source("BUILD"), std::string("BUILD"));
   EXPECT_EQ(ui::compact_clock_source(""), std::string("UNKNOWN"));
 }
 

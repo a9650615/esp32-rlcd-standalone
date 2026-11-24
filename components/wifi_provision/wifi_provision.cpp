@@ -7,6 +7,7 @@
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
 #include <freertos/semphr.h>
 
 #include <cstdio>
@@ -42,6 +43,12 @@ DisconnectReason last_disconnect_reason_ = DisconnectReason::None;
 bool portal_active_ = false;
 SemaphoreHandle_t mutex_ = nullptr;
 esp_timer_handle_t connect_timeout_timer_ = nullptr;
+// What link_up() waits on, set by apply_state_and_publish() so that the state
+// machine stays the one source of truth: kLinkUp while Connected, kLinkGaveUp
+// while the board has stopped trying (Offline, or SetupAp).
+EventGroupHandle_t link_events_ = nullptr;
+constexpr EventBits_t kLinkUp = 1U << 0;
+constexpr EventBits_t kLinkGaveUp = 1U << 1;
 
 void lock() { xSemaphoreTake(mutex_, portMAX_DELAY); }
 void unlock() { xSemaphoreGive(mutex_); }
@@ -52,6 +59,7 @@ const char* state_name(wifi_config::StateMachine::State state) {
     case State::Connecting: return "Connecting";
     case State::Connected: return "Connected";
     case State::SetupAp: return "SetupAp";
+    case State::Offline: return "Offline";
   }
   return "?";
 }
@@ -78,6 +86,8 @@ std::string status_for_state() {
     }
     case State::Connected:
       return "Connected";
+    case State::Offline:
+      return "Offline";
     case State::SetupAp:
       switch (last_disconnect_reason_) {
         case DisconnectReason::AuthFailure:
@@ -162,6 +172,14 @@ void apply_state_and_publish() {
     portal_password_.clear();
   }
 
+  if (link_events_ != nullptr) {
+    xEventGroupClearBits(link_events_, kLinkUp | kLinkGaveUp);
+    if (state == State::Connected) {
+      xEventGroupSetBits(link_events_, kLinkUp);
+    } else if (state == State::Offline || state == State::SetupAp) {
+      xEventGroupSetBits(link_events_, kLinkGaveUp);
+    }
+  }
   snapshot_.setup.active = (state == State::SetupAp);
   snapshot_.setup.connected = (state == State::Connected);
   snapshot_.setup.ap_ssid = ap_ssid_;
@@ -188,6 +206,8 @@ esp_err_t start(const app_core::AppSnapshot& snapshot) {
   snapshot_ = snapshot;
   mutex_ = xSemaphoreCreateMutex();
   if (mutex_ == nullptr) return ESP_ERR_NO_MEM;
+  link_events_ = xEventGroupCreate();
+  if (link_events_ == nullptr) return ESP_ERR_NO_MEM;
 
   esp_timer_create_args_t timer_args{};
   timer_args.callback = &connect_timeout_cb;
@@ -242,7 +262,10 @@ void handle_wifi_connected() {
 void handle_wifi_disconnected(DisconnectReason reason) {
   lock();
   const auto old_state = state_machine_->state();
-  state_machine_->on_disconnected();
+  // Only a refused password is cured by setup. Anything else - out of range,
+  // router off - ends the attempt Offline, and the next scheduled window tries
+  // again; see StateMachine::on_disconnected().
+  state_machine_->on_disconnected(reason == DisconnectReason::AuthFailure);
   log_transition("disconnected", old_state);
   if (state_machine_->state() == wifi_config::StateMachine::State::Connecting) {
     wifi_manager_reconnect_sta();
@@ -252,6 +275,10 @@ void handle_wifi_disconnected(DisconnectReason reason) {
     last_disconnect_reason_ = reason;
     ESP_LOGW(kTag, "retry budget exhausted, entering setup AP: %s",
             to_string(reason));
+  } else if (state_machine_->state() ==
+             wifi_config::StateMachine::State::Offline) {
+    ESP_LOGW(kTag, "retry budget exhausted (%s); giving up this window",
+             to_string(reason));
   }
   apply_state_and_publish();
   unlock();
@@ -385,6 +412,50 @@ void handle_credentials_saved(const wifi_config::Credentials& creds) {
   wifi_manager_connect_sta(creds);
   apply_state_and_publish();
   unlock();
+}
+
+// --- link control, for connectivity::LinkDriver ---------------------------
+
+bool link_up(uint32_t timeout_ms) {
+  using State = wifi_config::StateMachine::State;
+  lock();
+  const State before = state_machine_->state();
+  if (before == State::Offline) {
+    state_machine_->on_radio_up();
+    log_transition("radio_up", before);
+    wifi_manager_reconnect_sta();
+    apply_state_and_publish();
+  }
+  unlock();
+  // SetupAp is its own radio mode and has nothing to wait for; Connecting waits
+  // here for the address or for the retry budget to run out.
+  if (before != State::SetupAp) {
+    xEventGroupWaitBits(link_events_, kLinkUp | kLinkGaveUp, pdFALSE, pdFALSE,
+                        pdMS_TO_TICKS(timeout_ms));
+  }
+  return station_has_ip();
+}
+
+void link_down() {
+  using State = wifi_config::StateMachine::State;
+  lock();
+  const State before = state_machine_->state();
+  // Setup keeps its radio: the access point is what the screen is offering.
+  if (before != State::SetupAp) {
+    state_machine_->on_radio_down();
+    wifi_manager_radio_off();
+    if (before != State::Offline) log_transition("radio_down", before);
+    apply_state_and_publish();
+  }
+  unlock();
+}
+
+void link_set_streaming(bool streaming) { wifi_manager_set_streaming(streaming); }
+
+const connectivity::LinkDriver& link_driver() {
+  static const connectivity::LinkDriver driver = {
+      &link_up, &link_down, &station_has_ip, &link_set_streaming};
+  return driver;
 }
 
 }  // namespace wifi_provision

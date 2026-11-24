@@ -17,34 +17,37 @@ namespace market {
 // comment for why that gap is accepted rather than solved here.
 bool taiwan_market_hours(const app_core::RtcDateTime& local_time);
 
-// Seconds to sleep before the next Taiwan refresh.
+// Seconds until Taiwan's data is next worth fetching.
 //
-// primary_active is whatever the most recent refresh_taiwan() reported
-// (market_parse.hpp's TaiwanFetchOutcome::used_primary): true while Yahoo's
-// ^TWII (near-real-time) served the data, false while running on the TWSE
-// MI_INDEX fallback. MI_INDEX cannot change until after the close - asking
-// again every few minutes during the session would just re-fetch an
-// unchanged number - so the fallback always gets the slow interval,
-// regardless of market hours.
+// This is a *schedule*, not a sleep: the radio is off between refreshes, so
+// every refresh the policy asks for costs an association, and the question is
+// when the number on the panel will next have changed. Outside the session it
+// does not change at all, so the answer is "at the next time it can":
 //
-// Before 09:00 on a weekday the slow interval is shortened to land the next
-// refresh at the open plus kOpenWarmupSeconds, so a fetch at 08:55 no
-// longer leaves yesterday's close on the panel until 09:25.
+//  - In the session (weekdays 09:00-13:30), kTaiwanFastRefreshIntervalSeconds
+//    while the primary (Yahoo ^TWII) source is serving. The fallback (TWSE
+//    MI_INDEX) cannot change until after the close, so while it is the source
+//    the next useful look is kTwseSettledMinute.
+//  - Before the open on a weekday: the open plus kOpenWarmupSeconds, so a fetch
+//    at 08:55 does not leave yesterday's close on the panel until 09:25.
+//  - Just after the close: once, at the close plus kCloseSettleSeconds, so the
+//    panel ends the day on the real close and not on whatever the last
+//    five-minute poll caught.
+//  - Evenings, weekends: the next weekday's open plus the warm-up. A holiday
+//    reads as a trading day and costs a handful of requests re-confirming an
+//    unchanged close - never a wrong number - the same accepted gap the flat
+//    interval always had.
 //
-// Otherwise: kTaiwanFastRefreshIntervalSeconds (market.hpp) while
-// taiwan_market_hours() is true, kRefreshIntervalSeconds (market.hpp, the
-// existing 30 min) everywhere else - off-hours, weekends, and the
-// fallback. 09:00-13:30 is 270 minutes; at the fast interval that is 54
-// requests on a trading day, well short of doubling the original flat
-// 30-minute budget (48/day) once the off-hours slow requests are added
-// back in.
-//
-// No trading-holiday calendar, the same trade-off market.hpp's comment on
-// the flat interval already made: a market holiday reads as "open" here
-// and simply spends the fast interval re-confirming an unchanged close -
-// a handful of wasted requests, never a wrong number on the panel.
-int taiwan_refresh_interval_seconds(const app_core::RtcDateTime& local_time,
-                                    bool primary_active);
+// Never longer than kMaxQuietSeconds, so that one wrong assumption (a clock
+// that was off, a calendar this file does not have) heals in half a day rather
+// than lasting a weekend.
+int taiwan_next_refresh_seconds(const app_core::RtcDateTime& local_time,
+                                bool primary_active);
+
+inline constexpr int kCloseSettleSeconds = 5 * 60;
+// 14:30: MI_INDEX is published after the close; this is comfortably past it.
+inline constexpr int kTwseSettledMinute = 14 * 60 + 30;
+inline constexpr int kMaxQuietSeconds = 12 * 60 * 60;
 
 // How long after an open the first in-session refresh should land. Both
 // markets wait it out: the Taiwan path shortens a pre-open sleep by the
@@ -61,32 +64,31 @@ int taiwan_refresh_interval_seconds(const app_core::RtcDateTime& local_time,
 // are at least two points, which is a line.
 inline constexpr int kOpenWarmupSeconds = 5 * 60;
 
-// Seconds to sleep before the next US refresh.
+// Seconds until the US data is next worth fetching.
 //
-// `now_epoch` is the device's current time in epoch seconds (0 when it has
-// no trustworthy clock - the caller must not guess one), and
-// `session_start` is market.hpp's us_session_start(), the exchange's own
-// regular-session start from the last response, on that same scale.
+// `now_epoch` is the device's current time in epoch seconds (0 when it has no
+// trustworthy clock - the caller must not guess one), and `session_start` is
+// market.hpp's us_session_start(), the exchange's own regular-session start
+// from the last response, on that same scale. Both being epoch seconds is what
+// makes this possible with no US timezone and no DST rules: two absolute
+// instants compare directly.
 //
-// Both being epoch seconds is what makes this possible at all. The US
-// market is the DST-observing timezone this component still has no data
-// for, and it needs none: two absolute instants compare directly. There
-// is no exchange calendar here either - a holiday's "start" is simply
-// whatever the source last reported, and being wrong about it costs one
-// refresh landing at an ordinary time.
+//  - Before the open: the open plus kOpenWarmupSeconds.
+//  - In the session (kUsSessionSeconds long): kRefreshIntervalSeconds, but not
+//    stepping past the close.
+//  - Just after the close: once, kCloseSettleSeconds after it.
+//  - After that: the next session's open plus the warm-up, predicted as the
+//    reported start plus whole days, skipping the days that are a Saturday or
+//    Sunday in Taipei - where the US session starts in the evening, so Taipei's
+//    weekday is the exchange's. A DST change moves the real open by an hour
+//    against that prediction; the fetch lands an hour late or early and the
+//    response corrects the next prediction.
+//  - No clock, or no reported start: kRefreshIntervalSeconds, which is what
+//    this page did before any of this existed.
 //
-// The result is only ever kRefreshIntervalSeconds (market.hpp) or *less
-// than* it, and only for the one sleep that would otherwise step over the
-// open: this moves when a refresh lands, it never adds one. Off-hours,
-// mid-session and unknown-clock all return the flat interval this page
-// has always used, so the request budget - and the radio time a
-// battery-powered panel pays for it - is exactly what it was before.
-//
-// Without this the flat interval is free to straddle the open, leaving the
-// page showing the previous session, correctly dated and complete, for up
-// to a full interval after this one began. That reads as "the market has
-// not opened yet", which was the original complaint.
-int us_refresh_interval_seconds(long long now_epoch, long long session_start);
+// Capped at kMaxQuietSeconds, for the same reason as Taiwan's.
+inline constexpr int kUsSessionSeconds = 6 * 3600 + 30 * 60;
+int us_next_refresh_seconds(long long now_epoch, long long session_start);
 
 // No taiwan_session_elapsed_fraction() here (an earlier version had one,
 // deriving it from these same session bounds and the board's own RTC).

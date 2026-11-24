@@ -413,47 +413,66 @@ HOST_TEST(taiwan_market_hours_is_false_on_the_weekend_at_the_same_clock_time) {
   EXPECT_TRUE(!market::taiwan_market_hours(local(2026, 8, 16, 10, 0)));
 }
 
-HOST_TEST(taiwan_refresh_interval_is_fast_only_during_hours_on_the_primary) {
-  const auto in_hours = local(2026, 8, 17, 10, 0);
-  const auto out_of_hours = local(2026, 8, 17, 20, 0);
-  const auto weekend = local(2026, 8, 15, 10, 0);
-
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(in_hours, true),
+HOST_TEST(taiwan_refresh_is_fast_only_during_hours_on_the_primary) {
+  // Monday 2026-08-17, 10:00 - in the session.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 10, 0), true),
             market::kTaiwanFastRefreshIntervalSeconds);
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(out_of_hours, true),
-            market::kRefreshIntervalSeconds);
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(weekend, true),
-            market::kRefreshIntervalSeconds);
+  // The fallback (TWSE) cannot change until after the close, so the next
+  // useful look is the settled minute, not five minutes from now.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 10, 0), false),
+            (market::kTwseSettledMinute - 10 * 60) * 60);
+}
 
-  // The fallback (TWSE) cannot change until after the close - refreshing it
-  // quickly during market hours would just re-fetch an unchanged number, so
-  // it always gets the slow interval regardless of the clock.
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(in_hours, false),
-            market::kRefreshIntervalSeconds);
+HOST_TEST(taiwan_refresh_ends_the_day_on_the_close) {
+  // 13:28, 7 minutes before the close settles: a five-minute poll lands at
+  // 13:33, and from there the next look is the settle itself.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 13, 28), true),
+            5 * 60);
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 13, 33), true),
+            2 * 60);
+  // 13:31 is already past the close: the one final look is 4 minutes away.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 13, 31), true),
+            4 * 60);
+  // After the settle there is nothing left today.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 13, 36), true),
+            market::kMaxQuietSeconds);
 }
 
 HOST_TEST(taiwan_refresh_before_the_open_lands_just_after_it) {
-  // The reported bug: a refresh at 08:55 took the flat 30-minute interval,
-  // so the panel showed yesterday's close from 09:00 until 09:25. The
-  // wake-up is the open plus the same warm-up the US path waits out, for
-  // the same reason - at 09:00 itself the series is one point.
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(local(2026, 8, 17, 8, 55),
-                                                    true),
+  // The reported bug: a refresh at 08:55 took the flat 30-minute interval, so
+  // the panel showed yesterday's close from 09:00 until 09:25.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 8, 55), true),
             5 * 60 + market::kOpenWarmupSeconds);
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(local(2026, 8, 17, 8, 59),
-                                                    true),
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 8, 59), true),
             60 + market::kOpenWarmupSeconds);
-  // Far enough out, and after the close, the flat interval still applies.
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(local(2026, 8, 17, 3, 0),
-                                                    true),
-            market::kRefreshIntervalSeconds);
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(local(2026, 8, 17, 14, 0),
-                                                    true),
-            market::kRefreshIntervalSeconds);
-  // Saturday morning has no open to wait for.
-  EXPECT_EQ(market::taiwan_refresh_interval_seconds(local(2026, 8, 15, 8, 55),
-                                                    true),
-            market::kRefreshIntervalSeconds);
+  // 03:00 is 6 h 5 min before the warm-up: under the cap, so exact.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 3, 0), true),
+            6 * 3600 + market::kOpenWarmupSeconds);
+}
+
+HOST_TEST(taiwan_refresh_is_quiet_off_hours_and_on_weekends) {
+  // Monday evening: nothing changes until tomorrow's open, but never longer
+  // than the cap, so a wrong calendar heals in half a day.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 20, 0), true),
+            market::kMaxQuietSeconds);
+  // Saturday morning and Sunday: capped, never a poll.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 15, 8, 55), true),
+            market::kMaxQuietSeconds);
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 16, 10, 0), true),
+            market::kMaxQuietSeconds);
+  // Friday 13:40 with the primary: skips the weekend to Monday, capped.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 21, 13, 40), true),
+            market::kMaxQuietSeconds);
+  // Sunday 23:00 is 10 h 5 min before Monday's warm-up: exact, under the cap.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 16, 23, 0), true),
+            10 * 3600 + market::kOpenWarmupSeconds);
+}
+
+HOST_TEST(taiwan_refresh_after_the_close_waits_for_twse_when_it_is_the_source) {
+  // 13:36 on the fallback: the close settle has passed, MI_INDEX publishes
+  // later, so the next look is 14:30.
+  EXPECT_EQ(market::taiwan_next_refresh_seconds(local(2026, 8, 17, 13, 36), false),
+            (market::kTwseSettledMinute - (13 * 60 + 36)) * 60);
 }
 
 // --- market_schedule.hpp: pure "when to refresh US" policy -----------------
@@ -461,69 +480,73 @@ HOST_TEST(taiwan_refresh_before_the_open_lands_just_after_it) {
 // Real numbers from the response that motivated this: 2026-08-18's US
 // regular session, start 1787059800, end 1787083200 (epoch seconds, as the
 // source itself reported them - no timezone or DST anywhere in this test
-// for the same reason there is none in the code).
+// for the same reason there is none in the code). 1787059800 is Tuesday
+// 2026-08-18 22:30 in Taipei.
 
-HOST_TEST(us_refresh_lands_just_after_an_open_the_flat_interval_would_skip) {
+HOST_TEST(us_refresh_lands_just_after_the_open) {
   constexpr long long kOpen = 1'787'059'800;
-
-  // Ten minutes before the open. The flat interval would next look 30
-  // minutes from now - 20 minutes into a session it would still be
-  // rendering as yesterday's. Sleep to the open plus the warm-up instead.
-  EXPECT_EQ(market::us_refresh_interval_seconds(kOpen - 600, kOpen),
+  EXPECT_EQ(market::us_next_refresh_seconds(kOpen - 600, kOpen),
             600 + market::kOpenWarmupSeconds);
-
-  // One second before the open: same rule, not a special case.
-  EXPECT_EQ(market::us_refresh_interval_seconds(kOpen - 1, kOpen),
+  EXPECT_EQ(market::us_next_refresh_seconds(kOpen - 1, kOpen),
             1 + market::kOpenWarmupSeconds);
 }
 
 HOST_TEST(us_refresh_inside_the_warmup_window_is_floored_not_a_hot_loop) {
   constexpr long long kOpen = 1'787'059'800;
-  // At the open itself, the warm-up is the whole sleep.
-  EXPECT_EQ(market::us_refresh_interval_seconds(kOpen, kOpen),
+  EXPECT_EQ(market::us_next_refresh_seconds(kOpen, kOpen),
             market::kOpenWarmupSeconds);
-  // A second before the warm-up ends the remaining wait is 1 second. Two
-  // HTTPS round trips a second apart is a battery drain and a way to get
-  // rate-limited, so the floor takes over - the only place it can.
-  EXPECT_EQ(market::us_refresh_interval_seconds(
+  EXPECT_EQ(market::us_next_refresh_seconds(
                 kOpen + market::kOpenWarmupSeconds - 1, kOpen),
             60);
 }
 
-HOST_TEST(us_refresh_is_the_flat_interval_whenever_there_is_no_open_to_meet) {
+HOST_TEST(us_refresh_in_session_is_the_flat_interval_but_ends_on_the_close) {
   constexpr long long kOpen = 1'787'059'800;
-  constexpr long long kClose = 1'787'083'200;
+  const long long close = kOpen + market::kUsSessionSeconds;
+  EXPECT_EQ(market::us_next_refresh_seconds(kOpen + 3600, kOpen),
+            market::kRefreshIntervalSeconds);
+  // Ten minutes before the close the flat interval would step over it, so the
+  // refresh lands after the close instead.
+  EXPECT_EQ(market::us_next_refresh_seconds(close - 600, kOpen),
+            600 + market::kCloseSettleSeconds);
+  // Just after the close: the one final look.
+  EXPECT_EQ(market::us_next_refresh_seconds(close + 60, kOpen),
+            market::kCloseSettleSeconds - 60 > 60
+                ? market::kCloseSettleSeconds - 60
+                : 60);
+}
 
-  // Mid-session: this page is not polled faster during trading hours, only
-  // phased to start on time. The request budget is unchanged.
-  EXPECT_EQ(market::us_refresh_interval_seconds(kOpen + 3600, kOpen),
-            market::kRefreshIntervalSeconds);
-  // After the close, still reading the same session's start.
-  EXPECT_EQ(market::us_refresh_interval_seconds(kClose + 3600, kOpen),
-            market::kRefreshIntervalSeconds);
-  // Overnight, with the source already reporting tomorrow's open: too far
-  // out to align to in one sleep.
-  EXPECT_EQ(market::us_refresh_interval_seconds(kOpen - 12 * 3600, kOpen),
-            market::kRefreshIntervalSeconds);
-  // Exactly one interval out, the boundary itself: still the flat value,
-  // and the sleep after it is the one that lands short.
-  EXPECT_EQ(
-      market::us_refresh_interval_seconds(
-          kOpen + market::kOpenWarmupSeconds - market::kRefreshIntervalSeconds,
-          kOpen),
-      market::kRefreshIntervalSeconds);
+HOST_TEST(us_refresh_after_the_close_waits_for_the_next_weekday_open) {
+  constexpr long long kOpen = 1'787'059'800;  // Tuesday 22:30 Taipei
+  const long long after_settle =
+      kOpen + market::kUsSessionSeconds + market::kCloseSettleSeconds + 60;
+  // Tuesday's close; Wednesday's open is a day later, 21.x hours out, so the
+  // cap applies.
+  EXPECT_EQ(market::us_next_refresh_seconds(after_settle, kOpen),
+            market::kMaxQuietSeconds);
+  // Friday's session (3 days later) closes into Saturday: the next open is
+  // Monday, not Saturday.
+  const long long friday_open = kOpen + 3 * 86400;
+  const long long saturday_early =
+      friday_open + market::kUsSessionSeconds + market::kCloseSettleSeconds + 60;
+  const int wait = market::us_next_refresh_seconds(saturday_early, friday_open);
+  EXPECT_EQ(wait, market::kMaxQuietSeconds);
+  // Just before Monday's warm-up the exact wait comes out.
+  const long long monday_warm = friday_open + 3 * 86400 + market::kOpenWarmupSeconds;
+  EXPECT_EQ(market::us_next_refresh_seconds(monday_warm - 3600, friday_open), 3600);
+  // And it did not stop at Saturday or Sunday.
+  EXPECT_EQ(market::us_next_refresh_seconds(monday_warm - 3600 - 86400,
+                                            friday_open),
+            market::kMaxQuietSeconds);
 }
 
 HOST_TEST(us_refresh_falls_back_to_the_flat_interval_without_a_clock) {
   constexpr long long kOpen = 1'787'059'800;
-  // No synced clock (the caller passes 0 rather than guessing an instant),
-  // and a response that carried no session bounds. Neither may shorten a
-  // sleep on arithmetic over a number that means nothing.
-  EXPECT_EQ(market::us_refresh_interval_seconds(0, kOpen),
+  EXPECT_EQ(market::us_next_refresh_seconds(0, kOpen),
             market::kRefreshIntervalSeconds);
-  EXPECT_EQ(market::us_refresh_interval_seconds(kOpen - 600, 0),
+  EXPECT_EQ(market::us_next_refresh_seconds(kOpen - 600, 0),
             market::kRefreshIntervalSeconds);
-  EXPECT_EQ(market::us_refresh_interval_seconds(0, 0),
+  EXPECT_EQ(market::us_next_refresh_seconds(0, 0),
             market::kRefreshIntervalSeconds);
 }
 

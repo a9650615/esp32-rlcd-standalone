@@ -29,6 +29,13 @@ bool sta_associated_ = false;
 // mistaken for a failed connection attempt - it doesn't reach
 // handle_wifi_disconnected()/the retry counter, unlike a real disconnect.
 bool pending_reconfig_disconnect_ = false;
+// The idle power-save policy, and the only place it is named. MIN_MODEM: the
+// radio sleeps between beacons and wakes for each DTIM, which keeps the
+// downlink latency of a log stream or an upload short. MAX_MODEM would sleep
+// longer and cost more latency; with the radio off between scheduled windows
+// the idle association lasts tens of seconds a few dozen times a day, which is
+// not where the energy goes, so the trade is not worth making.
+constexpr wifi_ps_type_t kIdlePowerSave = WIFI_PS_MIN_MODEM;
 // Only kept for the stop-AP log line below; the SSID itself lives in
 // wifi_provision.cpp.
 std::string ap_ssid_for_log_;
@@ -60,6 +67,8 @@ void ensure_started() {
     return;
   }
   wifi_started_ = true;
+  // Stated, not assumed: a start is where the policy has to be re-asserted.
+  esp_wifi_set_ps(kIdlePowerSave);
 }
 
 // Connects using whatever STA config is currently set (wifi_manager_connect_sta()
@@ -95,6 +104,9 @@ void wifi_event_handler(void*, esp_event_base_t, int32_t event_id,
   }
   if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
     sta_associated_ = false;
+    // The radio was switched off on purpose; wifi_manager_radio_off() cleared
+    // this before stopping. Nothing to retry, nothing to count.
+    if (!wifi_started_) return;
     if (pending_reconfig_disconnect_) {
       // Deliberate teardown from connect_or_defer_until_disconnected(), not
       // a failed attempt - skip handle_wifi_disconnected() entirely so it
@@ -213,7 +225,30 @@ void wifi_manager_connect_sta(const wifi_config::Credentials& creds) {
   connect_or_defer_until_disconnected();
 }
 
-void wifi_manager_reconnect_sta() { connect_or_defer_until_disconnected(); }
+void wifi_manager_reconnect_sta() {
+  ensure_started();
+  connect_or_defer_until_disconnected();
+}
+
+void wifi_manager_radio_off() {
+  if (!wifi_started_) return;
+  // Before the stop, so the events it raises are recognised as deliberate.
+  wifi_started_ = false;
+  pending_reconfig_disconnect_ = false;
+  const esp_err_t err = esp_wifi_stop();
+  if (err != ESP_OK) {
+    ESP_LOGW(kTag, "esp_wifi_stop failed: %s", esp_err_to_name(err));
+  }
+  sta_associated_ = false;
+}
+
+void wifi_manager_set_streaming(bool streaming) {
+  if (!wifi_started_) return;
+  const esp_err_t err = esp_wifi_set_ps(streaming ? WIFI_PS_NONE : kIdlePowerSave);
+  if (err != ESP_OK) {
+    ESP_LOGW(kTag, "esp_wifi_set_ps failed: %s", esp_err_to_name(err));
+  }
+}
 
 std::array<uint8_t, 6> wifi_manager_ap_mac() {
   std::array<uint8_t, 6> mac{};

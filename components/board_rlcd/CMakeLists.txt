@@ -5,6 +5,7 @@ idf_component_register(
         "board_buttons.cpp"
         "battery.cpp"
         "board_i2c.cpp"
+        "board_rtc.cpp"
         "shtc3.cpp"
     INCLUDE_DIRS
         "include"

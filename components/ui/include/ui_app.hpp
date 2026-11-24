@@ -21,9 +21,9 @@ namespace ui {
 
 // Starts the UI lifecycle. The caller owns startup ordering; this function
 // only schedules the LVGL-thread runtime and retains a copy of the snapshot.
-// rtc_fallback is diagnostic state and does not alter the read-only RTC data.
-bool start(const app_core::AppSnapshot& snapshot,
-           const app_core::RtcDateTime& clock, bool rtc_fallback);
+// The clock in the snapshot is the clock: net_time owns the time and app_main
+// publishes it, so this component keeps no clock of its own to drift from it.
+bool start(const app_core::AppSnapshot& snapshot);
 
 // Callable from any FreeRTOS task. Stores a copy under a mutex and makes no
 // lv_* calls itself; the existing LVGL-thread timer applies it (rendering

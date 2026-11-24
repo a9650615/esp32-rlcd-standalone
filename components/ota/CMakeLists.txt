@@ -14,6 +14,7 @@ idf_component_register(
     REQUIRES
         app_core
         app_update
+        connectivity
     PRIV_REQUIRES
         esp_partition
         esp_http_client

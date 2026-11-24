@@ -28,15 +28,10 @@ namespace {
 
 constexpr char kTag[] = "ui_app";
 constexpr uint32_t kTimerPeriodMs = 100;
-constexpr uint64_t kMinuteMs = 60'000;
 
 struct Runtime {
   UiContext context;
   app_core::AppSnapshot snapshot;
-  app_core::RtcDateTime initial_clock;
-  bool rtc_fallback = true;
-  uint64_t started_ms = 0;
-  uint64_t last_clock_minute = std::numeric_limits<uint64_t>::max();
   app_core::PageRegistry registry;
   std::vector<app_core::PageKey> active_pages;
   app_core::CarouselState carousel;
@@ -118,9 +113,8 @@ void (*g_volume_changed_handler)() = nullptr;
 
 // The subset of AppSnapshot that non-UI FreeRTOS tasks (wifi_provision, the
 // battery monitor, and now the indoor/weather/market/net_time providers)
-// publish. clock is included too - update_clock() below defers to it once
-// its source reads "SNTP" instead of recomputing from the boot-time RTC/
-// fallback clock.
+// publish. clock is included too: net_time owns the time and app_main
+// publishes it once a minute, so this component keeps no clock of its own.
 struct PublishedFields {
   app_core::OtaData ota;
   app_core::SetupData setup;
@@ -200,54 +194,6 @@ void rebuild_active_pages(Runtime& runtime) {
   }
 }
 
-app_core::RtcDateTime clock_at(const Runtime& runtime, uint64_t now_ms) {
-  const uint64_t elapsed_seconds =
-      now_ms >= runtime.started_ms ? (now_ms - runtime.started_ms) / 1000 : 0;
-  return app_core::advance_rtc_datetime(runtime.initial_clock, elapsed_seconds);
-}
-
-const char* weekday_name(const app_core::RtcDateTime& date) {
-  // 1 Jan 2000 was a Saturday. The short loop is only used once per minute.
-  uint64_t days = 0;
-  for (uint16_t year = 2000; year < date.year; ++year) {
-    days += (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 366 : 365;
-  }
-  for (uint8_t month = 1; month < date.month; ++month) {
-    days += app_core::days_in_month(date.year, month);
-  }
-  days += date.day - 1;
-  static constexpr std::array<const char*, 7> names = {
-      "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-  return names[(6 + days) % names.size()];
-}
-
-void update_clock(Runtime& runtime, uint64_t now_ms) {
-  const uint64_t minute =
-      now_ms >= runtime.started_ms ? (now_ms - runtime.started_ms) / kMinuteMs : 0;
-  if (minute == runtime.last_clock_minute) return;
-  runtime.last_clock_minute = minute;
-  // Once net_time has published a real SNTP-synced clock (see
-  // consume_published/PublishedFields above), that reading owns the display
-  // - recomputing from the boot-time RTC/compile-time fallback clock here
-  // would stamp over real network time every minute. Before the first sync
-  // lands, snapshot.clock.source is whatever start() was given (empty or
-  // "RTC fallback"/"PCF85063"), so the fallback path below still runs
-  // exactly as before.
-  if (runtime.snapshot.clock.source == "SNTP") return;
-  const app_core::RtcDateTime clock = clock_at(runtime, now_ms);
-  static constexpr std::array<const char*, 12> month_names = {
-      "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  char hero[8];
-  char date[32];
-  std::snprintf(hero, sizeof(hero), "%02u:%02u", clock.hour, clock.minute);
-  std::snprintf(date, sizeof(date), "%s, %02u %s %04u", weekday_name(clock),
-                clock.day, month_names[clock.month - 1], clock.year);
-  runtime.snapshot.clock.hero = hero;
-  runtime.snapshot.clock.date = date;
-  runtime.snapshot.clock.source = runtime.rtc_fallback ? "RTC fallback" : "PCF85063";
-}
-
 bool remove_failed_page(Runtime& runtime, app_core::PageKey page) {
   const auto found = std::find(runtime.active_pages.begin(),
                                runtime.active_pages.end(), page);
@@ -323,9 +269,6 @@ void begin_cycle(Runtime& runtime, uint64_t now_ms) {
 }
 
 bool initialize_runtime(Runtime& runtime, uint64_t now_ms) {
-  runtime.started_ms = now_ms;
-  runtime.last_clock_minute = std::numeric_limits<uint64_t>::max();
-  update_clock(runtime, now_ms);
   lv_obj_t* host = lv_obj_create(lv_screen_active());
   if (host == nullptr || !init_context(runtime.context, host)) {
     ESP_LOGE(kTag, "fatal: UI host/context initialization failed");
@@ -680,7 +623,7 @@ void timer_callback(lv_timer_t* timer) {
   // No early return above, unlike a first version of this block. Everything
   // below - the carousel, the takeover pages, and the clock/tray updates at
   // the end of this function - still has to run while the seize holds the
-  // screen. Returning skipped update_clock() and update_tray_indicators()
+  // screen. Returning skipped update_tray_indicators()
   // for the whole 60 s hold, which froze the clock on a page that does carry
   // the tray (page_shows_tray excludes only Ota) and reintroduced, for a full
   // minute, precisely the missed-indicator-blip failure update_tray_indicators'
@@ -818,9 +761,6 @@ void timer_callback(lv_timer_t* timer) {
   runtime->showing_setup = runtime->snapshot.setup.active;
 
 
-  const uint64_t before_minute = runtime->last_clock_minute;
-  update_clock(*runtime, now_ms);
-  const bool clock_minute_changed = runtime->last_clock_minute != before_minute;
 
   // Label-only repaint path: a page-identity change already redrew
   // everything this tick (page_rebuilt), so only reach here otherwise. Any
@@ -828,7 +768,7 @@ void timer_callback(lv_timer_t* timer) {
   // updates just the label(s) whose text differs - see
   // update_visible_fields/set_label_text_if_changed - never a page rebuild.
   if (!page_rebuilt && runtime->initialized &&
-      (published_updated || clock_minute_changed)) {
+      published_updated) {
     (void)update_visible_fields(runtime->context, runtime->snapshot);
   }
 
@@ -845,8 +785,7 @@ void timer_callback(lv_timer_t* timer) {
 
 }  // namespace
 
-bool start(const app_core::AppSnapshot& snapshot,
-           const app_core::RtcDateTime& clock, bool rtc_fallback) {
+bool start(const app_core::AppSnapshot& snapshot) {
   if (g_runtime.timer != nullptr) return false;
   // Before anything renders: until this runs the interface fonts carry no
   // Chinese fallback, so a first frame drawn ahead of it would show boxes.
@@ -855,8 +794,6 @@ bool start(const app_core::AppSnapshot& snapshot,
   ESP_LOGI(kTag, "main task stack free before UI init=%u bytes",
            static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
   g_runtime.snapshot = snapshot;
-  g_runtime.initial_clock = clock;
-  g_runtime.rtc_fallback = rtc_fallback;
   g_runtime.initialized = false;
   g_runtime.active_pages.clear();
   g_runtime.cycle = 0;

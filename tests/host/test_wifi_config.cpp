@@ -294,3 +294,52 @@ HOST_TEST(state_machine_on_disconnected_is_reason_agnostic_five_reach_setup_ap) 
   EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
   EXPECT_EQ(machine.retries(), StateMachine::kMaxRetries);
 }
+
+// --- the radio is off on purpose: Offline -----------------------------------
+
+HOST_TEST(state_machine_an_unreachable_network_ends_offline_not_in_setup) {
+  // Out of range or switched off: opening an access point of its own would not
+  // help, and would leave the radio running after a scheduled window.
+  StateMachine machine(true);
+  for (int i = 0; i < StateMachine::kMaxRetries; ++i) {
+    machine.on_disconnected(/*setup_would_help=*/false);
+  }
+  EXPECT_TRUE(machine.state() == StateMachine::State::Offline);
+}
+
+HOST_TEST(state_machine_a_refused_password_still_ends_in_setup) {
+  StateMachine machine(true);
+  for (int i = 0; i < StateMachine::kMaxRetries; ++i) {
+    machine.on_disconnected(/*setup_would_help=*/true);
+  }
+  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
+}
+
+HOST_TEST(state_machine_radio_down_and_up_round_trip_through_offline) {
+  StateMachine machine(true);
+  machine.on_connected();
+  machine.on_radio_down();
+  EXPECT_TRUE(machine.state() == StateMachine::State::Offline);
+  // A late disconnect event from the stop itself must change nothing.
+  machine.on_disconnected();
+  EXPECT_TRUE(machine.state() == StateMachine::State::Offline);
+  machine.on_radio_up();
+  EXPECT_TRUE(machine.state() == StateMachine::State::Connecting);
+  EXPECT_EQ(machine.retries(), 0);
+}
+
+HOST_TEST(state_machine_radio_down_never_ends_setup) {
+  StateMachine machine(true);
+  machine.on_setup_gesture();
+  machine.on_radio_down();
+  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
+  machine.on_radio_up();
+  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
+}
+
+HOST_TEST(state_machine_gesture_from_offline_enters_setup) {
+  StateMachine machine(true);
+  machine.on_radio_down();
+  machine.on_setup_gesture();
+  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
+}
