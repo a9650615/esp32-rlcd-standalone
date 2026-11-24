@@ -243,6 +243,11 @@ spends the saving permanently to make a facility used minutes a day fast.
 
 ## 4. What is left, in order
 
+*Superseded in part by `2026-11-24-standby-power-round-two.md`: the board was
+found not sleeping at all, items 2 and 3 below turned out to be the wrong
+constraints (the buttons' 10 ms poll and `ui_app`'s 100 ms timer were), and the
+radio now sleeps entirely between scheduled windows.*
+
 1. ~~**Measure it.**~~ Done: -0.30 %/h, about ten times better than the
    baseline, with the estimator reading Steady because the drain is now under
    its detection floor. Eight hours of uptime across the measurement with no

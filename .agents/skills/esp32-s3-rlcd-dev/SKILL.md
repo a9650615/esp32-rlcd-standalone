@@ -252,6 +252,16 @@ now hard-resets afterwards; if that ever goes back to `no_reset`, every probed
 port is left with its application not running - which presents as a board that
 is on USB, flashes fine, and answers neither serial nor network.
 
+## The radio is off by default
+
+Wi-Fi comes up when a source is due or something holds the link (see
+`docs/design/2026-11-24-standby-power-round-two.md`, section 4). For remote work
+that means: a board is reachable for 5 minutes after boot, for 30 seconds after
+each scheduled batch (poll `GET /build`, then push), for 5 minutes after the
+settings update row is used, and for as long as a log client is connected, a
+transfer is running, or setup mode is up. A board that does not answer is usually
+just offline - check the clock before assuming it is dead.
+
 ## Two buttons, three contexts
 
 The buttons change meaning with what is on screen, which is only usable because the screen says what they currently do - the bottom band carries page dots on a carousel page and a button legend on the settings menu. Keep that pairing: a context that reassigns a button without saying so is worse than one that offers less.

@@ -143,7 +143,8 @@ components/ui             all rendering; knows nothing about networks
 components/wifi_config    pure credential/QR/passphrase logic, host-tested
 components/wifi_provision esp_wifi, NVS, captive portal; owns the AppSnapshot
 components/ota            image validation, update session, rollback guard
-components/net_time       SNTP
+components/net_time       the one owner of the time and its source: RTC, last known, SNTP
+components/connectivity   the one owner of whether Wi-Fi is on: sources, holds, the fetch tick
 components/weather        IP geolocation + Open-Meteo
 components/market         TWSE + Yahoo
 components/net_log        log streaming over TCP, off by default
