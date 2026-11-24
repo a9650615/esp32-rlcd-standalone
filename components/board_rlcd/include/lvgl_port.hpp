@@ -4,6 +4,8 @@
 
 #include <esp_err.h>
 
+struct _lv_timer_t;
+
 namespace board {
 
 esp_err_t lvgl_init();
@@ -19,6 +21,29 @@ void lvgl_unlock();
 // configured without panic, so a hang produces log noise forever instead of
 // the reset that would otherwise trigger a rollback.
 uint32_t lvgl_loop_count();
+
+// The LVGL task sleeps for as long as LVGL says nothing is due, and wakes early
+// only for this. Anything that changes what the panel should show from outside
+// the LVGL thread - a published snapshot, a button event - calls it, from any
+// task but not from an interrupt, and the task then runs the UI timer at once
+// instead of at its next period. That is what lets the UI timer be slow: the
+// period bounds the polling of things that cannot announce themselves (the
+// clock minute, a dwell running out), not the latency of things that can.
+void lvgl_wake();
+
+// Registers the timer lvgl_wake() makes ready. Called once, from the LVGL
+// thread (ui::start holds the lock).
+void lvgl_set_service_timer(_lv_timer_t* timer);
+
+// Time the LVGL task has spent inside lv_timer_handler(), and how many passes
+// took long enough to be a repaint rather than a poll. The cost of the
+// carousel, measured rather than estimated.
+struct LvglBusy {
+  uint32_t busy_ms;
+  uint32_t heavy_passes;
+  uint32_t total_passes;
+};
+LvglBusy lvgl_busy();
 
 #ifndef NDEBUG
 // 400x300 at one bit per pixel, rows top to bottom, MSB leftmost, 1 = black.

@@ -19,8 +19,13 @@ namespace board {
 namespace {
 
 constexpr char kTag[] = "board_lvgl";
-constexpr uint32_t kTaskMaxDelayMs = 500;
-constexpr uint32_t kTaskMinDelayMs = 50;
+// An upper bound only, so a stuck timer cannot park the task forever; the
+// rollback guard's liveness count still advances well inside its window. There
+// is no lower bound beyond one tick: the floor of 50 ms this used to carry was
+// what made the task wake twenty times a second to find nothing due.
+constexpr uint32_t kTaskMaxDelayMs = 1000;
+// A pass longer than this was a repaint, not a poll.
+constexpr int64_t kHeavyPassUs = 15'000;
 constexpr size_t kBufferBytes =
     static_cast<size_t>(kWidth) * static_cast<size_t>(kHeight) * sizeof(uint16_t);
 
@@ -33,6 +38,11 @@ uint8_t* buffer_2 = nullptr;
 // enough: the reader compares two samples taken seconds apart and only cares
 // that the value moved, not which pass it landed on.
 std::atomic<uint32_t> lvgl_loops{0};
+std::atomic<uint32_t> lvgl_busy_ms{0};
+std::atomic<uint32_t> lvgl_heavy_passes{0};
+std::atomic<bool> g_service_requested{false};
+TaskHandle_t g_lvgl_task = nullptr;
+lv_timer_t* g_service_timer = nullptr;
 
 // LVGL reads the clock through this instead of being told the time by a
 // periodic timer. The timer it replaces fired every 25 ms - 40 wakeups a
@@ -167,19 +177,26 @@ void lvgl_task(void*) {
   uint32_t task_delay_ms = kTaskMaxDelayMs;
   for (;;) {
     if (lvgl_lock(-1)) {
+      if (g_service_requested.exchange(false) && g_service_timer != nullptr) {
+        lv_timer_ready(g_service_timer);
+      }
+      const int64_t start_us = esp_timer_get_time();
       task_delay_ms = lv_timer_handler();
+      const int64_t spent_us = esp_timer_get_time() - start_us;
       lvgl_unlock();
+      lvgl_busy_ms.fetch_add(static_cast<uint32_t>(spent_us / 1000),
+                             std::memory_order_relaxed);
+      if (spent_us >= kHeavyPassUs) {
+        lvgl_heavy_passes.fetch_add(1, std::memory_order_relaxed);
+      }
       // Counted after the unlock, so it advances only on a pass that both
       // took the lock and came back out of LVGL - the two things a hung
       // render stops doing.
       lvgl_loops.fetch_add(1, std::memory_order_relaxed);
     }
-    if (task_delay_ms > kTaskMaxDelayMs) {
-      task_delay_ms = kTaskMaxDelayMs;
-    } else if (task_delay_ms < kTaskMinDelayMs) {
-      task_delay_ms = kTaskMinDelayMs;
-    }
-    vTaskDelay(pdMS_TO_TICKS(task_delay_ms));
+    if (task_delay_ms > kTaskMaxDelayMs) task_delay_ms = kTaskMaxDelayMs;
+    // The delay LVGL asked for, or an early wake from lvgl_wake().
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(task_delay_ms) + 1);
   }
 }
 
@@ -261,7 +278,7 @@ esp_err_t lvgl_init() {
   lv_tick_set_cb(lvgl_tick_from_esp_timer);
 
   const BaseType_t task_result = xTaskCreatePinnedToCore(
-      lvgl_task, "LVGL", 8 * 1024, nullptr, 5, nullptr, 0);
+      lvgl_task, "LVGL", 8 * 1024, nullptr, 5, &g_lvgl_task, 0);
   if (task_result != pdPASS) {
     ESP_LOGE(kTag, "LVGL task creation failed");
     cleanup_lvgl();
@@ -304,6 +321,19 @@ bool framebuffer_snapshot(uint8_t* out, size_t length) {
   return board::display().read_row_major(out, length);
 }
 #endif
+
+void lvgl_wake() {
+  g_service_requested.store(true, std::memory_order_relaxed);
+  if (g_lvgl_task != nullptr) xTaskNotifyGive(g_lvgl_task);
+}
+
+void lvgl_set_service_timer(_lv_timer_t* timer) { g_service_timer = timer; }
+
+LvglBusy lvgl_busy() {
+  return {lvgl_busy_ms.load(std::memory_order_relaxed),
+          lvgl_heavy_passes.load(std::memory_order_relaxed),
+          lvgl_loops.load(std::memory_order_relaxed)};
+}
 
 uint32_t lvgl_loop_count() {
   return lvgl_loops.load(std::memory_order_relaxed);

@@ -27,7 +27,14 @@ namespace ui {
 namespace {
 
 constexpr char kTag[] = "ui_app";
-constexpr uint32_t kTimerPeriodMs = 100;
+// What the UI timer polls for is the things that cannot announce themselves: a
+// dwell running out, a tray indicator changing state, the clock. Everything that
+// can announce itself - a published snapshot, a button event - wakes the timer
+// through board::lvgl_wake() instead, so the period bounds how late a carousel
+// page turns (half a second on a twelve-second dwell), not how fast the panel
+// answers a press. It was 100 ms, which with the task's own floor was twenty
+// wakeups a second for a panel that changes about once a minute.
+constexpr uint32_t kTimerPeriodMs = 500;
 
 struct Runtime {
   UiContext context;
@@ -110,6 +117,7 @@ void (*g_update_handler)(bool install) = nullptr;
 // which case cycling the Volume row simply reports nothing rather than
 // crashing on a null call.
 void (*g_volume_changed_handler)() = nullptr;
+void (*g_airplay_changed_handler)(bool) = nullptr;
 
 // The subset of AppSnapshot that non-UI FreeRTOS tasks (wifi_provision, the
 // battery monitor, and now the indoor/weather/market/net_time providers)
@@ -709,6 +717,10 @@ void timer_callback(lv_timer_t* timer) {
 
   if (settings_action == SettingsAction::VolumeChanged) {
     if (g_volume_changed_handler != nullptr) g_volume_changed_handler();
+  } else if (settings_action == SettingsAction::AirplayChanged) {
+    if (g_airplay_changed_handler != nullptr) {
+      g_airplay_changed_handler(ui::airplay_enabled());
+    }
   } else if (settings_action == SettingsAction::StartUpdateCheck) {
     runtime->context.settings_status = text(Text::SettingsChecking);
     if (g_update_handler != nullptr) g_update_handler(false);
@@ -820,6 +832,7 @@ bool start(const app_core::AppSnapshot& snapshot) {
   if (g_runtime.timer == nullptr) {
     return false;
   }
+  board::lvgl_set_service_timer(g_runtime.timer);
   ESP_LOGI(kTag, "UI timer started period_ms=%u", kTimerPeriodMs);
   return true;
 }
@@ -830,6 +843,12 @@ void publish_snapshot(const app_core::AppSnapshot& snapshot) {
   g_published_snapshot = snapshot;
   g_published_dirty = true;
   xSemaphoreGive(g_publish_mutex);
+  // Outside the mutex: the LVGL thread takes it while holding the LVGL lock.
+  board::lvgl_wake();
+}
+
+void set_airplay_changed_handler(void (*handler)(bool enabled)) {
+  g_airplay_changed_handler = handler;
 }
 
 void set_setup_gesture_handler(void (*handler)()) {

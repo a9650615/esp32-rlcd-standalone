@@ -57,6 +57,11 @@ void set_update_status(const std::string& status,
 // time this runs the menu has already committed to it.
 void set_volume_changed_handler(void (*handler)());
 
+// Called on the LVGL thread when the AirPlay row is toggled, with the new state.
+// Must return at once: starting or stopping the receiver is a network job, so
+// the handler hands it to the scheduler and returns.
+void set_airplay_changed_handler(void (*handler)(bool enabled));
+
 // Address-sensitive owner retained by the caller for the host's entire LVGL
 // lifetime. LVGL stores a pointer to this exact instance in the host delete
 // callback; initialize/reset it in place and never copy or move it.

@@ -55,6 +55,16 @@ class ButtonFilter {
     return events;
   }
 
+  // True when nothing is held and nothing is mid-debounce, so that calling
+  // sample() again would change nothing until a pin moves. The polling task
+  // sleeps on this: while it is true there is nothing to poll for, and the next
+  // sample is worth taking only once an edge says a button moved.
+  bool idle() const {
+    return !key_.stable_pressed && key_.candidate_samples == 0 &&
+           !boot_.stable_pressed && boot_.candidate_samples == 0 &&
+           !key_long_press_fired_ && !boot_long_press_fired_;
+  }
+
  private:
   struct State {
     bool stable_pressed = false;
@@ -124,7 +134,9 @@ class ButtonFilter {
 };
 
 #ifdef ESP_PLATFORM
-// Initializes the input pins and starts the polling task. Call only after
+// Initializes the input pins and starts the task that samples them. It samples
+// every 10 ms while a button is down or settling and not at all otherwise: an
+// edge wakes it, including from light sleep. Call only after
 // PSRAM, display, and LVGL startup has completed.
 esp_err_t buttons_start();
 QueueHandle_t button_event_queue();

@@ -193,3 +193,44 @@ HOST_TEST(button_long_presses_do_not_bleed_between_key_and_boot) {
   expect_events(filter.sample(true, false), {ButtonEvent::EnterSetup});
 }
 
+
+// --- idle(): what the interrupt-driven polling task sleeps on ----------------
+
+HOST_TEST(button_filter_is_idle_until_a_pin_moves_and_again_once_it_has_settled) {
+  ButtonFilter filter;
+  EXPECT_TRUE(filter.idle());
+  // A pin going low starts a debounce: not idle, so the task keeps sampling.
+  filter.sample(true, false);
+  EXPECT_TRUE(!filter.idle());
+  filter.sample(true, false);
+  filter.sample(true, false);
+  // Settled pressed: still not idle, a long press may be coming.
+  EXPECT_TRUE(!filter.idle());
+  // Released: the release itself is debounced, and the task must see it through.
+  filter.sample(false, false);
+  EXPECT_TRUE(!filter.idle());
+  filter.sample(false, false);
+  expect_events(filter.sample(false, false), {ButtonEvent::Previous});
+  // Settled released: nothing left to watch, the task may sleep.
+  EXPECT_TRUE(filter.idle());
+}
+
+HOST_TEST(button_filter_is_not_idle_while_a_long_press_is_held_and_idle_after_it) {
+  ButtonFilter filter;
+  for (std::size_t i = 0; i < ButtonFilter::kLongPressSamples + 5; ++i) {
+    filter.sample(false, true);
+    EXPECT_TRUE(!filter.idle());
+  }
+  // The long press fired; its release is swallowed, and the filter then rests.
+  filter.sample(false, false);
+  filter.sample(false, false);
+  expect_events(filter.sample(false, false), {});
+  EXPECT_TRUE(filter.idle());
+}
+
+HOST_TEST(a_bounce_that_never_settles_does_not_leave_the_filter_busy_forever) {
+  ButtonFilter filter;
+  filter.sample(true, false);
+  filter.sample(false, false);  // candidate reverts to the stable state
+  EXPECT_TRUE(filter.idle());
+}

@@ -40,6 +40,7 @@
 #include <esp_pm.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/idf_additions.h>
 #include <freertos/task.h>
@@ -694,6 +695,31 @@ int g_charge_offset_mv = 0;
         // it at the publish cadence would both blur it against 30 s of drift
         // and be unable to react any faster than the thing it is trying to
         // beat.
+#if CONFIG_PM_PROFILING
+// Which power-management locks are held, for how long, and how many times the
+// core entered light sleep, as log lines. Compiled in only when the build asks
+// for PM profiling (CONFIG_PM_PROFILING=y, off by default because it costs a
+// little in every lock operation): it is the instrument that answers "why is
+// the board not sleeping" with a lock name instead of a guess, and it is how the
+// wakeup rate before and after a power change is measured.
+void log_pm_profile() {
+  char* text = nullptr;
+  size_t size = 0;
+  FILE* stream = open_memstream(&text, &size);
+  if (stream == nullptr) return;
+  esp_pm_dump_locks(stream);
+  fclose(stream);
+  for (char* line = text; line != nullptr && *line != 0;) {
+    char* end = std::strchr(line, '\n');
+    if (end != nullptr) *end = 0;
+    ESP_LOGI("pm_profile", "%s", line);
+    if (end == nullptr) break;
+    line = end + 1;
+  }
+  free(text);
+}
+#endif
+
         if (g_previous_tick_valid) {
           const int step = slope_mv - g_previous_tick_mv;
           if (step >= kCableStepMillivolts || step <= -kCableStepMillivolts) {
@@ -808,6 +834,20 @@ int g_charge_offset_mv = 0;
         // threshold, so before this the panel showed a discharging icon for
         // the entire hours-long climb - the whole span where someone actually
         // wants to know a charger is attached. Nothing but a charger makes a
+#if CONFIG_PM_PROFILING
+      log_pm_profile();
+#endif
+      // What the panel costs, measured: time the LVGL task has spent working,
+      // and how many of its passes were repaints rather than polls. Divide by
+      // uptime for the duty, by passes for the cost of one transition.
+      {
+        const board::LvglBusy busy = board::lvgl_busy();
+        ESP_LOGI(kTag, "power: lvgl busy %u ms over %u passes, %u repaints, uptime %u s",
+                 static_cast<unsigned>(busy.busy_ms),
+                 static_cast<unsigned>(busy.total_passes),
+                 static_cast<unsigned>(busy.heavy_passes),
+                 static_cast<unsigned>(esp_timer_get_time() / 1'000'000));
+      }
         // cell gain that much voltage; see voltage_is_rising().
         // The fit is taken once and thresholded here rather than through
         // voltage_is_falling()/voltage_is_rising(), which are the same two
@@ -1405,7 +1445,7 @@ extern "C" void app_main() {
                    "be confirmed");
   }
 
-  if (xTaskCreate(&battery_monitor_task, "battery_monitor", 3072, nullptr,
+  if (xTaskCreate(&battery_monitor_task, "battery_monitor", 4096, nullptr,
                   tskIDLE_PRIORITY + 1, nullptr) != pdPASS) {
     // Non-fatal: the carousel and Wi-Fi already run without battery data.
     ESP_LOGE(kTag, "battery monitor task creation failed");
