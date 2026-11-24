@@ -862,50 +862,20 @@ void log_pm_profile() {
         // answers within a sample, and while its hold lasts it outranks the
         // slope, which is still half pre-event.
         //
-        // level_high && !falling is the cell parked at the charger's CV
-        // setpoint: the level rules out a cell that is simply discharged, the
-        // direction rules out a full one that was unplugged and still reads
-        // high - the case that showed a charging icon for an hour after the
-        // cable came out.
-        //
-        // rising is every other state of charge. A cell at half charge sits
-        // around 3.85 V on the charger, 300 mV below the level rule's
-        // threshold, so before this the panel showed a discharging icon for
-        // the entire hours-long climb - the whole span where someone actually
-        // wants to know a charger is attached. Nothing but a charger makes a
-        // cell gain that much voltage; see voltage_is_rising().
-        // The fit is taken once and thresholded here rather than through
-        // voltage_is_falling()/voltage_is_rising(), which are the same two
-        // comparisons wrapped for callers that only want an answer. This one
-        // needs two things a bool cannot carry: the third state, "the window
-        // has not spanned enough to have an opinion" - which is what
-        // direction_known publishes, so a renderer can tell it apart from
-        // "flat" - and the number itself, which goes in the log. Two bools
-        // are what let a window that could never be fitted look exactly like
-        // a cell that was not moving, for weeks.
+        // The fit is taken once and thresholded inside the rule, and logged
+        // with every input: "unknown" (the window has not spanned eleven
+        // minutes), "flat" and "falling" are different states that all read
+        // as not-charging, and the number is what makes a wrong call
+        // diagnosable from a capture.
         const int slope_seconds = static_cast<int>(kBatterySlopePeriodMs / 1000);
         app_core::ChargingEvidence evidence;
         evidence.slope_known = app_core::battery_voltage_slope(
             g_battery_slope_mv, g_battery_slope_count, slope_seconds,
-            &slope_mv_per_hour);
-        const bool falling =
-            direction_known &&
-            slope_mv_per_hour < app_core::kDischargeSlopeMillivoltsPerHour;
-        const bool rising =
-            direction_known &&
-            slope_mv_per_hour > app_core::kChargingRiseMillivoltsPerHour;
-        const bool level_high = app_core::voltage_suggests_charging(
-            g_battery_recent_mv, g_battery_recent_count);
-        const bool measured = rising || (level_high && !falling);
-        battery.direction_known = direction_known || g_cable_hold_ticks > 0;
-        battery.charging =
-            g_cable_hold_ticks > 0 ? g_cable_step_charging : measured;
-        // Logged here rather than beside the raw reading above, because that
-        // log runs before this assignment - a first attempt printed the
-        // default-constructed false for every sample and read as "the fix
-        // works". Every input, not just the result: "high but falling",
-        // "not high", and "climbing from half charge" are different states,
-        // and the first two produce the same icon.
+            &evidence.slope_mv_per_hour);
+        if (g_cable_hold_ticks > 0) {
+          evidence.fresh_cable_step = g_cable_step_charging ? 1 : -1;
+        }
+        battery.charging = app_core::battery_is_charging(evidence);
         ESP_LOGI(kTag,
                  "battery charging=%d (slope=%.1f mV/h known=%d, cable step "
                  "%+d hold %d, %d of %d slope samples)",
