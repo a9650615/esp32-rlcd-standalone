@@ -31,10 +31,17 @@ constexpr char kTag[] = "ui_app";
 // dwell running out, a tray indicator changing state, the clock. Everything that
 // can announce itself - a published snapshot, a button event - wakes the timer
 // through board::lvgl_wake() instead, so the period bounds how late a carousel
-// page turns (half a second on a twelve-second dwell), not how fast the panel
-// answers a press. It was 100 ms, which with the task's own floor was twenty
-// wakeups a second for a panel that changes about once a minute.
-constexpr uint32_t kTimerPeriodMs = 500;
+// page turns (a second on a twelve-second dwell), not how fast the panel
+// answers a press.
+//
+// 100 ms, then 500 ms, now a second. Measured on the board with per-task run-time
+// stats, offline: the LVGL task made 2.0 passes a second at 500 ms, which was 62%
+// of the board's 3.3 light-sleep wakeups a second, and each wake keeps the CPU at
+// full speed for about 22 ms (CPU_MAX 9.4% of the time against 1.3% of two cores
+// actually running tasks). A second halves the UI's share. The next step, noted
+// rather than taken because it needs hooks from the tray and media registries so
+// that their changes announce themselves, is a deadline-driven period.
+constexpr uint32_t kTimerPeriodMs = 1000;
 
 struct Runtime {
   UiContext context;

@@ -692,6 +692,31 @@ int g_cable_hold_ticks = 0;
 // leaves the percentage uncorrected rather than corrected by a guess.
 int g_charge_offset_mv = 0;
 
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+// Per-task CPU time since boot, one line per task, as log lines. The answer to
+// "what is keeping the core awake" when the power-management lock table says only
+// that a core is busy: it names the task. Cumulative, so two captures are
+// subtracted to see a window. Compiled in only with
+// CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y (with CONFIG_FREERTOS_USE_TRACE_FACILITY and
+// CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS), which adds a counter read to
+// every context switch, so it is for measuring builds, not for the board that
+// is used.
+void log_task_runtime() {
+  char* text = static_cast<char*>(
+      heap_caps_malloc(2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (text == nullptr) return;
+  vTaskGetRunTimeStats(text);
+  for (char* line = text; *line != 0;) {
+    char* end = std::strchr(line, '\n');
+    if (end != nullptr) *end = 0;
+    if (*line != 0) ESP_LOGI("task_stats", "%s", line);
+    if (end == nullptr) break;
+    line = end + 1;
+  }
+  heap_caps_free(text);
+}
+#endif
+
 #if CONFIG_PM_PROFILING
 // Which power-management locks are held, for how long, and how many times the
 // core entered light sleep, as log lines. Compiled in only when the build asks
@@ -833,6 +858,9 @@ void log_pm_profile() {
                static_cast<int>(esp_sleep_get_wakeup_cause()));
 #if CONFIG_PM_PROFILING
       log_pm_profile();
+#endif
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+      log_task_runtime();
 #endif
       // What the panel costs, measured: time the LVGL task has spent working,
       // and how many of its passes were repaints rather than polls. Divide by
