@@ -43,6 +43,9 @@ class Display {
                               size_t length);
   esp_err_t reset();
   esp_err_t controller_init();
+  // The address window and the frame itself; refresh() wraps it in the mode
+  // switch.
+  esp_err_t write_frame();
   void release_resources();
   void init_portrait_lut();
   void init_landscape_lut();

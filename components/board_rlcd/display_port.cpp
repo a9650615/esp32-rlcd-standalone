@@ -29,33 +29,44 @@ constexpr size_t kPixelCount =
 
 // ST7305 drive mode, from the Sitronix datasheet (V0.2, 8.1.22 / 8.1.23 and
 // 8.2.3): 0x38 is High Power Mode, which scans the panel at the HFRA rate
-// (25.5 Hz here, set by 0xD8 = 0x80 0xE9 with HFRA = 0); 0x39 is Low Power
-// Mode, which scans at the LFRA rate. The B2 byte this file writes is 0x02,
-// so LFRA = 2, which the datasheet's table gives as 1 Hz.
+// (25.5 Hz here, set by 0xD8 = 0x80 0xE9 with HFRA = 0); 0x39 is Low Power Mode,
+// which scans at the LFRA rate. The B2 byte this file writes is 0x02, so LFRA =
+// 2, which the datasheet's table gives as 1 Hz.
 //
 // The vendor init ended in 0x38 and so did this file's until now, which means
-// the controller has spent the board's whole life redrawing an unchanged
-// picture 25 times a second. The previous standby analysis ruled the panel out
-// by how often the firmware flushes (a handful a minute), and never looked at
-// how often the controller refreshes itself, which is what this selects.
+// the controller spent the board's whole life redrawing an unchanged picture 25
+// times a second. The previous standby analysis ruled the panel out by how often
+// the firmware flushes, and never looked at how often the controller refreshes
+// itself, which is what this selects.
 //
-// The datasheet's own reference init (7.9.2) ends with 0x39 and then 0x29, in
-// exactly the order used here. Two things about switching, both checked
-// against the datasheet rather than assumed:
-//  - 7.11 says to rewrite the source-voltage registers (C1/C2/C4/C5, then C9)
-//    when changing mode. Those registers hold four "mode" voltage sets and C9
-//    selects one; this init writes the same value into all four, so there is
-//    nothing different to select and the step has no content here. If the
-//    voltages are ever tuned per mode, that is where it would go.
-//  - RAM writes are not restricted in LPM. The only visible consequence is
-//    latency: a changed frame appears at the next 1 Hz scan, at most about a
-//    second after the flush, which this carousel (12 s dwell) cannot show.
+// The picture rests in LPM. A change does not: a frame written in LPM reaches the
+// glass as the next scan sweeps across it, about a second at 1 Hz, and that reads
+// as a slow left-to-right wipe on every page change. (An earlier version of this
+// comment called that latency invisible against a 12 s dwell. It was wrong; the
+// sweep is what a person sees.) So refresh() is the one place that knows about
+// modes: it switches to HPM for the flush, lets the new frame be scanned out at
+// 25.5 Hz, and returns to LPM. Callers see a flush, not a mode.
 //
-// Whether 1 Hz is acceptable to the eye (flicker, contrast, ghosting) is a
-// property of the physical glass. Nothing in firmware can see it, and the
-// rollback guard cannot either. Raise LFRA in the B2 byte below (0x03 = 2 Hz,
-// 0x04 = 4 Hz) or return to 0x38 if it is not.
-constexpr uint8_t kPowerModeCommand = 0x39;
+// The switch follows the datasheet's own sequences (7.11): after 0x38, wait 300 ms
+// (the supply rails change over); after 0x39, wait 100 ms. 7.11 also rewrites the
+// source-voltage registers (C1/C2/C4/C5, then C9) on a change. Those hold four
+// per-mode voltage sets and C9 selects one; this init writes the same value into
+// all four, so there is nothing different to select and the step has no content
+// here. If the voltages are ever tuned per mode, that is where they go.
+//
+// Cost: about half a second per flush with the panel in HPM and the LVGL task
+// asleep in a delay, once per page change or clock minute. Cheaper alternatives
+// are raising LFRA (B2 = 0x05 is 8 Hz, a sweep of 125 ms) and skipping the
+// 300 ms settle, which the datasheet does not allow. Whether LPM at 1 Hz has any
+// flicker, contrast or ghosting cost at rest is a property of the glass; nothing
+// in firmware can see it, and the rollback guard cannot either.
+constexpr uint8_t kHighPowerModeCommand = 0x38;
+constexpr uint8_t kLowPowerModeCommand = 0x39;
+constexpr int kModeSwitchToHpmSettleMs = 300;
+constexpr int kModeSwitchToLpmSettleMs = 100;
+// Three HFRA frames at 25.5 Hz (39 ms each): the new frame is on the glass after
+// one, the rest is margin for a scan that began just before the write landed.
+constexpr int kFrameScanOutMs = 120;
 
 }  // namespace
 
@@ -325,7 +336,7 @@ esp_err_t Display::controller_init() {
       (result = write(0x2B, page, sizeof(page))) != ESP_OK ||
       (result = write(0x35, c35, sizeof(c35))) != ESP_OK ||
       (result = write(0xD0, d0, sizeof(d0))) != ESP_OK ||
-      (result = send_command(kPowerModeCommand)) != ESP_OK ||
+      (result = send_command(kLowPowerModeCommand)) != ESP_OK ||
       (result = send_command(0x29)) != ESP_OK) {
     return result;
   }
@@ -392,6 +403,19 @@ esp_err_t Display::refresh() {
   if (io_handle_ == nullptr || display_buffer_ == nullptr) {
     return ESP_ERR_INVALID_STATE;
   }
+  // High Power Mode for the flush, then back to rest. See kHighPowerModeCommand.
+  // The drop back is attempted whatever happened in between, so that a failed
+  // transfer cannot leave the controller scanning at 25 Hz for good.
+  esp_err_t result = send_command(kHighPowerModeCommand);
+  if (result == ESP_OK) vTaskDelay(pdMS_TO_TICKS(kModeSwitchToHpmSettleMs));
+  const esp_err_t written = result == ESP_OK ? write_frame() : result;
+  if (written == ESP_OK) vTaskDelay(pdMS_TO_TICKS(kFrameScanOutMs));
+  result = send_command(kLowPowerModeCommand);
+  if (result == ESP_OK) vTaskDelay(pdMS_TO_TICKS(kModeSwitchToLpmSettleMs));
+  return written != ESP_OK ? written : result;
+}
+
+esp_err_t Display::write_frame() {
   esp_err_t result = send_command(0x2A);  // Column Address Set
   if (result != ESP_OK) {
     return result;
