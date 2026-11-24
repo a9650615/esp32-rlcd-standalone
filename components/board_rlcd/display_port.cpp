@@ -27,6 +27,36 @@ constexpr size_t kFramebufferBytes =
 constexpr size_t kPixelCount =
     static_cast<size_t>(kWidth) * static_cast<size_t>(kHeight);
 
+// ST7305 drive mode, from the Sitronix datasheet (V0.2, 8.1.22 / 8.1.23 and
+// 8.2.3): 0x38 is High Power Mode, which scans the panel at the HFRA rate
+// (25.5 Hz here, set by 0xD8 = 0x80 0xE9 with HFRA = 0); 0x39 is Low Power
+// Mode, which scans at the LFRA rate. The B2 byte this file writes is 0x02,
+// so LFRA = 2, which the datasheet's table gives as 1 Hz.
+//
+// The vendor init ended in 0x38 and so did this file's until now, which means
+// the controller has spent the board's whole life redrawing an unchanged
+// picture 25 times a second. The previous standby analysis ruled the panel out
+// by how often the firmware flushes (a handful a minute), and never looked at
+// how often the controller refreshes itself, which is what this selects.
+//
+// The datasheet's own reference init (7.9.2) ends with 0x39 and then 0x29, in
+// exactly the order used here. Two things about switching, both checked
+// against the datasheet rather than assumed:
+//  - 7.11 says to rewrite the source-voltage registers (C1/C2/C4/C5, then C9)
+//    when changing mode. Those registers hold four "mode" voltage sets and C9
+//    selects one; this init writes the same value into all four, so there is
+//    nothing different to select and the step has no content here. If the
+//    voltages are ever tuned per mode, that is where it would go.
+//  - RAM writes are not restricted in LPM. The only visible consequence is
+//    latency: a changed frame appears at the next 1 Hz scan, at most about a
+//    second after the flush, which this carousel (12 s dwell) cannot show.
+//
+// Whether 1 Hz is acceptable to the eye (flicker, contrast, ghosting) is a
+// property of the physical glass. Nothing in firmware can see it, and the
+// rollback guard cannot either. Raise LFRA in the B2 byte below (0x03 = 2 Hz,
+// 0x04 = 4 Hz) or return to 0x38 if it is not.
+constexpr uint8_t kPowerModeCommand = 0x39;
+
 }  // namespace
 
 Display::~Display() { release_resources(); }
@@ -295,7 +325,7 @@ esp_err_t Display::controller_init() {
       (result = write(0x2B, page, sizeof(page))) != ESP_OK ||
       (result = write(0x35, c35, sizeof(c35))) != ESP_OK ||
       (result = write(0xD0, d0, sizeof(d0))) != ESP_OK ||
-      (result = send_command(0x38)) != ESP_OK ||
+      (result = send_command(kPowerModeCommand)) != ESP_OK ||
       (result = send_command(0x29)) != ESP_OK) {
     return result;
   }
