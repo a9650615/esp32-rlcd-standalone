@@ -25,10 +25,14 @@ namespace connectivity {
 using Ms = uint64_t;
 inline constexpr Ms kForever = UINT64_MAX;
 
-// A source that comes due within this much of a batch rides along rather than
-// forcing the radio up again a few minutes later. Bounds the number of
-// associations per day, which is what each one costs.
-inline constexpr Ms kBatchSlackMs = 10 * 60 * 1000;
+// The minimum fetch unit. The radio comes up only on a multiple of this (on the
+// board's monotonic clock), so every source that falls due between two ticks
+// shares one association instead of each asking for its own: a source due at
+// 10:03 and another at 10:07 run together at 10:10. That bounds the number of
+// associations per day to the number of ticks, whatever the sources ask for.
+// Two things are exempt because a person is waiting: the boot batch, and a
+// source made due now with request_run() (the AirPlay switch).
+inline constexpr Ms kFetchTickMs = 10 * 60 * 1000;
 
 // What a hold needs from the link.
 enum class Need : uint8_t {
@@ -56,6 +60,10 @@ class Policy {
   int add_source(const char* name);
   int add_hold(const char* name, Need need);
 
+  // due_ms is when the source wants fresh data; 0 means now, immediately, and
+  // is the only value that is not rounded up to the tick grid. A source has one
+  // slot, so a second request from the same source replaces the first rather
+  // than queueing behind it - duplicates coalesce by construction.
   void set_due(int source, Ms due_ms);
   // Pushes a source's due time out by delay_ms from now - the common shape,
   // for a source that has just run and knows when it next matters.
@@ -88,8 +96,12 @@ class Policy {
   };
   Decision decide(Ms now) const;
 
-  // Sources that should run in this window: those due now, plus those due
-  // within kBatchSlackMs. Returns how many were written.
+  // When a source will actually run: its due time rounded up to the next tick,
+  // 0 for "immediately", kForever for never.
+  Ms runnable_at(int source) const;
+
+  // Sources that should run in this window: every one whose runnable time has
+  // come. Returns how many were written.
   int batch(Ms now, int* out, int capacity) const;
 
   // Association outcome, for the backoff above.
@@ -111,6 +123,7 @@ class Policy {
   Hold holds_[kMaxHolds];
   int source_count_ = 0;
   int hold_count_ = 0;
+  Ms due_of(int source) const;
   Ms backoff_until_ms_ = 0;
   int consecutive_failures_ = 0;
 };

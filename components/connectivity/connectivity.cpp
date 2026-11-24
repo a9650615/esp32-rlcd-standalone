@@ -229,6 +229,14 @@ HoldId add_hold(const char* name, Need need) {
   return g_policy.add_hold(name, need);
 }
 
+void request_run(int source) {
+  {
+    Lock lock;
+    g_policy.set_due(source, 0);
+  }
+  wake_task();
+}
+
 esp_err_t start(const LinkDriver& driver) {
   if (g_task != nullptr) return ESP_OK;
   g_driver = driver;

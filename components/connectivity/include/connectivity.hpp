@@ -60,6 +60,10 @@ inline constexpr uint32_t kLinkUpTimeoutMs = 25'000;
 int add_source(const char* name, SourceFn fn);
 HoldId add_hold(const char* name, Need need);
 
+// Makes a source due now, for a source whose work depends on something a person
+// just changed (the AirPlay switch). The radio comes up for it like any other.
+void request_run(int source);
+
 // Takes the task that runs the batches. Call once, with Wi-Fi initialised.
 esp_err_t start(const LinkDriver& driver);
 

@@ -28,6 +28,18 @@ void Policy::reschedule(int source, Ms now, Ms delay_ms) {
   set_due(source, due);
 }
 
+Ms Policy::runnable_at(int source) const {
+  const Ms due = due_of(source);
+  if (due == kForever || due == 0) return due;
+  const Ms rounded = (due + kFetchTickMs - 1) / kFetchTickMs * kFetchTickMs;
+  return rounded < due ? kForever : rounded;  // overflow guard
+}
+
+Ms Policy::due_of(int source) const {
+  return source >= 0 && source < source_count_ ? sources_[source].due_ms
+                                               : kForever;
+}
+
 Ms Policy::due(int source) const {
   return source >= 0 && source < source_count_ ? sources_[source].due_ms
                                                : kForever;
@@ -76,7 +88,7 @@ Policy::Decision Policy::decide(Ms now) const {
   }
   bool any_due = false;
   for (int i = 0; i < source_count_; ++i) {
-    const Ms due = sources_[i].due_ms;
+    const Ms due = runnable_at(i);
     if (due == kForever) continue;
     if (due <= now) {
       any_due = true;
@@ -95,11 +107,9 @@ Policy::Decision Policy::decide(Ms now) const {
 
 int Policy::batch(Ms now, int* out, int capacity) const {
   int n = 0;
-  const Ms horizon = now >= kForever - kBatchSlackMs ? kForever
-                                                      : now + kBatchSlackMs;
   for (int i = 0; i < source_count_ && n < capacity; ++i) {
-    const Ms due = sources_[i].due_ms;
-    if (due != kForever && due <= horizon) out[n++] = i;
+    const Ms at = runnable_at(i);
+    if (at != kForever && at <= now) out[n++] = i;
   }
   return n;
 }

@@ -40,21 +40,56 @@ HOST_TEST(a_source_that_never_needs_the_network_again_never_wakes_the_radio) {
   EXPECT_EQ(d.wake_ms, kForever);
 }
 
-HOST_TEST(a_batch_takes_what_is_due_and_what_is_due_soon_but_not_what_is_far_off) {
+HOST_TEST(due_times_are_rounded_up_to_the_fetch_tick_except_now) {
   Policy p;
-  const int due_now = p.add_source("now");
-  const int soon = p.add_source("soon");
+  const int now = p.add_source("now");
+  const int a = p.add_source("a");
+  const int on_tick = p.add_source("on_tick");
+  p.set_due(a, 10 * kMin + 1);
+  p.set_due(on_tick, 20 * kMin);
+  EXPECT_EQ(p.runnable_at(now), 0u);
+  EXPECT_EQ(p.runnable_at(a), 20 * kMin);
+  EXPECT_EQ(p.runnable_at(on_tick), 20 * kMin);
+}
+
+HOST_TEST(sources_due_between_ticks_share_one_association) {
+  Policy p;
+  const int a = p.add_source("a");
+  const int b = p.add_source("b");
   const int far = p.add_source("far");
   const int never = p.add_source("never");
-  p.set_due(due_now, 100 * kMin);
-  p.set_due(soon, 105 * kMin);
-  p.set_due(far, 100 * kMin + connectivity::kBatchSlackMs + 1);
+  p.set_due(a, 103 * kMin);       // 10:03 relative to a tick grid of 10 min
+  p.set_due(b, 107 * kMin);
+  p.set_due(far, 111 * kMin);
   p.set_due(never, kForever);
+  // Before the tick nothing runs and the radio stays off, waking at the tick.
+  auto d = p.decide(105 * kMin);
+  EXPECT_TRUE(!d.link_up);
+  EXPECT_EQ(d.wake_ms, 110 * kMin);
+  // At the tick both run together; the one due after it waits for the next.
+  d = p.decide(110 * kMin);
+  EXPECT_TRUE(d.link_up);
+  EXPECT_TRUE(d.batch_due);
   int ids[8];
-  const int n = p.batch(100 * kMin, ids, 8);
+  const int n = p.batch(110 * kMin, ids, 8);
   EXPECT_EQ(n, 2);
-  EXPECT_EQ(ids[0], due_now);
-  EXPECT_EQ(ids[1], soon);
+  EXPECT_EQ(ids[0], a);
+  EXPECT_EQ(ids[1], b);
+  (void)far;
+}
+
+HOST_TEST(a_second_request_from_a_source_replaces_the_first_instead_of_queueing) {
+  Policy p;
+  const int a = p.add_source("a");
+  p.set_due(a, 50 * kMin);
+  p.set_due(a, 70 * kMin);
+  EXPECT_EQ(p.runnable_at(a), 70 * kMin);
+  int ids[8];
+  EXPECT_EQ(p.batch(60 * kMin, ids, 8), 0);
+  EXPECT_EQ(p.batch(70 * kMin, ids, 8), 1);
+  // And asking again for now is the one way to jump the grid.
+  p.set_due(a, 0);
+  EXPECT_EQ(p.batch(61 * kMin, ids, 8), 1);
 }
 
 HOST_TEST(reschedule_pushes_a_source_out_and_saturates_on_forever) {
@@ -62,6 +97,7 @@ HOST_TEST(reschedule_pushes_a_source_out_and_saturates_on_forever) {
   const int a = p.add_source("a");
   p.reschedule(a, 1000, 5 * kMin);
   EXPECT_EQ(p.due(a), 1000 + 5 * kMin);
+  EXPECT_EQ(p.runnable_at(a), connectivity::kFetchTickMs);
   p.reschedule(a, 1000, kForever);
   EXPECT_EQ(p.due(a), kForever);
 }
