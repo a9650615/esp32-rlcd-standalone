@@ -5,6 +5,8 @@ namespace {
 
 VolumePreset g_volume_preset = VolumePreset::Medium;
 void (*g_volume_preset_store)(VolumePreset) = nullptr;
+bool g_airplay_enabled = false;
+void (*g_airplay_store)(bool) = nullptr;
 
 // Runtime, Battery, and Firmware are display-only: activate() returns None
 // for all three (see below), so pressing select on one does nothing. That
@@ -36,6 +38,22 @@ void set_volume_preset(VolumePreset value) {
 
 void set_volume_preset_store_handler(void (*handler)(VolumePreset value)) {
   g_volume_preset_store = handler;
+}
+
+bool airplay_enabled() { return g_airplay_enabled; }
+
+void set_airplay_enabled(bool enabled) {
+  if (enabled == g_airplay_enabled) return;
+  g_airplay_enabled = enabled;
+  if (g_airplay_store != nullptr) g_airplay_store(enabled);
+}
+
+void set_airplay_store_handler(void (*handler)(bool enabled)) {
+  g_airplay_store = handler;
+}
+
+const char* airplay_name(bool enabled) {
+  return enabled ? text(Text::ValueOn) : text(Text::VolumeOff);
 }
 
 const char* volume_preset_name(VolumePreset value) {
@@ -83,6 +101,9 @@ SettingsAction SettingsMenu::activate() {
       set_volume_preset(next);
       return SettingsAction::VolumeChanged;
     }
+    case SettingsItem::Airplay:
+      set_airplay_enabled(!airplay_enabled());
+      return SettingsAction::AirplayChanged;
     case SettingsItem::WifiSetup:
       return SettingsAction::EnterWifiSetup;
     case SettingsItem::CheckUpdates:
@@ -111,6 +132,8 @@ Text settings_item_label(SettingsItem item) {
       return Text::SettingsLanguage;
     case SettingsItem::Volume:
       return Text::SettingsVolume;
+    case SettingsItem::Airplay:
+      return Text::SettingsAirplay;
     case SettingsItem::WifiSetup:
       return Text::SettingsWifiSetup;
     case SettingsItem::CheckUpdates:

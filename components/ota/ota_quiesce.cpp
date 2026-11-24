@@ -36,6 +36,13 @@ uint32_t now_ms() {
 
 bool register_quiesce_hook(QuiesceHook hook) {
   if (hook == nullptr) return false;
+  // Registering the same hook again is not a second registration. A module that
+  // can be started and stopped at runtime (AirPlay, behind its settings switch)
+  // registers each time it starts, and counting every start would fill the table
+  // after a few toggles and silently stop the hook from existing.
+  for (int index = 0; index < g_hook_count; ++index) {
+    if (g_hooks[index] == hook) return true;
+  }
   if (g_hook_count >= kMaxQuiesceHooks) return false;
   g_hooks[g_hook_count++] = hook;
   return true;

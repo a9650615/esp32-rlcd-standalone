@@ -48,11 +48,13 @@ constexpr Row kRows[] = {
     {"Wi-Fi setup", "Wi-Fi 設定"},
     {"Battery", "電池"},
     {"Runtime", "預估續航"},
+    {"AirPlay", "AirPlay"},
     {"Checking...", "檢查中..."},
     {"Off", "關閉"},
     {"Low", "低"},
     {"Medium", "中"},
     {"High", "高"},
+    {"On", "開啟"},
     {"Charging", "充電中"},
     {"Collecting", "收集中"},
 

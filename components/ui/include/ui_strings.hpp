@@ -46,11 +46,14 @@ enum class Text : uint16_t {
   SettingsWifiSetup,
   SettingsBattery,
   SettingsRuntime,
+  SettingsAirplay,
   SettingsChecking,
+  // "Off" is shared by every on/off or off-able setting, not just Volume.
   VolumeOff,
   VolumeLow,
   VolumeMedium,
   VolumeHigh,
+  ValueOn,
   StatusCharging,
   StatusCollecting,
 

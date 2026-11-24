@@ -19,6 +19,8 @@ void hook_b() {
   g_order_b = ++g_order_next;
 }
 void hook_noop() {}
+template <int N>
+void fill_hook() {}
 
 void reset_counters() {
   g_calls_a = 0;
@@ -73,13 +75,27 @@ HOST_TEST(quiesce_registration_refuses_null_and_reports_a_full_table) {
   EXPECT_TRUE(!ota::register_quiesce_hook(nullptr));
   EXPECT_EQ(ota::quiesce_hook_count(), 0);
 
-  for (int index = 0; index < ota::kMaxQuiesceHooks; ++index) {
-    EXPECT_TRUE(ota::register_quiesce_hook(&hook_noop));
-  }
+  // Distinct hooks: registering the same one again is not a new registration.
+  static_assert(ota::kMaxQuiesceHooks == 4, "add a fill hook for a larger table");
+  EXPECT_TRUE(ota::register_quiesce_hook(&fill_hook<0>));
+  EXPECT_TRUE(ota::register_quiesce_hook(&fill_hook<1>));
+  EXPECT_TRUE(ota::register_quiesce_hook(&fill_hook<2>));
+  EXPECT_TRUE(ota::register_quiesce_hook(&fill_hook<3>));
   EXPECT_EQ(ota::quiesce_hook_count(), ota::kMaxQuiesceHooks);
   // Refused, not silently dropped. A module whose quiesce never runs is
   // exactly the state this component exists to prevent, so registration has to
   // be able to fail loudly at startup rather than at the next firmware write.
   EXPECT_TRUE(!ota::register_quiesce_hook(&hook_a));
   EXPECT_EQ(ota::quiesce_hook_count(), ota::kMaxQuiesceHooks);
+}
+
+HOST_TEST(quiesce_registering_the_same_hook_twice_registers_it_once) {
+  // A module behind a runtime switch registers every time it starts.
+  reset_counters();
+  EXPECT_TRUE(ota::register_quiesce_hook(&hook_a));
+  EXPECT_TRUE(ota::register_quiesce_hook(&hook_a));
+  EXPECT_TRUE(ota::register_quiesce_hook(&hook_a));
+  EXPECT_EQ(ota::quiesce_hook_count(), 1);
+  ota::run_quiesce_hooks();
+  EXPECT_EQ(g_calls_a, 1);
 }

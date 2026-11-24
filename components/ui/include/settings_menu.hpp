@@ -26,6 +26,10 @@ enum class SettingsItem : uint8_t {
   // the spot, unlike WifiSetup/CheckUpdates below, which start something
   // that takes longer than one row press to finish.
   Volume,
+  // On or off. On keeps the radio up so the board is discoverable as an AirPlay
+  // speaker, which is the user knowingly trading battery for it; off leaves the
+  // radio to its schedule and the receiver not running. Applies at once.
+  Airplay,
   WifiSetup,
   CheckUpdates,
   // Projected time left, from the persisted discharge history rather than
@@ -68,6 +72,7 @@ enum class SettingsAction : uint8_t {
   None,
   LanguageChanged,
   VolumeChanged,
+  AirplayChanged,
   StartUpdateCheck,
   // Install what the last check found. Same downloader, same ota::Session,
   // same progress and rollback path as a push from a machine on the network -
@@ -140,6 +145,15 @@ void set_volume_preset_store_handler(void (*handler)(VolumePreset value));
 // "Medium"/"High", unlike language_name() these do translate with the rest
 // of the UI, since they are not naming themselves the way a language does.
 const char* volume_preset_name(VolumePreset value);
+
+// The AirPlay switch. Persisted by the store handler like every other setting
+// here (this file is host-compiled and has no flash); applying it - starting or
+// stopping the receiver and holding the link - is the caller's, through
+// set_airplay_changed_handler in ui_app.hpp.
+bool airplay_enabled();
+void set_airplay_enabled(bool enabled);
+void set_airplay_store_handler(void (*handler)(bool enabled));
+const char* airplay_name(bool enabled);
 
 class SettingsMenu {
  public:

@@ -232,6 +232,34 @@ constexpr char kVolumePresetKey[] = "vol_preset";
 // before the first tone can play), and fall back to the compiled-in default
 // rather than treating an unreadable NVS as fatal - this board's job is the
 // display, not the alarm.
+// The remaining settings are one byte each in the same namespace.
+uint8_t load_setting_u8(const char* key, uint8_t fallback, uint8_t count) {
+  if (nvs_flash_init() != ESP_OK) return fallback;
+  nvs_handle_t handle;
+  if (nvs_open(kUiNamespace, NVS_READONLY, &handle) != ESP_OK) return fallback;
+  uint8_t stored = 0;
+  const esp_err_t found = nvs_get_u8(handle, key, &stored);
+  nvs_close(handle);
+  return found == ESP_OK && stored < count ? stored : fallback;
+}
+
+void store_setting_u8(const char* key, uint8_t value) {
+  nvs_handle_t handle;
+  if (nvs_open(kUiNamespace, NVS_READWRITE, &handle) != ESP_OK) {
+    ESP_LOGW(kTag, "setting %s not saved: NVS unavailable", key);
+    return;
+  }
+  esp_err_t result = nvs_set_u8(handle, key, value);
+  if (result == ESP_OK) result = nvs_commit(handle);
+  nvs_close(handle);
+  if (result != ESP_OK) {
+    ESP_LOGW(kTag, "setting %s not saved: %s", key, esp_err_to_name(result));
+  }
+}
+
+constexpr char kAirplayKey[] = "airplay";
+void store_airplay(bool enabled) { store_setting_u8(kAirplayKey, enabled ? 1 : 0); }
+
 ui::VolumePreset load_volume_preset() {
   if (nvs_flash_init() != ESP_OK) return ui::VolumePreset::Medium;
   nvs_handle_t handle;
@@ -667,6 +695,31 @@ int g_cable_hold_ticks = 0;
 // leaves the percentage uncorrected rather than corrected by a guess.
 int g_charge_offset_mv = 0;
 
+#if CONFIG_PM_PROFILING
+// Which power-management locks are held, for how long, and how many times the
+// core entered light sleep, as log lines. Compiled in only when the build asks
+// for PM profiling (CONFIG_PM_PROFILING=y, off by default because it costs a
+// little in every lock operation): it is the instrument that answers "why is
+// the board not sleeping" with a lock name instead of a guess, and it is how the
+// wakeup rate before and after a power change is measured.
+void log_pm_profile() {
+  char* text = nullptr;
+  size_t size = 0;
+  FILE* stream = open_memstream(&text, &size);
+  if (stream == nullptr) return;
+  esp_pm_dump_locks(stream);
+  fclose(stream);
+  for (char* line = text; line != nullptr && *line != 0;) {
+    char* end = std::strchr(line, '\n');
+    if (end != nullptr) *end = 0;
+    ESP_LOGI("pm_profile", "%s", line);
+    if (end == nullptr) break;
+    line = end + 1;
+  }
+  free(text);
+}
+#endif
+
 // Samples the battery divider roughly every 30 s and publishes it through
 // wifi_provision's existing snapshot owner; never touches lv_* directly.
 [[noreturn]] void battery_monitor_task(void*) {
@@ -695,31 +748,6 @@ int g_charge_offset_mv = 0;
         // it at the publish cadence would both blur it against 30 s of drift
         // and be unable to react any faster than the thing it is trying to
         // beat.
-#if CONFIG_PM_PROFILING
-// Which power-management locks are held, for how long, and how many times the
-// core entered light sleep, as log lines. Compiled in only when the build asks
-// for PM profiling (CONFIG_PM_PROFILING=y, off by default because it costs a
-// little in every lock operation): it is the instrument that answers "why is
-// the board not sleeping" with a lock name instead of a guess, and it is how the
-// wakeup rate before and after a power change is measured.
-void log_pm_profile() {
-  char* text = nullptr;
-  size_t size = 0;
-  FILE* stream = open_memstream(&text, &size);
-  if (stream == nullptr) return;
-  esp_pm_dump_locks(stream);
-  fclose(stream);
-  for (char* line = text; line != nullptr && *line != 0;) {
-    char* end = std::strchr(line, '\n');
-    if (end != nullptr) *end = 0;
-    ESP_LOGI("pm_profile", "%s", line);
-    if (end == nullptr) break;
-    line = end + 1;
-  }
-  free(text);
-}
-#endif
-
         if (g_previous_tick_valid) {
           const int step = slope_mv - g_previous_tick_mv;
           if (step >= kCableStepMillivolts || step <= -kCableStepMillivolts) {
@@ -806,6 +834,20 @@ void log_pm_profile() {
       // to say so. Retire this once the standby figure is trusted.
       ESP_LOGI(kTag, "power: last sleep wakeup cause %d (0 = never slept)",
                static_cast<int>(esp_sleep_get_wakeup_cause()));
+#if CONFIG_PM_PROFILING
+      log_pm_profile();
+#endif
+      // What the panel costs, measured: time the LVGL task has spent working,
+      // and how many of its passes were repaints rather than polls. Divide by
+      // uptime for the duty, by passes for the cost of one transition.
+      {
+        const board::LvglBusy busy = board::lvgl_busy();
+        ESP_LOGI(kTag, "power: lvgl busy %u ms over %u passes, %u repaints, uptime %u s",
+                 static_cast<unsigned>(busy.busy_ms),
+                 static_cast<unsigned>(busy.total_passes),
+                 static_cast<unsigned>(busy.heavy_passes),
+                 static_cast<unsigned>(esp_timer_get_time() / 1'000'000));
+      }
 
       // A read that came back implausible (battery.valid false) must not
       // pollute the smoothing/charging window with a reading nobody trusts -
@@ -834,20 +876,6 @@ void log_pm_profile() {
         // threshold, so before this the panel showed a discharging icon for
         // the entire hours-long climb - the whole span where someone actually
         // wants to know a charger is attached. Nothing but a charger makes a
-#if CONFIG_PM_PROFILING
-      log_pm_profile();
-#endif
-      // What the panel costs, measured: time the LVGL task has spent working,
-      // and how many of its passes were repaints rather than polls. Divide by
-      // uptime for the duty, by passes for the cost of one transition.
-      {
-        const board::LvglBusy busy = board::lvgl_busy();
-        ESP_LOGI(kTag, "power: lvgl busy %u ms over %u passes, %u repaints, uptime %u s",
-                 static_cast<unsigned>(busy.busy_ms),
-                 static_cast<unsigned>(busy.total_passes),
-                 static_cast<unsigned>(busy.heavy_passes),
-                 static_cast<unsigned>(esp_timer_get_time() / 1'000'000));
-      }
         // cell gain that much voltage; see voltage_is_rising().
         // The fit is taken once and thresholded here rather than through
         // voltage_is_falling()/voltage_is_rising(), which are the same two
@@ -1161,7 +1189,18 @@ uint32_t time_source() {
 // radio is up - for the boot window, a scheduled window's linger, or while any
 // other hold keeps the link; a session in progress holds it itself (see
 // modules/airplay).
+int g_airplay_source = -1;
+connectivity::HoldId g_airplay_hold = -1;
+
 uint32_t airplay_source() {
+  if (!ui::airplay_enabled()) {
+    // Off, or just switched off: stop the receiver if it is running. Its mDNS
+    // advertisement and sockets go with it, and so does the hold that was
+    // keeping the radio up for it (see apply_airplay_setting).
+    const esp_err_t result = airplay::airplay_deinit();
+    if (result == ESP_OK) ESP_LOGI(kTag, "airplay stopped (switched off)");
+    return connectivity::kNever;
+  }
   const esp_err_t result = airplay::airplay_init();
   if (result == ESP_OK) {
     ESP_LOGI(kTag, "startup diagnostics airplay=ready");
@@ -1169,10 +1208,29 @@ uint32_t airplay_source() {
     ESP_LOGI(kTag,
              "startup diagnostics airplay=disabled (CONFIG_AIRPLAY_ENABLE=n)");
   } else {
+    // Runtime start can fail where boot start does not: the receiver needs a
+    // 13.5 KB contiguous block of internal RAM (see
+    // docs/design/2026-08-26-airplay-and-light-sleep-on-one-board.md) and a
+    // heap that has been running for days may not have one. The setting stays
+    // on; the next boot, with a fresh heap, will start it.
     ESP_LOGW(kTag, "startup diagnostics airplay=unavailable: %s",
              airplay::airplay_err_to_name(result));
   }
   return connectivity::kNever;
+}
+
+// The AirPlay switch, applied. One decision point for the radio: "AirPlay is on"
+// is a hold like any other, so the Wi-Fi owner keeps the link up for it and
+// there is no AirPlay-specific radio path. The receiver itself is started or
+// stopped by the airplay source, run at once on the batch worker (its stack is
+// where the RAM-hungry start belongs, and the link is guaranteed up for it).
+void apply_airplay_setting(bool enabled) {
+  if (enabled) {
+    connectivity::hold(g_airplay_hold);
+  } else {
+    connectivity::release(g_airplay_hold);
+  }
+  connectivity::request_run(g_airplay_source);
 }
 
 // net_log::start() installs its own log sink and sender task, so once that call
@@ -1396,6 +1454,12 @@ extern "C" void app_main() {
   ui::set_volume_preset_store_handler(&store_volume_preset);
   audio::audio_set_volume(ui::volume_preset_percent(ui::volume_preset()));
 
+  // Restored silently, as above, and before the handlers are registered so the
+  // restore does not write straight back what it just read. AirPlay defaults to
+  // off: it costs the radio's idle time, which the user must choose to spend.
+  ui::set_airplay_enabled(load_setting_u8(kAirplayKey, 0, 2) != 0);
+  ui::set_airplay_store_handler(&store_airplay);
+
   if (!ui::start(snapshot)) {
     fatal_loop("UI lifecycle initialization failed", ESP_FAIL);
   }
@@ -1473,7 +1537,13 @@ extern "C" void app_main() {
   connectivity::add_source("weather", &weather_source);
   connectivity::add_source("taiwan", &taiwan_source);
   connectivity::add_source("us", &us_source);
-  connectivity::add_source("airplay", &airplay_source);
+  g_airplay_hold = connectivity::add_hold("airplay_on", connectivity::Need::Online);
+  g_airplay_source = connectivity::add_source("airplay", &airplay_source);
+  // The switch is applied after the registrations above exist. A board saved
+  // with AirPlay on stays on the network from boot, exactly as the setting
+  // says; the source then starts the receiver in the boot batch.
+  if (ui::airplay_enabled()) connectivity::hold(g_airplay_hold);
+  ui::set_airplay_changed_handler(&apply_airplay_setting);
 
   // 4096 B: averages a handful of integers and hands a 3.5 KiB static buffer
   // to esp_partition. Nothing of its own goes on the stack.

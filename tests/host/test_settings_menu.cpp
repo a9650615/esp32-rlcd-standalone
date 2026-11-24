@@ -10,7 +10,7 @@
 // One button moves the cursor and there is no way to go back up, so a cursor
 // that stopped at the last row would be one you could never leave. Runtime,
 // Battery, and Firmware are display-only and deliberately skipped (see
-// settings_display_only_rows_cannot_be_focused below), so only the four
+// settings_display_only_rows_cannot_be_focused below), so only the five
 // actionable rows are expected to come back around.
 HOST_TEST(settings_cursor_wraps_so_every_focusable_item_stays_reachable) {
   ui::SettingsMenu menu;
@@ -24,8 +24,9 @@ HOST_TEST(settings_cursor_wraps_so_every_focusable_item_stays_reachable) {
     menu.focus_next();
     if (menu.focused() == first) break;
   }
-  // Language, Volume, WifiSetup, CheckUpdates - the four actionable rows.
-  EXPECT_EQ(static_cast<int>(visited.size()), 4);
+  // Language, Volume, Airplay, WifiSetup, CheckUpdates - the five actionable
+  // rows.
+  EXPECT_EQ(static_cast<int>(visited.size()), 5);
   EXPECT_TRUE(menu.focused() == first);
 }
 
@@ -40,6 +41,7 @@ HOST_TEST(settings_cursor_wraps_so_every_focusable_item_stays_reachable) {
 HOST_TEST(settings_items_are_ordered_by_how_often_they_are_actually_used) {
   const ui::SettingsItem expected_order[] = {
       ui::SettingsItem::Language,     ui::SettingsItem::Volume,
+      ui::SettingsItem::Airplay,
       ui::SettingsItem::WifiSetup,    ui::SettingsItem::CheckUpdates,
       ui::SettingsItem::Runtime,      ui::SettingsItem::Battery,
       ui::SettingsItem::Firmware,
@@ -286,4 +288,28 @@ HOST_TEST(volume_preset_is_persisted_only_when_it_actually_changes) {
 
   ui::set_volume_preset_store_handler(nullptr);
   ui::set_volume_preset(ui::VolumePreset::Medium);
+}
+
+HOST_TEST(airplay_row_toggles_and_reports_through_its_own_store_handler) {
+  static int stores = 0;
+  static bool last = false;
+  stores = 0;
+  ui::set_airplay_enabled(false);
+  ui::set_airplay_store_handler([](bool enabled) {
+    ++stores;
+    last = enabled;
+  });
+  ui::SettingsMenu menu;
+  while (menu.focused() != ui::SettingsItem::Airplay) menu.focus_next();
+  EXPECT_TRUE(menu.activate() == ui::SettingsAction::AirplayChanged);
+  EXPECT_TRUE(ui::airplay_enabled());
+  EXPECT_EQ(stores, 1);
+  EXPECT_TRUE(last);
+  EXPECT_TRUE(menu.activate() == ui::SettingsAction::AirplayChanged);
+  EXPECT_TRUE(!ui::airplay_enabled());
+  EXPECT_EQ(stores, 2);
+  // Restoring the value already in force (the boot-time restore) stores nothing.
+  ui::set_airplay_enabled(false);
+  EXPECT_EQ(stores, 2);
+  ui::set_airplay_store_handler(nullptr);
 }
