@@ -348,3 +348,15 @@ What it would buy, measured: a repaint is about 240 ms of CPU (LVGL render and
 the 28 ms conversion), once per 12-14 s, which is the LVGL task's 1.7% of wall
 time above, and about 30% of the time the board is not asleep. That is worth doing
 carefully, with a physical check of the glass for every transition, and not blind.
+
+## 10. Building with AirPlay
+
+The shipped build includes AirPlay (a runtime switch in the settings menu, off by
+default), but `sdkconfig.defaults` does **not** turn it on: CI builds the firmware
+without Apple's AirPort Express key, and `modules/airplay/CMakeLists.txt` fails
+the configure step with a message naming the missing file when
+`CONFIG_AIRPLAY_ENABLE=y` and the key is absent. So AirPlay is a local choice, the
+same as before: put the PEM at `modules/airplay/secrets/raop_private_key.pem`
+(git-ignored, mode 0600, embedded at configure time), set
+`CONFIG_AIRPLAY_ENABLE=y` in the untracked `sdkconfig`, delete `build/` and build.
+`git ls-files modules/airplay/secrets` must print nothing.
