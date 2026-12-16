@@ -1,5 +1,18 @@
 name: CI
 
+# Runs on every push and pull request - including forks, whose token
+# GitHub already restricts to read-only for pull_request events. This
+# workflow deliberately never uses pull_request_target and never reads
+# a secret: everything it proves is provable from the tree alone, with
+# the contents:read permission below.
+#
+# The build is a CLEAN MinSizeRel firmware build from the tracked
+# sdkconfig.defaults (a fresh checkout has no sdkconfig), bootstrapped
+# from the ESP-IDF pin in .idf-version. Steps that matter - host
+# tests, formal-config gate, packaging, asset verification - are the
+# shared scripts under scripts/, the same ones the release workflow
+# and a maintainer's laptop run, so the three paths cannot drift.
+
 on:
   push:
   pull_request:
@@ -7,52 +20,94 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Host tests + firmware + release assets
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
       - name: Install pinned ESP-IDF
         run: scripts/bootstrap-idf.sh
+
+      - name: Run offline release-script tests
+        # Synthetic-byte fixtures for the packaging/verifier/tag and
+        # draft-release gates below (tag moved, existing release in a
+        # paginated listing, list-query failures, four-part integrity).
+        # Runs in the IDF environment so its optional esptool
+        # cross-check of the fixture images executes too.
+        run: scripts/run-with-idf-env.sh tests/ci/test_release_scripts.sh
+
       - name: Build and run host tests
-        run: |
-          cmake -S tests/host -B build-host
-          cmake --build build-host
-          ctest --test-dir build-host --output-on-failure
+        run: scripts/run-host-tests.sh build-host
+
+      - name: Require a clean tree (no sdkconfig)
+        # A tracked or leftover sdkconfig would silently change what
+        # "from tracked defaults" means. Fresh checkouts have none;
+        # fail loudly if that ever stops being true.
+        run: test ! -f sdkconfig
+
       - name: Build firmware (clean MinSizeRel from tracked defaults)
-        # The shipped image is MinSizeRel/NDEBUG from tracked
-        # sdkconfig.defaults (fresh checkout: no local sdkconfig). A
-        # default-type build here would let the public image drift from
-        # what CI proved - debug routes compiled out, dev switches off.
+        # The shipped image is MinSizeRel/NDEBUG; a default-type
+        # build here would let the public image drift from what CI
+        # proved - debug routes compiled out, dev switches off.
         run: scripts/idf.sh -B build-public -DCMAKE_BUILD_TYPE=MinSizeRel build
-      - name: Package the release app asset
-        # The OTA path installs exactly one asset name
-        # (layout_carousel-<version>.bin, ota_release_trust.hpp) carrying
-        # the app image only - never a bootloader or merged flash dump.
-        # Package it under that name with its SHA-256 so the artifact a
-        # release attaches is byte-identical to what CI built and tested,
-        # and its digest can be checked against the release metadata.
+
+      - name: Verify the formal (shipped) configuration
+        run: scripts/verify-formal-config.sh build-public
+
+      - name: Package release assets (OTA bin + USB first-flash zip)
+        # One build produces both shapes: the single OTA app asset
+        # the board's GitHub-release path selects
+        # (layout_carousel-<version>.bin, ota_release_trust.hpp) and
+        # the independent four-part USB first-flash zip. Excludes
+        # NVS images, flash dumps, and key files by construction.
+        run: scripts/package-release-assets.sh build-public
+
+      - name: Verify release assets against the descriptor and hashes
         run: |
-          version=$(tr -d '[:space:]' < version.txt)
-          cp build-public/layout_carousel.bin "layout_carousel-${version}.bin"
-          sha256sum "layout_carousel-${version}.bin" | tee "layout_carousel-${version}.bin.sha256"
-          ls -l "layout_carousel-${version}.bin"
+          version="$(tr -d '[:space:]' < version.txt)"
+          scripts/verify-release-assets.sh dist "$version"
+
+      - name: Cross-check real artifacts with ESP-IDF tools
+        # The shared verifier mirrors ESP-IDF's format rules in plain
+        # python3 (so the release write job can re-run it without an
+        # IDF install); this step additionally judges the real built
+        # bootloader/app/partition table with ESP-IDF's own esptool
+        # and gen_esp32part, so the mirror cannot drift from the
+        # official tools on the artifacts CI actually built.
+        run: |
+          scripts/run-with-idf-env.sh python3 -m esptool --chip esp32s3 \
+            image_info build-public/bootloader/bootloader.bin >/dev/null
+          scripts/run-with-idf-env.sh python3 -m esptool --chip esp32s3 \
+            image_info build-public/layout_carousel.bin >/dev/null
+          scripts/run-with-idf-env.sh bash -c \
+            'python3 "$IDF_PATH/components/partition_table/gen_esp32part.py" --flash-size 16MB build-public/partition_table/partition-table.bin >/dev/null'
+
+      # Job logs are the failure evidence (Actions run -> this job ->
+      # the failing step). Artifacts below are the two packaged
+      # shapes, retained 30 days; they are build outputs for
+      # inspection, not published releases (see release.yml for the
+      # maintainer-run draft flow that attaches them to a release).
       - uses: actions/upload-artifact@v4
         with:
           name: layout_carousel-app
           path: |
-            layout_carousel-*.bin
-            layout_carousel-*.bin.sha256
-      - name: Package the USB first-flash bundle
-        # The four parts a first USB flash at the documented offsets
-        # needs (bootloader, partition table, initial otadata, app),
-        # with a name/offset/size/sha256 manifest. Excludes NVS images
-        # and flash dumps by construction (explicit allowlist script).
-        run: |
-          version=$(tr -d '[:space:]' < version.txt)
-          scripts/make_first_flash_bundle.sh build-public "$version" \
-            "firstflash-${version}"
+            dist/layout_carousel-*.bin
+            dist/layout_carousel-*.bin.sha256
+          retention-days: 30
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         with:
           name: layout_carousel-firstflash
-          path: firstflash-*
+          path: |
+            dist/firstflash-*.zip
+            dist/firstflash-*.zip.sha256
+          retention-days: 30
+          if-no-files-found: error

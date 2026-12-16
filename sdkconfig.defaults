@@ -1,4 +1,15 @@
 CONFIG_IDF_TARGET="esp32s3"
+# Shipped optimization is -Os, and it must be the LAST -O flag on the
+# compiler line. ESP-IDF's own root CMake adds a Kconfig-driven -O flag
+# after CMake's build-type flags: with the Kconfig default
+# (COMPILER_OPTIMIZATION_DEBUG) that trailing flag is -Og, which silently
+# overrides MinSizeRel's -Os (measured on app_main: '-Os -DNDEBUG -Og').
+# Selecting SIZE here makes ESP-IDF add -Os itself, so the effective
+# final optimization is -Os under the MinSizeRel invocations in CI,
+# the release workflow, and CONTRIBUTING. NDEBUG still comes from
+# MinSizeRel; verify-formal-config.sh now checks the actual argv
+# (last -O == -Os and -DNDEBUG present) instead of trusting the cache.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
