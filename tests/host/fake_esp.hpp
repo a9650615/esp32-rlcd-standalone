@@ -1,0 +1,70 @@
+#pragma once
+// Control surface for the stub ESP-IDF layer (stub_esp.cpp). Tests script
+// fake transport/OTA/timer behaviour here and assert on the recorded
+// call log — the device code under test is always the real .cpp.
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace fake {
+
+void reset();  // Clears script, log, counters, failure injection. Semaphores reset to initial state.
+
+const std::vector<std::string>& log();
+bool log_contains(const std::string& needle);
+int log_count(const std::string& needle);
+int index_of(const std::string& needle);  // -1 when absent
+
+void set_current_task(int task_id);
+int live_allocations();  // C++ allocations currently live (leak assertions)
+int semaphore_violations();  // cross-task mutex gives, double-gives, etc.
+
+void set_now_us(int64_t now_us);
+
+// --- Fake OTA -------------------------------------------------------------
+void set_running_slot(const std::string& label);  // "factory" | "ota_0" | "ota_1"
+enum class BeginMode { kOk, kFailAfterHandle, kFailBeforeHandle };
+void set_begin_mode(BeginMode mode);
+void set_end_result(int esp_err);
+std::string armed_slot();                 // label passed to set_boot, "" if none
+std::vector<uint8_t> written_bytes();     // bytes accepted by fake esp_ota_write
+
+// --- Fake HTTP --------------------------------------------------------------
+struct Hop {
+  int status = 200;
+  std::vector<std::pair<std::string, std::string>> headers;
+  std::vector<uint8_t> body;
+  int64_t content_length = -1;  // -1 = chunked/unknown
+  int truncate_at = -1;         // body bytes delivered before read fails
+};
+void script_hops(std::vector<Hop> hops);
+int hops_consumed();
+std::string last_client_url();
+
+// --- Fake timer / tasks ------------------------------------------------------
+void set_timer_create_fails(bool fails);
+void set_timer_start_fails(bool fails);
+bool restart_requested();
+int delayed_restart_tasks();  // fallback tasks created via xTaskCreate
+
+// --- SHA-256 fault injection --------------------------------------------------
+void set_sha_fails_at(int stage);  // 0 none, 1 starts, 2 update, 3 finish
+
+void set_task_create_fails(bool fails);
+bool has_last_task();
+void run_last_task(int task_id);  // Runs the last xTaskCreate'd fn as `task_id`; catches fake esp_restart.
+
+void set_running_version(const char* version);
+void set_flash_bytes(uint32_t bytes);  // Set both configured and physical size.
+void set_psram_bytes(size_t bytes);
+void set_physical_flash_bytes(uint32_t bytes);
+void set_psram_chip_bytes(size_t bytes);
+void set_psram_heap_bytes(size_t bytes);
+void override_next_slot(const char* label, unsigned after_reads = 0);
+// Mutate one entry of the fake partition table (restored by reset()).
+enum class PartitionField { kOffset, kSize, kSubtype, kType };
+void corrupt_partition(const char* label, PartitionField field, uint32_t value);
+void remove_partition(const char* label);
+
+}  // namespace fake

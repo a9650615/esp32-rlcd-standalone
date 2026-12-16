@@ -5,12 +5,14 @@
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_ota_ops.h>
 #include <sdkconfig.h>
 
 #include <memory>
 #include <vector>
 
 #include "ota_notes.hpp"
+#include "ota_release_trust.hpp"
 #include "ota_version.hpp"
 
 namespace ota {
@@ -38,25 +40,61 @@ const char* running_version() {
   return desc != nullptr ? desc->version : "";
 }
 
-// Pulls the firmware asset's download URL out of a GitHub release object.
-std::string find_asset_url(const cJSON* release) {
+// One release asset's install-relevant metadata. Size stays 0 and the URL
+// empty when the JSON did not carry them - check_latest_release treats
+// either as "not verified", never as a default to assume.
+struct FoundAsset {
+  std::string url;
+  uint64_t size = 0;
+  std::string sha256_hex;
+};
+
+// Finds the release's one expected application asset by exact name
+// (ota_release_trust.hpp's expected_asset_name), and lifts its size and
+// SHA-256 digest out of the same object. Selection by exact name rather
+// than by suffix: a release may also carry bootloader.bin or a merged
+// flash image, and which of several ".bin" assets JSON lists first must
+// never decide what gets written into an app slot.
+FoundAsset find_asset(const cJSON* release, const std::string& tag) {
+  FoundAsset found;
   const cJSON* assets = cJSON_GetObjectItemCaseSensitive(release, "assets");
-  if (!cJSON_IsArray(assets)) return {};
-  const std::string suffix = CONFIG_OTA_RELEASE_ASSET_SUFFIX;
+  if (!cJSON_IsArray(assets)) return found;
+  const std::string wanted = expected_asset_name(tag);
   const cJSON* asset = nullptr;
   cJSON_ArrayForEach(asset, assets) {
     const cJSON* name = cJSON_GetObjectItemCaseSensitive(asset, "name");
+    if (!cJSON_IsString(name) || wanted != name->valuestring) continue;
     const cJSON* url =
         cJSON_GetObjectItemCaseSensitive(asset, "browser_download_url");
-    if (!cJSON_IsString(name) || !cJSON_IsString(url)) continue;
-    const std::string filename = name->valuestring;
-    if (filename.size() >= suffix.size() &&
-        filename.compare(filename.size() - suffix.size(), suffix.size(),
-                         suffix) == 0) {
-      return url->valuestring;
+    if (cJSON_IsString(url)) found.url = url->valuestring;
+    const cJSON* size = cJSON_GetObjectItemCaseSensitive(asset, "size");
+    if (cJSON_IsNumber(size)) {
+      // Integral or nothing: a fractional or negative size is a malformed
+      // release, and truncating it would invent a size the publisher
+      // never stated. Failure leaves size 0, which the verified gate
+      // refuses.
+      json_number_to_uint64(size->valuedouble, found.size);
     }
+    const cJSON* digest = cJSON_GetObjectItemCaseSensitive(asset, "digest");
+    if (cJSON_IsString(digest)) {
+      // A digest that does not parse leaves sha256_hex empty, which the
+      // verified gate below refuses. Parsing here rather than trusting
+      // the raw field keeps one malformed value from reaching the
+      // comparison in pull_from_url looking usable.
+      parse_sha256_digest(digest->valuestring, found.sha256_hex);
+    }
+    break;
   }
-  return {};
+  return found;
+}
+
+// Size of the slot the next update would be written into, or 0 when there
+// is none to ask. The verified gate compares the published asset size
+// against this, so an oversized asset is refused at check time rather
+// than failing halfway through a download.
+uint64_t next_update_slot_size() {
+  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  return next != nullptr ? static_cast<uint64_t>(next->size) : 0;
 }
 
 }  // namespace
@@ -167,25 +205,87 @@ ReleaseInfo check_latest_release() {
     }
   }
 
-  info.firmware_url = find_asset_url(root);
-  info.ok = true;
-
-  if (info.firmware_url.empty()) {
-    // A real release that carries no firmware. Reported rather than treated
-    // as "up to date", because the difference matters to whoever published it.
-    info.message = "Release " + info.version + " has no firmware attached";
-    ESP_LOGW(kTag, "update check: %s carries no %s asset",
-             info.version.c_str(), CONFIG_OTA_RELEASE_ASSET_SUFFIX);
+  // Stable only, stated strictly. "/releases/latest" already excludes
+  // drafts and prereleases, so this should never fire - it is here so
+  // that if the endpoint's meaning ever changes, or the repository is
+  // reconfigured, an unstable build is refused by this code rather than
+  // by GitHub's current routing. Both fields must be present booleans
+  // reading false: a missing or mistyped field is not evidence of
+  // stability, and "absent means false" is how a shaped response would
+  // smuggle a prerelease in.
+  const cJSON* draft = cJSON_GetObjectItemCaseSensitive(root, "draft");
+  const cJSON* prerelease =
+      cJSON_GetObjectItemCaseSensitive(root, "prerelease");
+  if (!cJSON_IsBool(draft) || !cJSON_IsBool(prerelease) ||
+      cJSON_IsTrue(draft) || cJSON_IsTrue(prerelease)) {
+    info.message = "Latest release is not a stable release";
+    ESP_LOGW(kTag, "update check: %s is draft=%d prerelease=%d, refusing",
+             info.version.c_str(), cJSON_IsTrue(draft) ? 1 : 0,
+             cJSON_IsTrue(prerelease) ? 1 : 0);
     return info;
   }
 
+  const FoundAsset asset = find_asset(root, info.version);
+  info.firmware_url = asset.url;
+  info.firmware_size = asset.size;
+  info.firmware_sha256 = asset.sha256_hex;
+  info.ok = true;
+
+  if (info.firmware_url.empty()) {
+    // A real release that carries no firmware under the expected name.
+    // Reported rather than treated as "up to date", because the
+    // difference matters to whoever published it.
+    info.message = "Release " + info.version + " has no firmware attached";
+    ESP_LOGW(kTag, "update check: %s carries no %s asset",
+             info.version.c_str(), expected_asset_name(info.version).c_str());
+    return info;
+  }
+
+  // Every gate that makes this release installable, in one place:
+  // published size+checksum present, size fits the slot the update would
+  // land in, and the download URL belongs to the configured repository
+  // (the official one by default). Missing or implausible metadata is
+  // "not verified" - reported as such, never offered for install, because
+  // pull_from_url's checksum gate is only as good as the value it is
+  // handed.
+  const uint64_t slot_size = next_update_slot_size();
+  // Exact URL for this tag under the configured repository, not merely
+  // the repo prefix: an asset URL naming another tag's path or another
+  // asset under the same prefix is not the release being checked.
+  const bool exact_url =
+      info.firmware_url ==
+      expected_release_download_url(CONFIG_OTA_RELEASE_REPO, info.version);
+  info.verified =
+      valid_sha256_hex(info.firmware_sha256) &&
+      size_fits_slot(info.firmware_size, slot_size) &&
+      !strict_tag_version(info.version).empty() && exact_url;
+  if (!info.verified) {
+    ESP_LOGW(kTag,
+             "update check: %s not verified (size=%llu slot=%llu sha_ok=%d "
+             "url_exact=%d)",
+             info.version.c_str(),
+             static_cast<unsigned long long>(info.firmware_size),
+             static_cast<unsigned long long>(slot_size),
+             valid_sha256_hex(info.firmware_sha256) ? 1 : 0,
+             exact_url ? 1 : 0);
+  }
+
   const std::string running = running_version();
-  info.update_available = is_newer(info.version, running);
-  info.message = info.update_available
-                     ? "Update " + info.version + " ready - select to install"
-                     : "Up to date (latest is " + info.version + ")";
-  ESP_LOGI(kTag, "update check: running=%s latest=%s newer=%d",
-           running.c_str(), info.version.c_str(), info.update_available);
+  const bool newer = is_newer(info.version, running);
+  info.update_available = newer && info.verified;
+  if (info.update_available) {
+    info.message = "Update " + info.version + " ready - select to install";
+  } else if (newer) {
+    info.message =
+        "Update " + info.version + " found but not verified - refused";
+  } else {
+    info.message = "Up to date (latest is " + info.version + ")";
+  }
+  ESP_LOGI(kTag,
+           "update check: running=%s latest=%s newer=%d verified=%d size=%llu",
+           running.c_str(), info.version.c_str(), newer ? 1 : 0,
+           info.verified ? 1 : 0,
+           static_cast<unsigned long long>(info.firmware_size));
   return info;
 }
 

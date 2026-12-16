@@ -2,15 +2,18 @@
 
 Date: 2026-08-15 (Asia/Taipei)
 
-Port: resolve it with `./scripts/find-board-port.sh` rather than assuming a
-name; enumeration order decides which device gets which `usbmodem` number.
+Port: resolve it with `RLCD_BOARD_MAC=<your-board-mac> ./scripts/find-board-port.sh --port <your-board-port>`
+rather than assuming a name; enumeration order decides which device gets
+which `usbmodem` number. The helper names no default board and reads only
+the ports you list.
 
 Status: Partial pass; manual visual/button/recovery checks remain open
 
 ## Protected artifacts
 
 - Factory full-Flash backup: 16,777,216 bytes
-- Factory backup SHA-256: `68db31b92d8a37bd321101d9ffb093bf2f3213d3e0bf111368e9a8f59919650f`
+- Factory backup SHA-256: recorded in the operator's private manifest for
+  that dump (not reproduced in this public record)
 - Flashed application image: 716,960 bytes
 - Application image SHA-256: `91b4ee79e74014df6bfe296c484baccfa338e3fbef3e2547c06489344c4bba7b`
 - Write scope: factory app partition at `0x10000` only; bootloader and partition table untouched
@@ -123,7 +126,7 @@ Physical acceptance for `docs/hardware/ota-partition-migration.md`. Layout-only
 change: no OTA client or rollback code exists yet. Do not tick any item until
 observed on the physical board.
 
-- [ ] `./scripts/verify-factory-backup.sh` passes before the new table is written.
+- [ ] `./scripts/verify-factory-backup.sh <your-backup.bin> --manifest <your-backup.bin>.json` passes before the new table is written.
 - [ ] `rm -f sdkconfig && ./scripts/idf.sh build` succeeds and prints the new six-partition table (`nvs`, `phy_init`, `otadata`, `factory`, `ota_0`, `ota_1`).
 - [ ] The generated `sdkconfig` still shows `CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y`, `CONFIG_SPIRAM_MODE_OCT=y`, `CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192`, and `CONFIG_LV_USE_QRCODE=y` after the regeneration, diffed against the prior `sdkconfig`.
 - [ ] The full four-range write (`bootloader`, `partition-table`, `ota_data_initial`, `app`) completes with esptool's post-write hash verified for each range.

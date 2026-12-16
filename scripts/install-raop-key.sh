@@ -19,6 +19,13 @@ src="${1:-}"
 [[ -n "$src" ]] || { echo "usage: $0 /path/to/key.pem" >&2; exit 1; }
 [[ -f "$src" ]] || { echo "no such file: $src" >&2; exit 1; }
 
+# remote.sh names no default board. Refuse before the rebuild below if this
+# run names none, rather than rebuilding and only then failing to push.
+if [[ -z "${RLCD_IP:-}" && -z "${RLCD_BOARD_MAC:-}" ]]; then
+  echo "no board named; set RLCD_IP or RLCD_BOARD_MAC for this run" >&2
+  exit 1
+fi
+
 # Checked before overwriting anything. A key that mbedtls cannot parse fails
 # at CMake configure time with a link error rather than a clear message, and
 # a key that parses but is not RSA fails later still, on the board, as
@@ -51,9 +58,10 @@ rm -rf "$project_dir/build"
 
 cat >&2 <<'NEXT'
 
-Now play to the receiver from the phone, then read the log:
+Now play to the receiver from the phone, then read the log (naming the
+same board as above):
 
-    ./scripts/remote.sh logs 30
+    RLCD_IP=<board-ip> ./scripts/remote.sh logs 30
 
 The test is whether ANNOUNCE arrives. With a key the sender rejects you get
 "answered Apple-Challenge with a 256-byte signature", several more

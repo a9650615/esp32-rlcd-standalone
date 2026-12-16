@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "board_buttons.hpp"
 #include "ui_strings.hpp"
 
 namespace ui {
@@ -179,24 +180,43 @@ class SettingsMenu {
   // Applies the item's own behaviour where that behaviour is purely local
   // (language cycling) and reports everything else for the caller to carry
   // out.
-  SettingsAction activate();
+  SettingsAction activate(const board::QueuedButtonEvent& press);
 
   // Reset on every entry, so the menu always opens on the first row instead of
   // wherever it was left days ago. The offer is cleared too: an update found
   // days ago should be re-checked rather than installed on trust.
   void reset() {
     focused_ = SettingsItem::Language;
-    update_offered_ = false;
+    hide_update_frame();
   }
 
-  // Set when a check finds something installable, so the same row switches
-  // from asking to offering.
-  void set_update_offered(bool offered) { update_offered_ = offered; }
-  bool update_offered() const { return update_offered_; }
+  void hide_update_frame() {
+    update_offer_generation_ = 0;
+    presented_us_ = 0;
+  }
+  bool frame_presented() const { return presented_us_ != 0; }
+  uint64_t update_offer_generation() const { return update_offer_generation_; }
+
+  // draw returns the time of the completed panel transfer, or zero on
+  // failure. A press started during the transfer cannot answer this frame.
+  template <typename Draw>
+  bool render_update_frame(uint64_t generation, Draw draw) {
+    const int64_t presented_us = draw();
+    if (presented_us <= 0) {
+      hide_update_frame();
+      return false;
+    }
+    update_offer_generation_ = generation;
+    presented_us_ = presented_us;
+    presented_focus_ = focused_;
+    return true;
+  }
 
  private:
   SettingsItem focused_ = SettingsItem::Language;
-  bool update_offered_ = false;
+  uint64_t update_offer_generation_ = 0;
+  int64_t presented_us_ = 0;
+  SettingsItem presented_focus_ = SettingsItem::Language;
 };
 
 // The label shown for an item, in the active language.

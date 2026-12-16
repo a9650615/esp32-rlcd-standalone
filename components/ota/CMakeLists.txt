@@ -7,7 +7,10 @@ idf_component_register(
         "ota_session.cpp"
         "ota_pull.cpp"
         "ota_version.cpp"
+        "ota_release_trust.cpp"
+        "ota_offer.cpp"
         "ota_release.cpp"
+        "ota_device_profile.cpp"
         "ota_confirm.cpp"
     INCLUDE_DIRS
         "include"
@@ -17,7 +20,11 @@ idf_component_register(
         connectivity
     PRIV_REQUIRES
         esp_partition
+        esp_psram
         esp_http_client
+        spi_flash
+        esp_system
+        esp_timer
         esp-tls
         mbedtls
         json

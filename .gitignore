@@ -5,6 +5,12 @@
 firmware/backups/*.bin
 firmware/backups/*.json
 
+# Waveshare's factory image is not redistributed by this project: its
+# redistribution terms are not confirmed, so only its provenance manifest
+# (.bin.json, source URL + SHA-256) is tracked. Fetch the image from the
+# upstream URL recorded there if you need a factory restore.
+firmware/upstream/*.bin
+
 # Temporary assembly files from interrupted backups.
 *.partial
 
@@ -35,6 +41,7 @@ sdkconfig
 # untracked build trees once accumulated at the repository root.
 build/
 build-host/
+dist/
 
 # Panel captures from `scripts/remote.sh shot`. Written on demand, overwritten
 # every time, and only ever meaningful next to the session that took them -
