@@ -17,6 +17,24 @@ constexpr char kTag[] = "wifi_manager";
 bool wifi_started_ = false;
 bool ap_active_ = false;
 bool sta_configured_ = false;
+// Last mode the SDK confirmed (esp_wifi_set_mode success), starting at
+// IDF's documented default WIFI_MODE_STA. Every mode change in this
+// component goes through set_mode_tracked(), so this never drifts from
+// the actual mode on success paths; esp_wifi_get_mode() remains the
+// authority wifi_manager_ap_serving() reads back.
+wifi_mode_t current_mode_ = WIFI_MODE_STA;
+
+esp_err_t set_mode_tracked(wifi_mode_t mode) {
+  const esp_err_t err = esp_wifi_set_mode(mode);
+  if (err == ESP_OK) current_mode_ = mode;
+  return err;
+}
+
+wifi_mode_t actual_mode() {
+  wifi_mode_t mode = current_mode_;
+  if (esp_wifi_get_mode(&mode) == ESP_OK) current_mode_ = mode;
+  return current_mode_;
+}
 // True once WIFI_EVENT_STA_CONNECTED has fired and until the next
 // WIFI_EVENT_STA_DISCONNECTED. esp_wifi_connect() just returns
 // ESP_ERR_WIFI_CONN while this is true (see esp_wifi.h's attention note on
@@ -179,24 +197,52 @@ esp_err_t wifi_manager_start_ap(const std::string& ssid) {
   // instead - see current_portal_password() in wifi_provision.cpp.
   ESP_LOGI(kTag, "setup AP starting (open): ssid=%s", ssid.c_str());
   ap_ssid_for_log_ = ssid;
-  esp_err_t err = esp_wifi_set_mode(sta_configured_ ? WIFI_MODE_APSTA : WIFI_MODE_AP);
+  const wifi_mode_t prev_mode = actual_mode();
+  const wifi_mode_t want_mode =
+      sta_configured_ ? WIFI_MODE_APSTA : WIFI_MODE_AP;
+  esp_err_t err = set_mode_tracked(want_mode);
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_set_mode(AP) failed: %s", esp_err_to_name(err));
     return err;
   }
+  // Partial-start rollback: the mode switch has already happened, so a
+  // set_config/ensure_started failure must restore the previous mode -
+  // otherwise an AP/APSTA interface the caller believes never started is
+  // in fact up (with whatever config it had). The first error is the one
+  // reported; if the rollback itself is refused, wifi_manager_ap_serving()
+  // still reports the AP-mode interface truthfully to the caller.
+  auto rollback_mode = [&]() {
+    if (actual_mode() == prev_mode) return;
+    const esp_err_t rb = set_mode_tracked(prev_mode);
+    if (rb != ESP_OK) {
+      ESP_LOGW(kTag, "AP start rollback to previous mode failed: %s",
+               esp_err_to_name(rb));
+    }
+  };
   err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_set_config(AP) failed: %s", esp_err_to_name(err));
+    rollback_mode();
     return err;
   }
   err = ensure_started();
-  if (err != ESP_OK) return err;
+  if (err != ESP_OK) {
+    rollback_mode();
+    return err;
+  }
   ap_active_ = true;
   return ESP_OK;
 }
 
 esp_err_t wifi_manager_stop_ap() {
-  if (!ap_active_) return ESP_OK;
+  // Gate on the actual mode, not only ap_active_: a partial start whose
+  // rollback was refused leaves an AP-mode interface with ap_active_
+  // false, and stopping it must still switch the mode back.
+  const wifi_mode_t mode = actual_mode();
+  if (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA) {
+    ap_active_ = false;
+    return ESP_OK;
+  }
   ESP_LOGI(kTag, "setup AP stopping: ssid=%s", ap_ssid_for_log_.c_str());
   // The radio may already be off (radio_off landed first): nothing is
   // serving then, and a mode change on a stopped radio only logs noise.
@@ -204,7 +250,7 @@ esp_err_t wifi_manager_stop_ap() {
     ap_active_ = false;
     return ESP_OK;
   }
-  const esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+  const esp_err_t err = set_mode_tracked(WIFI_MODE_STA);
   if (err != ESP_OK) {
     // The mode did not change: the AP interface is still serving. Keep
     // ap_active_ set and report the failure so the caller publishes the
@@ -214,6 +260,12 @@ esp_err_t wifi_manager_stop_ap() {
   }
   ap_active_ = false;
   return ESP_OK;
+}
+
+bool wifi_manager_ap_serving() {
+  if (!wifi_started_) return false;
+  const wifi_mode_t mode = actual_mode();
+  return mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA;
 }
 
 void wifi_manager_connect_sta(const wifi_config::Credentials& creds) {
@@ -226,7 +278,8 @@ void wifi_manager_connect_sta(const wifi_config::Credentials& creds) {
   std::memcpy(sta_cfg.sta.password, creds.password.data(), pass_len);
 
   sta_configured_ = true;
-  esp_err_t err = esp_wifi_set_mode(ap_active_ ? WIFI_MODE_APSTA : WIFI_MODE_STA);
+  esp_err_t err =
+      set_mode_tracked(ap_active_ ? WIFI_MODE_APSTA : WIFI_MODE_STA);
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_set_mode(STA) failed: %s", esp_err_to_name(err));
   }
@@ -247,16 +300,21 @@ void wifi_manager_reconnect_sta() {
   connect_or_defer_until_disconnected();
 }
 
-void wifi_manager_radio_off() {
-  if (!wifi_started_) return;
+esp_err_t wifi_manager_radio_off() {
+  if (!wifi_started_) return ESP_OK;
   // Before the stop, so the events it raises are recognised as deliberate.
-  wifi_started_ = false;
+  // Only a confirmed stop clears the started/associated facts: on refusal
+  // the radio is still up and callers must publish exactly that.
   pending_reconfig_disconnect_ = false;
   const esp_err_t err = esp_wifi_stop();
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_stop failed: %s", esp_err_to_name(err));
+    return err;
   }
+  wifi_started_ = false;
   sta_associated_ = false;
+  ap_active_ = false;
+  return ESP_OK;
 }
 
 void wifi_manager_set_streaming(bool streaming) {

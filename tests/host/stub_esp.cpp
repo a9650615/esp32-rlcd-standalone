@@ -61,6 +61,7 @@ std::vector<std::string> g_log;
 int g_current_task = 0;
 int64_t g_now_us = 0;
 int g_sem_violations = 0;
+int64_t g_time_step_per_read_us = 0;
 uint32_t g_flash_bytes = 16u << 20;
 size_t g_psram_bytes = 8u << 20;
 uint32_t g_physical_flash_bytes = 16u << 20;
@@ -240,6 +241,7 @@ void reset() {
   g_wait_online = true;
   g_delayed_restart_tasks = 0;
   g_task_fails_remaining = 0;
+  g_time_step_per_read_us = 0;
   g_stub_policy = connectivity::Policy{};
   g_nvs_store.clear();
   g_random_state = 0x2545F491;
@@ -728,7 +730,11 @@ extern "C" void esp_restart(void) {
 }
 
 // ------------------------------------------------------------------ timers
-extern "C" int64_t esp_timer_get_time(void) { return g_now_us; }
+extern "C" int64_t esp_timer_get_time(void) {
+  const int64_t now = g_now_us;
+  g_now_us += g_time_step_per_read_us;
+  return now;
+}
 
 namespace {
 struct FakeTimer {
@@ -1091,7 +1097,12 @@ int g_wifi_mode = WIFI_MODE_STA;
 bool g_wifi_started = false;
 bool g_wifi_set_mode_fails = false;
 int g_wifi_set_mode_fails_to = -1;
+int g_wifi_set_mode_fail_times_to = -1;
+int g_wifi_set_mode_fail_times_left = 0;
+int g_wifi_mode_attempts[4] = {0, 0, 0, 0};
 bool g_wifi_start_fails = false;
+bool g_wifi_stop_fails = false;
+int g_wifi_set_config_fails_for = -1;
 int g_wifi_connect_count = 0;
 struct FakeHandler {
   std::string base;
@@ -1117,7 +1128,12 @@ extern "C" void fake_reset_wifi() {
   g_wifi_started = false;
   g_wifi_set_mode_fails = false;
   g_wifi_set_mode_fails_to = -1;
+  g_wifi_set_mode_fail_times_to = -1;
+  g_wifi_set_mode_fail_times_left = 0;
+  for (int& attempts : g_wifi_mode_attempts) attempts = 0;
   g_wifi_start_fails = false;
+  g_wifi_stop_fails = false;
+  g_wifi_set_config_fails_for = -1;
   g_wifi_connect_count = 0;
   g_handlers.clear();
 }
@@ -1140,15 +1156,27 @@ extern "C" esp_err_t esp_event_handler_register(esp_event_base_t base, int32_t i
 extern "C" esp_err_t esp_wifi_init(const wifi_init_config_t*) { return ESP_OK; }
 extern "C" esp_err_t esp_wifi_set_mode(wifi_mode_t mode) {
   log_event("wifi_set_mode");
-  if (g_wifi_set_mode_fails ||
-      g_wifi_set_mode_fails_to == static_cast<int>(mode)) {
+  const int target = static_cast<int>(mode);
+  if (target >= 0 && target < 4) ++g_wifi_mode_attempts[target];
+  if (g_wifi_set_mode_fail_times_to == target &&
+      g_wifi_set_mode_fail_times_left > 0) {
+    --g_wifi_set_mode_fail_times_left;
+    return ESP_FAIL;
+  }
+  if (g_wifi_set_mode_fails || g_wifi_set_mode_fails_to == target) {
     return ESP_FAIL;
   }
   g_wifi_mode = mode;
   return ESP_OK;
 }
-extern "C" esp_err_t esp_wifi_set_config(wifi_interface_t, const void*) {
+extern "C" esp_err_t esp_wifi_get_mode(wifi_mode_t* mode) {
+  if (mode == nullptr) return ESP_ERR_INVALID_ARG;
+  *mode = static_cast<wifi_mode_t>(g_wifi_mode);
+  return ESP_OK;
+}
+extern "C" esp_err_t esp_wifi_set_config(wifi_interface_t iface, const void*) {
   log_event("wifi_set_config");
+  if (g_wifi_set_config_fails_for == static_cast<int>(iface)) return ESP_FAIL;
   return ESP_OK;
 }
 extern "C" esp_err_t esp_wifi_start(void) {
@@ -1159,6 +1187,7 @@ extern "C" esp_err_t esp_wifi_start(void) {
 }
 extern "C" esp_err_t esp_wifi_stop(void) {
   log_event("wifi_stop");
+  if (g_wifi_stop_fails) return ESP_FAIL;  // radio stays started, as in IDF
   g_wifi_started = false;
   return ESP_OK;
 }
@@ -1188,7 +1217,24 @@ bool ap_up() {
 }
 void set_wifi_set_mode_fails(bool fails) { g_wifi_set_mode_fails = fails; }
 void set_wifi_set_mode_fails_to(int mode) { g_wifi_set_mode_fails_to = mode; }
+void fail_wifi_set_mode_to_times(int mode, int count) {
+  g_wifi_set_mode_fail_times_to = mode;
+  g_wifi_set_mode_fail_times_left = count;
+}
+int wifi_set_mode_attempts_to(int mode) {
+  return (mode >= 0 && mode < 4) ? g_wifi_mode_attempts[mode] : 0;
+}
 void set_wifi_start_fails(bool fails) { g_wifi_start_fails = fails; }
+void set_wifi_stop_fails(bool fails) { g_wifi_stop_fails = fails; }
+void set_wifi_set_config_fails_for(int iface) { g_wifi_set_config_fails_for = iface; }
+int64_t timer_expiry_us(const char* name) {
+  for (const FakeTimer* timer : g_timers) {
+    if (timer->name == name) return timer->active ? timer->deadline_us : -1;
+  }
+  return -1;
+}
+bool timer_active(const char* name) { return timer_expiry_us(name) >= 0; }
+void set_time_step_per_read_us(int64_t step_us) { g_time_step_per_read_us = step_us; }
 int wifi_connect_count() { return g_wifi_connect_count; }
 
 void emit_sta_connected() { emit_event(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, nullptr); }

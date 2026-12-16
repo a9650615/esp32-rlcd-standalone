@@ -34,6 +34,7 @@ typedef struct { int dummy; } wifi_init_config_t;
 typedef struct { uint8_t reason; } wifi_event_sta_disconnected_t;
 esp_err_t esp_wifi_init(const wifi_init_config_t* cfg);
 esp_err_t esp_wifi_set_mode(wifi_mode_t mode);
+esp_err_t esp_wifi_get_mode(wifi_mode_t* mode);
 esp_err_t esp_wifi_set_config(wifi_interface_t iface, const void* cfg);
 esp_err_t esp_wifi_start(void);
 esp_err_t esp_wifi_stop(void);

@@ -197,6 +197,15 @@ void connectivity_task(void*) {
         Lock lock;
         g_policy.link_ok();
       }
+      if (!g_driver.connected()) {
+        // The demanded mode is serving but the station holds no address
+        // (AP-only setup): up() cleared the failure accounting, yet
+        // "online" for wait_online callers and source batches means
+        // station-reachable. Stay off the online bit and off batches
+        // until a policy wake (hold lapse/renewal) re-decides.
+        ulTaskNotifyTake(pdTRUE, wait_ticks(d.wake_ms, now_ms()));
+        continue;
+      }
     }
     online = true;
     xEventGroupSetBits(g_events, kOnlineBit);

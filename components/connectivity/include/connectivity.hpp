@@ -25,7 +25,11 @@ namespace connectivity {
 // in at start(), so that every component that needs a hold can depend on this
 // one without depending on Wi-Fi.
 struct LinkDriver {
-  // Associates and waits for an address. True if the link is up on return.
+  // Brings up the radio mode the current demand needs and waits, bounded,
+  // for readiness. True means that demanded mode is serving (failure-
+  // accounting for the shell) - NOT necessarily that the station holds an
+  // address: AP-only setup serving is up() true with connected() false.
+  // Station-online is always the separate connected() fact.
   bool (*up)(uint32_t timeout_ms);
   void (*down)();
   bool (*connected)();
@@ -83,8 +87,11 @@ bool hold_active(HoldId id);
 // the radio off under another operation's demand.
 bool any_other_hold_active(HoldId except);
 
-// Blocks until the link has an address or the timeout passes. Does not bring
-// the link up itself: take a hold first.
+// Blocks until the station holds an address (the driver connected() fact)
+// or the timeout passes. Does not bring the link up itself: take a hold
+// first. Every caller means network-reachable by the station - an OTA
+// pull, an update check, the rollback guard's reachability probe - never
+// "an AP is serving", so an AP-only setup must not satisfy this.
 bool wait_online(uint32_t timeout_ms);
 
 }  // namespace connectivity

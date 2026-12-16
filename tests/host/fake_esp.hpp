@@ -47,7 +47,25 @@ void set_wifi_set_mode_fails(bool fails);
 // value); -1 clears. Models an SDK that can enter APSTA but refuses the
 // switch back to STA when leaving setup.
 void set_wifi_set_mode_fails_to(int mode);
+// Fails only the next `count` esp_wifi_set_mode calls switching TO `mode`,
+// then succeeds: models an SDK that refuses once and recovers on retry.
+void fail_wifi_set_mode_to_times(int mode, int count);
+// Attempts (successful or not) to switch TO `mode` so far.
+int wifi_set_mode_attempts_to(int mode);
 void set_wifi_start_fails(bool fails);
+void set_wifi_stop_fails(bool fails);
+// Fails esp_wifi_set_config only for `iface` (a wifi_interface_t value);
+// -1 clears. The mode switch before it has already happened, exactly as
+// in IDF: a partial start.
+void set_wifi_set_config_fails_for(int iface);
+// Timer introspection by esp_timer name: expiry in us, or -1 when the
+// timer is inactive/absent.
+int64_t timer_expiry_us(const char* name);
+bool timer_active(const char* name);
+// Every esp_timer_get_time() read returns the current fake time and then
+// advances it by this step: scripts a clock crossing a deadline between
+// two reads inside one entrance.
+void set_time_step_per_read_us(int64_t step_us);
 int wifi_connect_count();
 void emit_sta_connected();
 void emit_sta_disconnected(uint8_t reason);

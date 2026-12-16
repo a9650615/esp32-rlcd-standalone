@@ -135,7 +135,9 @@ class SetupSession {
   // deadline to move, and an expired one must stay expired - validity is
   // the monotonic deadline alone, so activity arriving after it, e.g.
   // behind a delayed timer callback, can never resurrect the session).
-  void renew(uint64_t now_ms, uint64_t duration_ms);
+  // Returns whether the renewal was accepted, so callers mirror the
+  // deadline (timer, radio hold) only when it actually moved.
+  bool renew(uint64_t now_ms, uint64_t duration_ms);
   // Session over (exit, timeout, first-frame failure replaced by a retry):
   // back to Idle with no deadline.
   void end();

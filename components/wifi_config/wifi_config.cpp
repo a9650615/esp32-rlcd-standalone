@@ -225,10 +225,10 @@ void SetupSession::enter(uint64_t now_ms, uint64_t duration_ms) {
   deadline_ms_ = now_ms + duration_ms;
 }
 
-void SetupSession::renew(uint64_t now_ms, uint64_t duration_ms) {
-  if (phase_ == Phase::Active && !due(now_ms)) {
-    deadline_ms_ = now_ms + duration_ms;
-  }
+bool SetupSession::renew(uint64_t now_ms, uint64_t duration_ms) {
+  if (phase_ != Phase::Active || due(now_ms)) return false;
+  deadline_ms_ = now_ms + duration_ms;
+  return true;
 }
 
 void SetupSession::end() {
