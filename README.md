@@ -372,6 +372,11 @@ python3 .agents/skills/esp32-s3-rlcd-dev/scripts/backup_factory_flash.py \
 ./scripts/verify-factory-backup.sh "$BACKUP" --manifest "$BACKUP.json"
 ```
 
+`--port` is required — pass the `$PORT` resolved by MAC in
+[First flash](#first-flash) (the same-board check); the backup helper never
+scans for or guesses a port and refuses before any device I/O when it is
+missing.
+
 **Never burn eFuses on this board.** No Secure Boot, no flash encryption, no
 `espefuse burn-*`. This is the one line between recoverable and bricked: the
 ROM bootloader is in silicon and the board uses native USB Serial/JTAG, so a

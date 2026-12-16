@@ -21,7 +21,7 @@ python3 .agents/skills/esp32-s3-rlcd-dev/scripts/backup_factory_flash.py \
   --port "$PORT"
 ```
 
-The helper detects Flash size, uses the ESP32-S3 ROM loader with 1 MiB chunks, creates a SHA-256 manifest, and independently rereads three samples. It never erases or writes the board. Treat dumps as sensitive because NVS can contain credentials or device data.
+The helper detects Flash size, uses the ESP32-S3 ROM loader with 1 MiB chunks, creates a SHA-256 manifest, and independently rereads three samples. It never erases or writes the board. Treat dumps as sensitive because NVS can contain credentials or device data. `--port` is required: pass the `$PORT` resolved by MAC in step 2 (the same-board check above); the helper never scans for or guesses a port, and refuses before touching the device when `--port` is omitted.
 
 ## Select the development path
 

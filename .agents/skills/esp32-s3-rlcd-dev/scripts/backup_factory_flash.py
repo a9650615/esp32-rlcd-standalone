@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import glob
 import hashlib
 import json
 import os
@@ -49,20 +48,17 @@ def find_esptool() -> list[str]:
     raise RuntimeError("esptool is missing; install it or install uv/uvx")
 
 
-def find_port(explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    patterns = (
-        "/dev/cu.usbmodem*",
-        "/dev/cu.usbserial*",
-        "/dev/ttyACM*",
-        "/dev/ttyUSB*",
-    )
-    candidates = sorted({path for pattern in patterns for path in glob.glob(pattern)})
-    if len(candidates) != 1:
-        rendered = ", ".join(candidates) if candidates else "none"
-        raise RuntimeError(f"expected one ESP serial port, found: {rendered}; pass --port")
-    return candidates[0]
+def require_port(explicit: str | None) -> str:
+    # No discovery and no guessed fallback: the caller names the board's
+    # port explicitly (resolved by MAC first, see scripts/find-board-port.sh).
+    # Opening a sole globbed candidate could read another USB serial device
+    # instead of this board, so a missing --port fails closed.
+    if not explicit:
+        raise RuntimeError(
+            "no serial port named; pass --port with the board's port explicitly "
+            "(resolve it by MAC with scripts/find-board-port.sh first)"
+        )
+    return explicit
 
 
 def run_esptool(prefix: list[str], port: str, args: list[str]) -> str:
@@ -172,8 +168,10 @@ def parse_partitions(image: Path) -> list[dict[str, int | str]]:
 
 
 def backup(args: argparse.Namespace) -> None:
+    # Validate the named port before any I/O (no esptool lookup, no files),
+    # so a missing --port refuses without touching hardware or disk state.
+    port = require_port(args.port)
     prefix = find_esptool()
-    port = find_port(args.port)
     detected_size, device = detect_flash(prefix, port)
     flash_size = args.size or detected_size
     if flash_size != detected_size:
@@ -247,7 +245,14 @@ def main() -> int:
         description="Safely back up a complete ESP32-S3 flash using ROM-loader reads."
     )
     parser.add_argument("output", type=Path, help="destination .bin file")
-    parser.add_argument("--port", help="serial port; auto-detect when omitted")
+    parser.add_argument(
+        "--port",
+        required=True,
+        help=(
+            "serial port (required; name the board's port explicitly, "
+            "e.g. the $PORT resolved by MAC with scripts/find-board-port.sh)"
+        ),
+    )
     parser.add_argument("--size", type=parse_size, help="must match detected flash size")
     parser.add_argument("--chunk-size", type=parse_size, default=DEFAULT_CHUNK_SIZE)
     parser.add_argument("--attempts", type=int, default=2)
