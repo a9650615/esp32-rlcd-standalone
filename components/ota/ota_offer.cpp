@@ -60,27 +60,61 @@ Offer consume_offer(uint64_t generation) {
   const SemaphoreHandle_t mutex = offer_mutex();
   if (mutex == nullptr) return {};
   xSemaphoreTake(mutex, portMAX_DELAY);
-  // A zero wanted-generation means "whatever is current" (settings row).
+  // A zero wanted-generation means "whatever is current". Device callers
+  // pass the generation their own screen displayed (the portal form's
+  // hidden field, the panel's tracked generation); zero is retained only
+  // so the store has one unambiguous "current" spelling.
   const uint64_t wanted = generation == 0 ? g_offer.generation : generation;
-  if (!live_locked(wanted)) {
-    // Fail closed: whatever is stored is expired, superseded, or not the
-    // offer this caller meant. Drop it so it cannot be consumed by a
-    // later, looser caller.
+  if (live_locked(wanted)) {
+    Offer taken = std::move(g_offer);
     clear_locked();
     xSemaphoreGive(mutex);
-    return {};
+    return taken;
   }
-  Offer taken = std::move(g_offer);
-  clear_locked();
+  // Not consumable by this caller. Two very different reasons, and only
+  // one of them may clear the store:
+  //
+  //   * The stored offer is expired. It is dead whoever asks next, so
+  //     drop it now rather than let a later caller resurrect it.
+  //   * The stored offer is live but a different generation than the one
+  //     asked for - a stale page, an old panel display, a superseded
+  //     form. That offer belongs to a newer screen's sequence and must
+  //     survive untouched: clearing it here would let any stale surface
+  //     silently kill a live offer it never displayed.
+  if (g_offer.generation != 0 && !live_locked(g_offer.generation)) {
+    clear_locked();
+  }
   xSemaphoreGive(mutex);
-  return taken;
+  return {};
 }
 
-void invalidate_offer() {
+uint64_t current_offer_generation() {
+  const SemaphoreHandle_t mutex = offer_mutex();
+  if (mutex == nullptr) return 0;
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  uint64_t generation = 0;
+  if (live_locked(g_offer.generation)) {
+    generation = g_offer.generation;
+  } else if (g_offer.generation != 0) {
+    clear_locked();  // Expired: judged dead here, dropped here.
+  }
+  xSemaphoreGive(mutex);
+  return generation;
+}
+
+void invalidate_offer(uint64_t generation) {
+  // Generation-bound by design: a caller cancels only the offer its own
+  // screen published/displayed. Generation 0 names nothing and clears
+  // nothing - an unbound clear would let a stale surface kill a newer
+  // offer it never saw. (A fresh authoritative "no offer" answer uses
+  // invalidate_offer(current_offer_generation()): the bound is read
+  // under the same lock discipline, so an offer published after the
+  // peek survives.)
+  if (generation == 0) return;
   const SemaphoreHandle_t mutex = offer_mutex();
   if (mutex == nullptr) return;
   xSemaphoreTake(mutex, portMAX_DELAY);
-  clear_locked();
+  if (g_offer.generation == generation) clear_locked();
   xSemaphoreGive(mutex);
 }
 

@@ -878,6 +878,15 @@ esp_err_t update_post_handler(httpd_req_t* req) {
     offer.sha256_hex = release.firmware_sha256;
     generation = ota::publish_offer(std::move(offer));
     url = generation != 0 ? release.firmware_url : std::string();
+  } else {
+    // This fresh check found nothing installable. An offer from an
+    // earlier check must not outlive the answer that supersedes it -
+    // a stale page still carrying its generation would otherwise stay
+    // installable behind a page now saying there is nothing. Cancel is
+    // generation-bound (peek, then invalidate that generation): an
+    // offer published after the peek, e.g. by a panel check landing
+    // concurrently, survives untouched.
+    ota::invalidate_offer(ota::current_offer_generation());
   }
   send_html(req, render_update_page(pw, release.message, url, generation, {}));
   return ESP_OK;

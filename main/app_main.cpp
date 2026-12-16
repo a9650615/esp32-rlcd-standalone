@@ -372,6 +372,15 @@ SemaphoreHandle_t publish_mutex() {
   return mutex;
 }
 
+// The generation of the offer the panel's status line is currently
+// showing, published by this device's own check task under
+// publish_mutex() below. The install press consumes exactly this
+// generation: if the portal has since published a newer offer, the
+// panel's displayed answer no longer matches the store and the press
+// must refuse (and say so) rather than install unseen values. Guarded
+// by publish_mutex(); the LVGL thread reads it under the same mutex.
+uint64_t g_panel_offer_generation = 0;
+
 // HTTPS plus a JSON parse - never touches flash, so its stack lives in
 // PSRAM (see run_update_action()'s xTaskCreateWithCaps call) rather than
 // costing internal DRAM: this exact task, on demand at the exact moment a
@@ -428,14 +437,18 @@ void update_check_task(void*) {
         offer.url = release.firmware_url;
         offer.size = release.firmware_size;
         offer.sha256_hex = release.firmware_sha256;
-        ota::publish_offer(std::move(offer));
+        g_panel_offer_generation = ota::publish_offer(std::move(offer));
         ESP_LOGW(kTag, "update %s available at %s", release.version.c_str(),
                  release.firmware_url.c_str());
       } else {
-        // A fresh non-offer answer supersedes any older offer: the panel
-        // is about to say there is nothing to install, so nothing may
-        // remain installable behind it.
-        ota::invalidate_offer();
+        // A fresh non-offer answer supersedes the panel's own older
+        // offer: the panel is about to say there is nothing to install,
+        // so nothing of *its* may remain installable behind it. Bound to
+        // the tracked generation - an offer the portal published in the
+        // meantime is not this surface's to cancel (and the panel's
+        // install press will refuse on the generation mismatch anyway).
+        ota::invalidate_offer(g_panel_offer_generation);
+        g_panel_offer_generation = 0;
       }
       // Notes ride along only when there is an actual decision to help
       // with - showing them next to "up to date" or an error answers a
@@ -476,11 +489,21 @@ void show_update_prompt(bool showing, const std::string& peer,
 // neither branch may block: each hands off to a task and returns.
 void run_update_action(bool install) {
   if (install) {
-    // Consume the board-side offer (ota_offer.hpp): one-time, expiring,
-    // superseded by any newer check. Generation 0 means "whatever is
-    // current" - currentness was established by this row's own check
-    // publishing it, and expiry bounds how long that can stand.
-    const ota::Offer offer = ota::consume_offer(0);
+    // Consume the board-side offer (ota_offer.hpp) by the generation this
+    // panel displayed: one-time, expiring, superseded by any newer check
+    // from either surface. Generation 0 (this surface published nothing,
+    // or its last answer was a non-offer) must never fall through to
+    // "whatever is current" - that could install a portal-published
+    // offer this panel never showed.
+    uint64_t panel_generation = 0;
+    if (SemaphoreHandle_t mutex = publish_mutex()) {
+      xSemaphoreTake(mutex, portMAX_DELAY);
+      panel_generation = g_panel_offer_generation;
+      xSemaphoreGive(mutex);
+    }
+    const ota::Offer offer =
+        panel_generation != 0 ? ota::consume_offer(panel_generation)
+                              : ota::Offer{};
     if (offer.generation == 0) {
       // The offer expired, was superseded, or was already spent - a
       // reboot, or a second install after the first consumed it.

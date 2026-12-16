@@ -205,6 +205,110 @@ void test_pull_success_holds_permit() {
   CHECK(!ota::claim_write_lock(), "second write refused while armed");
 }
 
+// ------------------------------------------------------------------ Stage 2
+// One immutable offer generation per published offer. A stale page (or the
+// panel, showing an older check's answer) must be able neither to consume
+// nor to clear the current offer: consume with the wrong generation is a
+// no-op, not a deletion of somebody else's live offer.
+ota::Offer make_offer(const char* tag) {
+  ota::Offer offer;
+  offer.tag = tag;
+  offer.asset_name = "layout_carousel.bin";
+  offer.url = kReleaseUrl;
+  offer.size = 512;
+  offer.sha256_hex = sha256_hex(make_image("0.1.57", 512));
+  return offer;
+}
+
+void test_offer_stale_consume_preserves_current() {
+  fake::reset();
+  fake::set_now_us(1'000'000);
+  const uint64_t gen_a = ota::publish_offer(make_offer("v0.1.57"));
+  const uint64_t gen_b = ota::publish_offer(make_offer("v0.1.58"));
+  CHECK(gen_a != 0 && gen_b == gen_a + 1, "generations strictly increase");
+  const ota::Offer stale = ota::consume_offer(gen_a);
+  CHECK(stale.generation == 0, "superseded generation cannot be consumed");
+  const ota::Offer current = ota::consume_offer(gen_b);
+  CHECK(current.generation == gen_b && current.tag == "v0.1.58",
+        "current offer survives a stale consume attempt");
+  CHECK(ota::consume_offer(gen_b).generation == 0,
+        "consumed offer is one-time");
+}
+
+void test_offer_panel_cannot_take_portal_offer() {
+  fake::reset();
+  fake::set_now_us(2'000'000);
+  // Panel checked first and displays its answer (generation P). A portal
+  // check then publishes Q. The panel's install press names P: it must
+  // refuse, and Q must remain installable from the portal page that
+  // displayed it.
+  const uint64_t gen_panel = ota::publish_offer(make_offer("v0.1.57"));
+  const uint64_t gen_portal = ota::publish_offer(make_offer("v0.1.58"));
+  CHECK(ota::consume_offer(gen_panel).generation == 0,
+        "panel cannot install the portal's newer offer");
+  const ota::Offer portal = ota::consume_offer(gen_portal);
+  CHECK(portal.tag == "v0.1.58", "portal offer intact for its own page");
+}
+
+void test_offer_bound_invalidate_and_peek() {
+  fake::reset();
+  fake::set_now_us(2'500'000);
+  const uint64_t gen_a = ota::publish_offer(make_offer("v0.1.57"));
+  CHECK(ota::current_offer_generation() == gen_a, "peek names the live offer");
+  CHECK(ota::current_offer_generation() == gen_a, "peek does not consume");
+  const uint64_t gen_b = ota::publish_offer(make_offer("v0.1.58"));
+  // Cancelling the superseded generation must not touch the live one.
+  ota::invalidate_offer(gen_a);
+  CHECK(ota::current_offer_generation() == gen_b,
+        "bound invalidate of old generation leaves current intact");
+  // Generation 0 names nothing.
+  ota::invalidate_offer(0);
+  CHECK(ota::current_offer_generation() == gen_b,
+        "invalidate(0) clears nothing");
+  // The fresh-no-offer pattern: peek then invalidate that generation.
+  ota::invalidate_offer(ota::current_offer_generation());
+  CHECK(ota::current_offer_generation() == 0,
+        "peek+bound-invalidate cancels the current offer");
+  CHECK(ota::consume_offer(gen_b).generation == 0,
+        "cancelled offer cannot be consumed");
+}
+
+void test_offer_expiry() {
+  fake::reset();
+  fake::set_now_us(3'000'000);
+  const uint64_t gen = ota::publish_offer(make_offer("v0.1.57"));
+  fake::set_now_us(3'000'000 + ota::kOfferTtlMs * 1000 + 1000);
+  CHECK(ota::consume_offer(gen).generation == 0, "expired offer refused");
+  CHECK(ota::consume_offer(0).generation == 0,
+        "expired offer not consumable as 'current' either");
+}
+
+void test_stale_form_gen_cannot_start_pull() {
+  fake::reset();
+  fake::set_current_task(1);
+  fake::set_now_us(4'000'000);
+  const uint64_t gen_old = ota::publish_offer(make_offer("v0.1.57"));
+  const uint64_t gen_new = ota::publish_offer(make_offer("v0.1.58"));
+  // A stale portal page submits the old generation: the handler's consume
+  // finds nothing, so no pull may start.
+  const ota::Offer stale = ota::consume_offer(gen_old);
+  if (stale.generation != 0) {
+    ota::start_pull(stale.url, stale.sha256_hex, stale.size, stale.tag);
+  }
+  CHECK(!fake::log_contains("http_init"),
+        "stale form generation starts no download");
+  // The current page's generation still installs, through the real pull.
+  const ota::Offer current = ota::consume_offer(gen_new);
+  CHECK(current.generation == gen_new, "current offer consumable after stale try");
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  fake::script_hops({ok_hop(image)});
+  CHECK(ota::start_pull(current.url, sha256_hex(image), image.size(), "v0.1.57"),
+        "current generation starts the verified pull");
+  fake::run_last_task(2);
+  CHECK(fake::armed_slot() == "ota_1", "current generation pull arms the slot");
+  CHECK(fake::semaphore_violations() == 0, "no violations");
+}
+
 // Restart scheduling: timer first, dedicated one-shot task as fallback,
 // never a synchronous restart in the caller's context. Only when neither
 // can be created does it report false (the caller then tells the user to
@@ -250,6 +354,11 @@ int main() {
   test_oversize_refused_before_begin();
   test_pull_failure_releases_after_cleanup();
   test_pull_success_holds_permit();
+  test_offer_stale_consume_preserves_current();
+  test_offer_panel_cannot_take_portal_offer();
+  test_offer_bound_invalidate_and_peek();
+  test_offer_expiry();
+  test_stale_form_gen_cannot_start_pull();
   test_schedule_restart_fallbacks();
   std::printf("ota_engine: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -40,14 +40,29 @@ uint64_t publish_offer(Offer offer);
 // Consumes the current offer if it is still live (and, when `generation`
 // is non-zero, is exactly that generation). One-time: a returned offer
 // is cleared before this returns, so a second consume - or a consume
-// after a failed install - finds nothing. A portal install passes its
-// form's generation; the settings row passes 0 ("whatever is current",
-// which is itself gated by having just run a check on this device).
+// after a failed install - finds nothing. Every device caller passes
+// the generation its own screen displayed: the portal's hidden form
+// field, the panel's tracked generation from its own check. (Zero means
+// "whatever is current" in the store's own terms; device callers do not
+// use it - the panel binding its display is the point.)
+//
+// A consume naming a superseded generation returns empty and leaves the
+// live offer untouched: a stale page must not be able to clear a newer
+// offer it never displayed. Only an expired stored offer is dropped on
+// a failed consume.
 Offer consume_offer(uint64_t generation);
 
-// Drops the current offer without installing. For leaving the settings
-// flow: an offer made in one visit to the menu must not survive into the
-// next as a silent standing install.
-void invalidate_offer();
+// The current live offer's generation, or 0 when there is none (an
+// expired stored offer is dropped as a side effect of asking). For a
+// surface that must cancel "the offer as of this fresh check" without
+// naming one it published itself: pair with invalidate_offer().
+uint64_t current_offer_generation();
+
+// Drops the offer of exactly `generation` without installing; any other
+// generation - including a newer offer published since - is untouched.
+// Generation 0 clears nothing. For leaving a flow: an offer made in one
+// visit to the menu must not survive into the next as a silent standing
+// install, and a newer surface's offer is not this surface's to cancel.
+void invalidate_offer(uint64_t generation);
 
 }  // namespace ota
