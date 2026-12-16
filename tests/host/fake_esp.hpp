@@ -55,5 +55,7 @@ bool has_last_task();
 void run_last_task(int task_id);  // Runs the last xTaskCreate'd fn as `task_id`; catches fake esp_restart.
 
 void set_running_version(const char* version);
+void set_flash_bytes(uint32_t bytes);  // 0 = esp_flash_get_size fails
+void set_psram_bytes(size_t bytes);
 
 }  // namespace fake

@@ -13,6 +13,7 @@
 #include "ota_image.hpp"
 #include "ota_offer.hpp"
 #include "ota_pull.hpp"
+#include "ota_release.hpp"
 #include "ota_session.hpp"
 
 namespace {
@@ -34,6 +35,7 @@ int g_checks = 0;
 std::vector<uint8_t> make_image(const char* version, size_t total_size) {
   std::vector<uint8_t> image(total_size, 0);
   image[0] = 0xE9;
+  image[3] = 0x4F;  // spi_size nibble 4 = 16 MiB flash class (target board)
   image[12] = 0x09;  // ESP32-S3 chip id, LE
   image[13] = 0x00;
   image[32] = 0x32;  // app descriptor magic 0xABCD5432, LE
@@ -309,6 +311,191 @@ void test_stale_form_gen_cannot_start_pull() {
   CHECK(fake::semaphore_violations() == 0, "no violations");
 }
 
+// ------------------------------------------------------------------ Stage 3
+// Exact release URL: a verified pull connects only to the one URL the
+// published tag+asset imply under the configured (official) repository -
+// not merely "somewhere on github.com".
+void test_exact_url_required_for_verified_pull() {
+  fake::reset();
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  const std::string sha = sha256_hex(image);
+  const ota::PullResult wrong_asset = ota::pull_from_url(
+      "https://github.com/a9650615/esp32-rlcd-standalone/releases/download/"
+      "v0.1.57/something-else.bin",
+      sha, image.size(), "v0.1.57");
+  CHECK(wrong_asset != ota::PullResult::Armed, "wrong asset path refused");
+  CHECK(!fake::log_contains("http_init"), "wrong asset: never connected");
+  const ota::PullResult wrong_repo = ota::pull_from_url(
+      "https://github.com/someone/esp32-rlcd-standalone/releases/download/"
+      "v0.1.57/layout_carousel-0.1.57.bin",
+      sha, image.size(), "v0.1.57");
+  CHECK(wrong_repo != ota::PullResult::Armed, "wrong repository refused");
+  CHECK(!fake::log_contains("http_init"), "wrong repo: never connected");
+  fake::script_hops({ok_hop(image)});
+  const ota::PullResult exact =
+      ota::pull_from_url(kReleaseUrl, sha, image.size(), "v0.1.57");
+  CHECK(exact == ota::PullResult::Armed, "exact release URL installs");
+}
+
+// Fresh client per hop: each redirect hop gets its own HTTP client (its
+// own TLS session), cleaned up before the next is created, instead of
+// retargeting one client across hosts.
+void test_fresh_client_per_redirect_hop() {
+  fake::reset();
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  fake::Hop redirect;
+  redirect.status = 302;
+  redirect.headers = {{"Location",
+                       "https://release-assets.githubusercontent.com/obj/1"}};
+  fake::script_hops({redirect, ok_hop(image)});
+  const ota::PullResult result = ota::pull_from_url(
+      kReleaseUrl, sha256_hex(image), image.size(), "v0.1.57");
+  CHECK(result == ota::PullResult::Armed, "redirected verified pull arms");
+  CHECK(fake::log_count("http_init:") == 2, "one client created per hop");
+  int first_init = -1;
+  int cleanup_at = -1;
+  int second_init = -1;
+  int seen_inits = 0;
+  const auto& entries = fake::log();
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].rfind("http_init:", 0) == 0) {
+      if (++seen_inits == 1) first_init = static_cast<int>(i);
+      if (seen_inits == 2) second_init = static_cast<int>(i);
+    }
+    if (entries[i] == "http_cleanup" && cleanup_at < 0) {
+      cleanup_at = static_cast<int>(i);
+    }
+  }
+  CHECK(first_init >= 0 && cleanup_at > first_init && second_init > cleanup_at,
+        "first hop client cleaned up before the second is created");
+  CHECK(!fake::log_contains("http_set_url"),
+        "no set_url retargeting of a reused client");
+}
+
+// Zero-length body on a verified pull: refused before a Session (and its
+// link hold) exists, let alone an erase.
+void test_zero_length_verified_refused_early() {
+  fake::reset();
+  fake::Hop empty;
+  empty.status = 200;
+  empty.content_length = 0;
+  fake::script_hops({empty});
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  const ota::PullResult result = ota::pull_from_url(
+      kReleaseUrl, sha256_hex(image), image.size(), "v0.1.57");
+  CHECK(result == ota::PullResult::ChecksumMismatch,
+        "zero-length verified body refused as mismatch");
+  CHECK(!fake::log_contains("link_hold"),
+        "refused before Session construction");
+  CHECK(!fake::log_contains("ota_begin:"), "nothing erased");
+}
+
+// A complete chunked body (no Content-Length) is a legitimate download and
+// must still install when size+digest match.
+void test_chunked_complete_download_ok() {
+  fake::reset();
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  fake::Hop chunked = ok_hop(image);
+  chunked.content_length = -1;
+  fake::script_hops({chunked});
+  const ota::PullResult result = ota::pull_from_url(
+      kReleaseUrl, sha256_hex(image), image.size(), "v0.1.57");
+  CHECK(result == ota::PullResult::Armed, "complete chunked body installs");
+}
+
+// C-1 fingerprint, image side: an image built for a different flash-size
+// class than this device has is refused before the slot is erased, even
+// with matching size/digest/tag.
+void test_flash_class_mismatch_refused_before_erase() {
+  fake::reset();
+  std::vector<uint8_t> image = make_image("0.1.57", 512);
+  image[3] = 0x2F;  // spi_size nibble 2 = 4 MiB class; device has 16 MiB
+  fake::script_hops({ok_hop(image)});
+  const ota::PullResult result = ota::pull_from_url(
+      kReleaseUrl, sha256_hex(image), image.size(), "v0.1.57");
+  CHECK(result == ota::PullResult::ImageRejected,
+        "flash-class mismatch rejected as wrong image");
+  CHECK(!fake::log_contains("ota_begin:"), "slot not erased on mismatch");
+  CHECK(fake::armed_slot().empty(), "slot not armed on mismatch");
+}
+
+// C-1 fingerprint, device side: a device that does not measure as the
+// target configuration (here: no PSRAM) is refused before connecting.
+void test_psramless_device_refused_before_connect() {
+  fake::reset();
+  fake::set_psram_bytes(0);
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  const ota::PullResult result = ota::pull_from_url(
+      kReleaseUrl, sha256_hex(image), image.size(), "v0.1.57");
+  CHECK(result != ota::PullResult::Armed, "PSRAM-less device refused");
+  CHECK(!fake::log_contains("http_init"), "refused before connecting");
+}
+
+// Release JSON field presence: missing/mistyped trust fields must leave
+// the release unverified (never offered), driven through the real
+// check_latest_release() against scripted responses.
+std::string release_json(const std::string& asset_extra_fields) {
+  return std::string(
+             "{\"tag_name\":\"v0.1.57\",\"draft\":false,"
+             "\"prerelease\":false,\"body\":null,\"assets\":[{\"name\":"
+             "\"layout_carousel-0.1.57.bin\",\"browser_download_url\":"
+             "\"https://github.com/a9650615/esp32-rlcd-standalone/releases/"
+             "download/v0.1.57/layout_carousel-0.1.57.bin\"") +
+         asset_extra_fields + "}]}";
+}
+
+void script_release(const std::string& json) {
+  fake::Hop hop;
+  hop.status = 200;
+  hop.body.assign(json.begin(), json.end());
+  hop.content_length = static_cast<int64_t>(json.size());
+  fake::script_hops({hop});
+}
+
+void test_release_json_field_gates() {
+  const std::string sha(64, 'a');
+  fake::reset();
+  script_release(release_json(",\"size\":512,\"digest\":\"sha256:" + sha + "\""));
+  ota::ReleaseInfo info = ota::check_latest_release();
+  CHECK(info.ok && info.verified && info.update_available,
+        "complete metadata verifies and offers");
+
+  fake::reset();
+  script_release(release_json(",\"size\":512"));  // no digest field
+  info = ota::check_latest_release();
+  CHECK(info.ok && !info.verified && !info.update_available,
+        "missing digest field: reported, never offered");
+
+  fake::reset();
+  script_release(release_json(",\"digest\":\"sha256:" + sha + "\""));  // no size
+  info = ota::check_latest_release();
+  CHECK(info.ok && !info.verified, "missing size field: not verified");
+
+  fake::reset();
+  script_release(release_json(",\"size\":\"512\",\"digest\":\"sha256:" + sha +
+                               "\""));
+  info = ota::check_latest_release();
+  CHECK(info.ok && !info.verified, "string-typed size: not verified");
+
+  fake::reset();
+  script_release(release_json(",\"size\":512.5,\"digest\":\"sha256:" + sha +
+                               "\""));
+  info = ota::check_latest_release();
+  CHECK(info.ok && !info.verified, "fractional size: not verified");
+
+  fake::reset();
+  // URL under the right repo prefix but not the exact tag/asset path.
+  std::string wrong_url = release_json(",\"size\":512,\"digest\":\"sha256:" +
+                                       sha + "\"");
+  const std::string needle = "v0.1.57/layout_carousel-0.1.57.bin";
+  wrong_url.replace(wrong_url.find(needle), needle.size(),
+                    "v0.1.56/layout_carousel-0.1.56.bin");
+  script_release(wrong_url);
+  info = ota::check_latest_release();
+  CHECK(info.ok && !info.verified,
+        "URL not exact for the tag: not verified");
+}
+
 // Restart scheduling: timer first, dedicated one-shot task as fallback,
 // never a synchronous restart in the caller's context. Only when neither
 // can be created does it report false (the caller then tells the user to
@@ -359,6 +546,13 @@ int main() {
   test_offer_bound_invalidate_and_peek();
   test_offer_expiry();
   test_stale_form_gen_cannot_start_pull();
+  test_exact_url_required_for_verified_pull();
+  test_fresh_client_per_redirect_hop();
+  test_zero_length_verified_refused_early();
+  test_chunked_complete_download_ok();
+  test_flash_class_mismatch_refused_before_erase();
+  test_psramless_device_refused_before_connect();
+  test_release_json_field_gates();
   test_schedule_restart_fallbacks();
   std::printf("ota_engine: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

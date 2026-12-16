@@ -249,23 +249,25 @@ ReleaseInfo check_latest_release() {
   // pull_from_url's checksum gate is only as good as the value it is
   // handed.
   const uint64_t slot_size = next_update_slot_size();
+  // Exact URL for this tag under the configured repository, not merely
+  // the repo prefix: an asset URL naming another tag's path or another
+  // asset under the same prefix is not the release being checked.
+  const bool exact_url =
+      info.firmware_url ==
+      expected_release_download_url(CONFIG_OTA_RELEASE_REPO, info.version);
   info.verified =
       valid_sha256_hex(info.firmware_sha256) &&
       size_fits_slot(info.firmware_size, slot_size) &&
-      !strict_tag_version(info.version).empty() &&
-      is_trusted_release_url(info.firmware_url, CONFIG_OTA_RELEASE_REPO);
+      !strict_tag_version(info.version).empty() && exact_url;
   if (!info.verified) {
     ESP_LOGW(kTag,
              "update check: %s not verified (size=%llu slot=%llu sha_ok=%d "
-             "url_trusted=%d)",
+             "url_exact=%d)",
              info.version.c_str(),
              static_cast<unsigned long long>(info.firmware_size),
              static_cast<unsigned long long>(slot_size),
              valid_sha256_hex(info.firmware_sha256) ? 1 : 0,
-             is_trusted_release_url(info.firmware_url,
-                                     CONFIG_OTA_RELEASE_REPO)
-                 ? 1
-                 : 0);
+             exact_url ? 1 : 0);
   }
 
   const std::string running = running_version();

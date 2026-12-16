@@ -3,6 +3,7 @@
 
 #include <esp_app_desc.h>
 #include <esp_crt_bundle.h>
+#include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
@@ -77,59 +78,6 @@ esp_err_t on_http_event(esp_http_client_event_t* event) {
   return ESP_OK;
 }
 
-// Opens the URL, following redirects by hand, and leaves the client
-// positioned to read the body. Returns the final status code, -1 when
-// the request could not be made, or -2 when a redirect was refused by
-// validation (the caller maps -2 distinctly so the panel can say so).
-//
-// esp_http_client only follows redirects inside esp_http_client_perform();
-// the open/fetch_headers/read path this file needs in order to stream
-// into flash never reaches that code, so a 302 arrives as the response.
-// Every GitHub release download is a 302 to
-// release-assets.githubusercontent.com, so without manual following the
-// one case the feature exists for is the one that fails.
-//
-// The Location is taken from the response-header event, not from a
-// request-header getter: esp_http_client_get_header() reads headers this
-// client sent, so on a redirect response it finds nothing and a healthy
-// GitHub CDN hop looks like an attack. Each hop's Location is validated
-// (present exactly once, https, and - for a verified pull - a GitHub
-// host) before esp_http_client_set_url() aims the client at the next
-// hop; at most kMaxRedirects hops are followed.
-int open_following_redirects(esp_http_client_handle_t client,
-                             bool restrict_to_github,
-                             RedirectCapture& capture) {
-  constexpr int kMaxRedirects = 5;
-  for (int attempt = 0; attempt <= kMaxRedirects; ++attempt) {
-    capture = RedirectCapture{};
-    if (esp_http_client_open(client, 0) != ESP_OK) return -1;
-    esp_http_client_fetch_headers(client);
-    const int status = esp_http_client_get_status_code(client);
-    const bool redirect = status == 301 || status == 302 || status == 303 ||
-                          status == 307 || status == 308;
-    if (!redirect) return status;
-    const bool location_ok =
-        capture.location_count == 1 && !capture.location.empty() &&
-        capture.location.rfind("https://", 0) == 0 &&
-        (!restrict_to_github ||
-         is_trusted_redirect_target(capture.location));
-    if (!location_ok) {
-      ESP_LOGE(kTag,
-               "refusing redirect (count=%d): target not validated",
-               capture.location_count);
-      return -2;
-    }
-    if (esp_http_client_set_url(client, capture.location.c_str()) != ESP_OK) {
-      return status;
-    }
-    // The body of the redirect response has to be drained before the
-    // socket can carry the next request.
-    esp_http_client_close(client);
-    ESP_LOGI(kTag, "following HTTP %d redirect", status);
-  }
-  ESP_LOGE(kTag, "too many redirects");
-  return -1;
-}
 
 }  // namespace
 
@@ -146,6 +94,7 @@ PullResult pull_from_url(const std::string& url,
   const bool verified_pull = !expected_sha256_hex.empty() || expected_size != 0 ||
                              !expected_tag.empty();
   std::string expected_descriptor_version;
+  uint32_t device_flash_mib = 0;
   if (verified_pull) {
     // Refuse before any network traffic: a verified pull without a usable
     // published checksum, size, and strict tag has nothing to verify
@@ -182,11 +131,37 @@ PullResult pull_from_url(const std::string& url,
       report_failure("Release is not newer or does not fit; refused");
       return PullResult::ChecksumMismatch;
     }
-    if (!is_trusted_redirect_target(url)) {
-      ESP_LOGE(kTag, "refusing verified pull from an untrusted host");
+    // Exact URL, not merely a trusted host: the one URL this tag and its
+    // asset imply under the configured repository. A same-host look-alike
+    // (wrong asset, another repo, an older tag's path) never connects.
+    if (url != expected_release_download_url(CONFIG_OTA_RELEASE_REPO,
+                                             expected_tag)) {
+      ESP_LOGE(kTag, "refusing verified pull from a non-exact release URL");
       report_failure("Release URL is not trusted; refused");
       return PullResult::ChecksumMismatch;
     }
+    // C-1 device profile, measured on this device before connecting: the
+    // flash size it actually has, and PSRAM presence (the target board is
+    // an N16R8 module; a device measuring otherwise is not the supported
+    // configuration this release path is offered for). This is
+    // configuration compatibility, not board identity - there is no
+    // model/serial readout on this hardware to check against, and none
+    // is pretended here. The image side of the profile (header flash
+    // class) is judged in Session before any erase.
+    uint32_t flash_bytes = 0;
+    const bool flash_ok = esp_flash_get_size(nullptr, &flash_bytes) == ESP_OK &&
+                          flash_bytes != 0;
+    const std::size_t psram_bytes =
+        heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    if (!flash_ok || psram_bytes == 0) {
+      ESP_LOGE(kTag,
+               "refusing verified pull: unsupported device configuration "
+               "(flash_ok=%d psram=%u)",
+               flash_ok ? 1 : 0, static_cast<unsigned>(psram_bytes));
+      report_failure("Device configuration not supported; refused");
+      return PullResult::ChecksumMismatch;
+    }
+    device_flash_mib = flash_bytes / (1024u * 1024u);
   }
 
   if (url.rfind("https://", 0) != 0) {
@@ -198,21 +173,77 @@ PullResult pull_from_url(const std::string& url,
     return PullResult::InsecureUrl;
   }
 
+  // Redirects are followed by hand, one fresh client per hop. The
+  // open/fetch_headers/read path never reaches esp_http_client's own
+  // redirect handling inside perform(), so a GitHub release download
+  // arrives as a 302 to release-assets.githubusercontent.com that this
+  // loop must follow itself. Each hop validates its Location (from the
+  // response-header event - the request-header getter reads what this
+  // client sent, not what the server answered) before the next hop is
+  // connected, and each hop gets a brand-new client: a TLS session
+  // established for one host is never retargeted at another via
+  // set_url, and no state (cookies, auth, partial buffering) crosses
+  // hosts. The redirecting hop's client is closed and cleaned up before
+  // the next is created.
   RedirectCapture capture;
-  esp_http_client_config_t config = {};
-  config.url = url.c_str();
-  config.timeout_ms = kTimeoutMs;
-  config.crt_bundle_attach = esp_crt_bundle_attach;
-  config.event_handler = on_http_event;
-  config.user_data = &capture;
-  // Release builds of a firmware host commonly redirect to a CDN or to a
-  // versioned object; without this the body would be the redirect page and
-  // the validator would (correctly, but confusingly) call it not-firmware.
-  config.disable_auto_redirect = false;
+  esp_http_client_handle_t client = nullptr;
+  int status = -1;
+  bool redirect_refused = false;
+  std::string current_url = url;
+  constexpr int kMaxRedirects = 5;
+  for (int attempt = 0; attempt <= kMaxRedirects; ++attempt) {
+    capture = RedirectCapture{};
+    esp_http_client_config_t config = {};
+    config.url = current_url.c_str();
+    config.timeout_ms = kTimeoutMs;
+    config.crt_bundle_attach = esp_crt_bundle_attach;
+    config.event_handler = on_http_event;
+    config.user_data = &capture;
+    // Manual following, as above: disable_auto_redirect stays false so
+    // perform()-style handling never engages on paths that reach it.
+    config.disable_auto_redirect = false;
 
-  esp_http_client_handle_t client = esp_http_client_init(&config);
+    client = esp_http_client_init(&config);
+    if (client == nullptr) {
+      report_failure("Could not start the download");
+      return PullResult::TransportFailed;
+    }
+    if (esp_http_client_open(client, 0) != ESP_OK) {
+      esp_http_client_cleanup(client);
+      report_failure("Could not reach the firmware host");
+      return PullResult::TransportFailed;
+    }
+    esp_http_client_fetch_headers(client);
+    status = esp_http_client_get_status_code(client);
+    const bool redirect = status == 301 || status == 302 || status == 303 ||
+                          status == 307 || status == 308;
+    if (!redirect) break;
+    const bool location_ok =
+        capture.location_count == 1 && !capture.location.empty() &&
+        capture.location.rfind("https://", 0) == 0 &&
+        (!verified_pull || is_trusted_redirect_target(capture.location));
+    if (!location_ok) {
+      ESP_LOGE(kTag,
+               "refusing redirect (count=%d): target not validated",
+               capture.location_count);
+      redirect_refused = true;
+      break;
+    }
+    current_url = capture.location;
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    client = nullptr;
+    ESP_LOGI(kTag, "following HTTP %d redirect", status);
+  }
+  if (redirect_refused) {
+    esp_http_client_cleanup(client);
+    report_failure("Firmware redirect was not trusted");
+    return PullResult::ChecksumMismatch;
+  }
   if (client == nullptr) {
-    report_failure("Could not start the download");
+    // Every attempt was a validated redirect and the hop budget ran out.
+    ESP_LOGE(kTag, "too many redirects");
+    report_failure("Firmware host redirected too many times");
     return PullResult::TransportFailed;
   }
 
@@ -224,21 +255,22 @@ PullResult pull_from_url(const std::string& url,
     }
   } closer{client};
 
-  const int status = open_following_redirects(client, verified_pull, capture);
-  if (status == -2) {
-    report_failure("Firmware redirect was not trusted");
-    return PullResult::ChecksumMismatch;
-  }
-  if (status < 0) {
-    report_failure("Could not reach the firmware host");
-    return PullResult::TransportFailed;
-  }
   if (status != 200) {
     ESP_LOGE(kTag, "firmware host answered HTTP %d", status);
     report_failure("Firmware host returned an error");
     return PullResult::TransportFailed;
   }
   const int64_t content_length = esp_http_client_get_content_length(client);
+
+  if (verified_pull && content_length == 0) {
+    // An explicitly empty body can never become the published asset
+    // (size_fits_slot already refused a zero expected size). Refuse here,
+    // before a Session exists, rather than streaming zero bytes into a
+    // mismatch discovered only at the end.
+    ESP_LOGE(kTag, "firmware host sent an empty body; refusing");
+    report_failure("Firmware host sent an empty body; refused");
+    return PullResult::ChecksumMismatch;
+  }
 
   if (verified_pull && content_length > 0 &&
       static_cast<uint64_t>(content_length) != expected_size) {
@@ -270,6 +302,7 @@ PullResult pull_from_url(const std::string& url,
     // must be the offered release's strict version. Set before the first
     // byte is fed, judged inside Session before any erase.
     session.expect_descriptor_version(expected_descriptor_version);
+    session.expect_flash_class_mib(device_flash_mib);
   }
   auto buffer = std::make_unique<uint8_t[]>(kChunkBytes);
   // Streaming SHA-256 over exactly the bytes that arrive, fed in the same

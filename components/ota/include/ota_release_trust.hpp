@@ -86,6 +86,16 @@ std::string expected_asset_name(const std::string& tag);
 // explicitly trusting its own fork instead.
 bool is_trusted_release_url(const std::string& url, const std::string& repo);
 
+// The one exact download URL a release tag implies under `repo`:
+// https://github.com/<repo>/releases/download/<tag>/<asset>, with <asset>
+// from expected_asset_name(tag). Empty when the repo is empty or the tag
+// is not a strict version. The verified gates require this exact string:
+// publishing a look-alike asset under the same repo prefix, or reusing an
+// older tag's path under a newer tag, must not become installable by
+// prefix alone.
+std::string expected_release_download_url(const std::string& repo,
+                                          const std::string& tag);
+
 // True when `url` is an https URL on github.com or a *.githubusercontent.com
 // host - the only places a GitHub release asset legitimately redirects to
 // (release-assets.githubusercontent.com at the time of writing). Userinfo

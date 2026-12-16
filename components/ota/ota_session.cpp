@@ -253,6 +253,19 @@ esp_err_t Session::write(const uint8_t* data, std::size_t length) {
                prefix_.info().version.c_str());
       return ESP_ERR_INVALID_VERSION;
     }
+    if (expected_flash_mib_ != 0 &&
+        prefix_.info().flash_size_mib != expected_flash_mib_) {
+      // Right project/chip/descriptor, built for a different flash size
+      // than this device measured. Booting such an image risks exactly
+      // the failures the rollback guard exists for, so refuse before
+      // open_slot() erases the spare slot.
+      ESP_LOGE(kTag,
+               "rejecting upload: image flash class %u MiB is not this "
+               "device's %u MiB",
+               static_cast<unsigned>(prefix_.info().flash_size_mib),
+               static_cast<unsigned>(expected_flash_mib_));
+      return ESP_ERR_INVALID_VERSION;
+    }
     if (!expected_version_.empty() &&
         prefix_.info().version != expected_version_) {
       // The right project, the right chip - asserting in the descriptor

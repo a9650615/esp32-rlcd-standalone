@@ -278,3 +278,79 @@ stages flashes a device or touches GitHub.
    functions plus static ordering checks for the two handler release
    points. Recommendation: stub minimally — stages 1–2 ordering claims
    live in the handlers.
+
+## Implementation status (as built, branch `a9650615/ota-round2-impl`)
+
+All three stages landed, each red-first against its base, on top of
+`ad26e65`. Evidence is the host engine harness (`tests/host/stub_esp.cpp`
++ `test_ota_engine.cpp`: a fake ESP-IDF layer driving the real
+`ota_session` / `ota_pull` / `ota_release` / `ota_offer` code), the
+pre-existing `host_tests`, and clean MinSizeRel firmware builds.
+Red → green per stage: stage 1, 8 failures / 29 checks → 41 checks, 0
+failures; stage 2, 4 / 54 → 60, 0; stage 3, 11 / 84 → 84, 0 (the stage-3
+red count includes stage-1/2 checks staying green throughout).
+
+- **Stage 1 (A, permit):** the owner-checked mutex is replaced by a
+  binary-semaphore permit (`claim_write_lock`/`release_write_lock`
+  names kept): a claim by the handler/LVGL task may be released by the
+  pull task after its Session cleanup, and only then; success never
+  releases (held to reboot). `Session::open_slot()` refuses a declared
+  size larger than the resolved slot before the quiesce/erase, and
+  aborts a handle `esp_ota_begin()` assigned before failing.
+  `ota::schedule_restart_after_response()` owns restart scheduling:
+  one-shot timer, dedicated one-shot task fallback, explicit `false`
+  when neither exists — the portal then answers that a manual restart
+  is required, with the permit still held so no second write can start.
+  No synchronous restart in an HTTP handler remains on the OTA paths.
+- **Stage 2 (B, single-sequence offer):** a consume naming a superseded
+  generation returns empty **without clearing** the live offer (the old
+  code cleared it — any stale page could kill a newer offer). Only an
+  expired stored offer is dropped on a failed consume. Cancellation is
+  generation-bound: `invalidate_offer(generation)` clears only that
+  generation (0 clears nothing), and `current_offer_generation()` lets
+  a fresh no-offer answer cancel "the offer as of this check" without
+  touching one published after the peek. The panel tracks the
+  generation its own check displayed and consumes exactly that (never
+  "whatever is current"); a portal check publishing a newer offer
+  makes the panel's install press refuse and say to check again.
+  Deviations from this document's recommendation 3, stated plainly:
+  the portal handlers were **not** compiled into the host harness
+  (they sit in an anonymous namespace behind a large `httpd_*` surface;
+  driving them would have meant exporting handlers or stubbing the
+  whole portal). Coverage is the real offer store plus the real
+  `start_pull`/Session path the handlers call, with handler wiring
+  verified by the firmware build. A stale form generation provably
+  starts no download; the current generation still arms the slot.
+- **Stage 3 (C-1 + reviewer leftovers):** exact release URL enforced
+  in both `check_latest_release()` and the verified pull
+  (`expected_release_download_url`: repo + tag + exact asset name —
+  prefix-only URLs no longer verify). Redirects use a fresh HTTP
+  client per hop (previous client closed+cleaned before the next is
+  created; no `set_url` retargeting). A zero-length verified body is
+  refused before a Session exists. Field-presence regressions
+  (missing/wrong-typed `digest`/`size`, absent stability booleans) are
+  pinned by tests through the real JSON path; they already failed
+  closed. C-1 fingerprint: device-measured flash
+  (`esp_flash_get_size`) and PSRAM presence gate the verified pull
+  before connecting; the image's header flash class (byte 3 high
+  nibble, `ImageInfo::flash_size_mib`) is judged in Session against
+  the measured device class before any erase — a mismatch reaches
+  neither erase nor arm. The class decode was confirmed on the
+  production MinSizeRel binary (byte 3 = `0x4F` → 16 MiB class, ESP32-S3
+  chip 9). Manual URL and browser-upload routes keep no flash-class or
+  exact-URL requirement (operator rescue paths, unchanged). CI gained
+  a packaging step emitting the exact app asset name plus its SHA-256
+  as a build artifact (validated locally and with a YAML parser);
+  against the sketch above it does **not** emit a bundle manifest or a
+  checker script — the asset+digest pair is what the release path
+  consumes.
+
+Residual limits, unchanged and still true: C-1 is configuration
+compatibility, not board identity (this hardware has no model/serial
+readout; public support remains the target board only). A failed
+verified attempt may still have erased the inactive slot — the
+running image and boot selection are untouched, but no spare copy is
+kept; preserving one would need a staging partition, out of scope.
+Nothing here was flashed, pushed, tagged, or released; hardware
+first-flash → OTA → rollback verification remains pending the
+isolated-backend plan in the OTA design doc.

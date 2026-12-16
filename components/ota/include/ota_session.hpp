@@ -111,6 +111,15 @@ class Session {
     expected_version_ = std::move(version);
   }
 
+  // Binds this Session to a flash-size class (MiB, from the device's own
+  // esp_flash_get_size read). When set, an image whose header flash class
+  // (ImageInfo::flash_size_mib) differs is rejected at the same moment
+  // the header verdict lands - before open_slot() erases anything. Zero
+  // (the manual and browser-upload routes) imposes no requirement.
+  // Configuration compatibility only: it proves the image was linked for
+  // this flash size, not which physical board this is.
+  void expect_flash_class_mib(uint32_t mib) { expected_flash_mib_ = mib; }
+
   // Feeds one chunk. The slot is not erased and esp_ota_begin is not called
   // until enough bytes have arrived to judge the image, so a wrong file costs
   // nothing. Returns ESP_ERR_INVALID_VERSION when the image is rejected -
@@ -140,6 +149,7 @@ class Session {
 
   PrefixInspector prefix_;
   std::string expected_version_;
+  uint32_t expected_flash_mib_ = 0;
   esp_ota_handle_t handle_ = 0;
   const esp_partition_t* partition_ = nullptr;
   std::size_t total_ = 0;

@@ -140,6 +140,13 @@ std::string expected_asset_name(const std::string& tag) {
   return std::string(kExpectedProject) + "-" + version + ".bin";
 }
 
+std::string expected_release_download_url(const std::string& repo,
+                                          const std::string& tag) {
+  if (repo.empty() || strict_tag_version(tag).empty()) return {};
+  return "https://github.com/" + repo + "/releases/download/" + tag + "/" +
+         expected_asset_name(tag);
+}
+
 bool is_trusted_release_url(const std::string& url, const std::string& repo) {
   if (repo.empty()) return false;
   const std::string prefix =

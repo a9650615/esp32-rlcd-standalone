@@ -14,6 +14,7 @@
 #include <esp_app_desc.h>
 #include <esp_crt_bundle.h>
 #include <esp_err.h>
+#include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
@@ -37,6 +38,8 @@ std::vector<std::string> g_log;
 int g_current_task = 0;
 int64_t g_now_us = 0;
 int g_sem_violations = 0;
+uint32_t g_flash_bytes = 16u << 20;
+size_t g_psram_bytes = 8u << 20;
 
 void log_event(std::string event) { g_log.push_back(std::move(event)); }
 
@@ -189,6 +192,8 @@ void reset() {
   g_sha_fail_at = 0;
   g_timer_create_fails = false;
   g_timer_start_fails = false;
+  g_flash_bytes = 16u << 20;
+  g_psram_bytes = 8u << 20;
   g_restart_requested = false;
   g_delayed_restart_tasks = 0;
   g_task_fails_remaining = 0;
@@ -243,6 +248,8 @@ void set_running_version(const char* version) {
   g_running_version = version;
   g_desc.version = version;
 }
+void set_flash_bytes(uint32_t bytes) { g_flash_bytes = bytes; }
+void set_psram_bytes(size_t bytes) { g_psram_bytes = bytes; }
 
 }  // namespace fake
 
@@ -568,6 +575,18 @@ extern "C" size_t heap_caps_get_free_size(uint32_t caps) {
 extern "C" size_t heap_caps_get_largest_free_block(uint32_t caps) {
   (void)caps;
   return 1u << 20;
+}
+
+extern "C" size_t heap_caps_get_total_size(uint32_t caps) {
+  if (caps != MALLOC_CAP_SPIRAM) return 1u << 20;
+  return g_psram_bytes;
+}
+
+extern "C" esp_err_t esp_flash_get_size(esp_flash_t* chip, uint32_t* out_size) {
+  (void)chip;
+  if (g_flash_bytes == 0 || out_size == nullptr) return ESP_FAIL;
+  *out_size = g_flash_bytes;
+  return ESP_OK;
 }
 
 struct RestartSignal {};

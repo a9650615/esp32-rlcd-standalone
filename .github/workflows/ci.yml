@@ -25,3 +25,21 @@ jobs:
         # default-type build here would let the public image drift from
         # what CI proved - debug routes compiled out, dev switches off.
         run: scripts/idf.sh -B build-public -DCMAKE_BUILD_TYPE=MinSizeRel build
+      - name: Package the release app asset
+        # The OTA path installs exactly one asset name
+        # (layout_carousel-<version>.bin, ota_release_trust.hpp) carrying
+        # the app image only - never a bootloader or merged flash dump.
+        # Package it under that name with its SHA-256 so the artifact a
+        # release attaches is byte-identical to what CI built and tested,
+        # and its digest can be checked against the release metadata.
+        run: |
+          version=$(tr -d '[:space:]' < version.txt)
+          cp build-public/layout_carousel.bin "layout_carousel-${version}.bin"
+          sha256sum "layout_carousel-${version}.bin" | tee "layout_carousel-${version}.bin.sha256"
+          ls -l "layout_carousel-${version}.bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: layout_carousel-app
+          path: |
+            layout_carousel-*.bin
+            layout_carousel-*.bin.sha256
