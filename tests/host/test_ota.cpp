@@ -4,6 +4,7 @@
 #include "ota_image.hpp"
 #include "ota_notes.hpp"
 #include "ota_prefix.hpp"
+#include "ota_release_trust.hpp"
 #include "ota_version.hpp"
 #include "ui_data.hpp"
 
@@ -441,4 +442,158 @@ HOST_TEST(release_notes_shorter_than_the_budget_need_no_ellipsis) {
   const std::string result =
       ota::sanitize_release_notes("Short fix.", 80);
   EXPECT_TRUE(result == "Short fix.");
+}
+
+// --- Release trust gates (ota_release_trust) ---------------------------------
+// Synthetic coverage for the verified-pull decision: every gate that must
+// pass before a release may be taken from check_latest_release() to
+// pull_from_url()'s checksum check. The real-device half (an actual
+// download, a real slot write, rollback after a bad boot) cannot run here
+// and is listed as still-to-verify in the OTA interface doc.
+
+// The digest of the one real stable release asset,
+// layout_carousel-0.1.2.bin (1,568,368 bytes), as published by the GitHub
+// API for a9650615/esp32-rlcd-standalone v0.1.2.
+constexpr const char* kOfficialV012Sha256 =
+    "f42084a5917e9d82c75406a3677196ec7ad6776db881b2bcad5a0e55bda5ad2c";
+
+HOST_TEST(ota_trust_parses_a_github_digest_field) {
+  std::string hex;
+  EXPECT_TRUE(ota::parse_sha256_digest(
+      std::string("sha256:") + kOfficialV012Sha256, hex));
+  EXPECT_TRUE(hex == kOfficialV012Sha256);
+  // Bare hex and upper-case hex normalise to the same lowercase value.
+  EXPECT_TRUE(ota::parse_sha256_digest(kOfficialV012Sha256, hex));
+  EXPECT_TRUE(hex == kOfficialV012Sha256);
+  EXPECT_TRUE(ota::parse_sha256_digest(
+      "SHA256:F42084A5917E9D82C75406A3677196EC7AD6776DB881B2BCAD5A0E55BDA5AD2C",
+      hex));
+  EXPECT_TRUE(hex == kOfficialV012Sha256);
+}
+
+HOST_TEST(ota_trust_rejects_malformed_digests_without_touching_output) {
+  for (const char* bad :
+       {"", "sha256:", "sha256:xyz",
+        // One hex digit short: the classic truncated copy-paste.
+        "sha256:f42084a5917e9d82c75406a3677196ec7ad6776db881b2bcad5a0e55bda5ad2",
+        // A longer digest is a different algorithm's value, not this one.
+        "sha512:f42084a5917e9d82c75406a3677196ec7ad6776db881b2bcad5a0e55bda5ad2c"
+        "00",
+        "md5:f42084a5917e9d82c75406a3677196ec7ad6776db881b2bcad5a0e55bda5ad2c",
+        // Non-hex at the tail.
+        "sha256:f42084a5917e9d82c75406a3677196ec7ad6776db881b2bcad5a0e55bda5ad2g"}) {
+    std::string hex = "sentinel";
+    EXPECT_TRUE(!ota::parse_sha256_digest(bad, hex));
+    // A failed parse must not leave a half-usable value behind.
+    EXPECT_TRUE(hex == "sentinel");
+  }
+}
+
+HOST_TEST(ota_trust_checksum_equality_needs_both_sides_well_formed) {
+  EXPECT_TRUE(ota::sha256_hex_equal(kOfficialV012Sha256, kOfficialV012Sha256));
+  // Case-insensitive: published metadata and computed hex may differ in case.
+  EXPECT_TRUE(ota::sha256_hex_equal(
+      kOfficialV012Sha256,
+      "F42084A5917E9D82C75406A3677196EC7AD6776DB881B2BCAD5A0E55BDA5AD2C"));
+  // One flipped nibble: the tampered-download case.
+  EXPECT_TRUE(!ota::sha256_hex_equal(
+      kOfficialV012Sha256,
+      "f42084a5917e9d82c75406a3677196ec7ad6776db881b2bcad5a0e55bda5ad2d"));
+  // Malformed input compares unequal even against itself: "" == "" must not
+  // pass as a verified checksum.
+  EXPECT_TRUE(!ota::sha256_hex_equal("", ""));
+  EXPECT_TRUE(!ota::sha256_hex_equal(kOfficialV012Sha256, ""));
+  EXPECT_TRUE(!ota::sha256_hex_equal("not-hex", "not-hex"));
+}
+
+HOST_TEST(ota_trust_size_must_fit_the_slot_it_would_land_in) {
+  constexpr uint64_t kSlot = 0x300000;  // partitions.csv: ota_0/ota_1, 3 MiB
+  // The real v0.1.2 asset fits comfortably.
+  EXPECT_TRUE(ota::size_fits_slot(1568368, kSlot));
+  EXPECT_TRUE(ota::size_fits_slot(kSlot, kSlot));
+  EXPECT_TRUE(!ota::size_fits_slot(kSlot + 1, kSlot));
+  // Zero on either side is a malformed release or a missing slot, not a fit.
+  EXPECT_TRUE(!ota::size_fits_slot(0, kSlot));
+  EXPECT_TRUE(!ota::size_fits_slot(1568368, 0));
+  EXPECT_TRUE(!ota::size_fits_slot(0, 0));
+}
+
+HOST_TEST(ota_trust_wants_one_exact_app_asset_name) {
+  EXPECT_TRUE(ota::expected_asset_name("v0.1.2") ==
+              "layout_carousel-0.1.2.bin");
+  EXPECT_TRUE(ota::expected_asset_name("0.1.2") == "layout_carousel-0.1.2.bin");
+  EXPECT_TRUE(ota::expected_asset_name("V1.0.0") ==
+              "layout_carousel-1.0.0.bin");
+  // The names a release must not be mistaken for, whatever order its
+  // assets are listed in.
+  EXPECT_TRUE(ota::expected_asset_name("v0.1.2") != "bootloader.bin");
+  EXPECT_TRUE(ota::expected_asset_name("v0.1.2") !=
+              "layout_carousel-0.1.2-flash.bin");
+  EXPECT_TRUE(ota::expected_asset_name("v0.1.2") !=
+              "layout_carousel-0.1.1.bin");
+}
+
+HOST_TEST(ota_trust_release_url_must_stay_under_the_official_repo) {
+  const std::string repo = "a9650615/esp32-rlcd-standalone";
+  EXPECT_TRUE(ota::is_trusted_release_url(
+      "https://github.com/a9650615/esp32-rlcd-standalone/releases/download/"
+      "v0.1.2/layout_carousel-0.1.2.bin",
+      repo));
+  // Another repository, another owner, a lookalike owner, plain http, and
+  // the bare prefix with nothing after it: none of these is the asset the
+  // verified release metadata describes.
+  EXPECT_TRUE(!ota::is_trusted_release_url(
+      "https://github.com/someone-else/esp32-rlcd-standalone/releases/"
+      "download/v0.1.2/layout_carousel-0.1.2.bin",
+      repo));
+  EXPECT_TRUE(!ota::is_trusted_release_url(
+      "https://github.com/a9650615/esp32-rlcd-standalone-fork/releases/"
+      "download/v0.1.2/layout_carousel-0.1.2.bin",
+      repo));
+  EXPECT_TRUE(!ota::is_trusted_release_url(
+      "http://github.com/a9650615/esp32-rlcd-standalone/releases/download/"
+      "v0.1.2/layout_carousel-0.1.2.bin",
+      repo));
+  EXPECT_TRUE(!ota::is_trusted_release_url(
+      "https://github.com/a9650615/esp32-rlcd-standalone/releases/download/",
+      repo));
+  EXPECT_TRUE(!ota::is_trusted_release_url(
+      "https://github.com/a9650615/esp32-rlcd-standalone/releases/download/"
+      "v0.1.2/layout_carousel-0.1.2.bin",
+      ""));
+}
+
+HOST_TEST(ota_trust_redirects_may_only_land_on_github_hosts) {
+  // The real hop every GitHub asset download takes.
+  EXPECT_TRUE(ota::is_trusted_redirect_target(
+      "https://github.com/a9650615/esp32-rlcd-standalone/releases/download/"
+      "v0.1.2/layout_carousel-0.1.2.bin"));
+  EXPECT_TRUE(ota::is_trusted_redirect_target(
+      "https://release-assets.githubusercontent.com/github-production-"
+      "release-asset-2e65be/123?sp=r&sv=2018-11-09"));
+  EXPECT_TRUE(ota::is_trusted_redirect_target(
+      "https://objects.githubusercontent.com/github-production-release-"
+      "asset-2e65be/123"));
+  EXPECT_TRUE(ota::is_trusted_redirect_target("https://github.com:443/x"));
+  // Lookalikes, downgrades, and userinfo tricks are not GitHub.
+  EXPECT_TRUE(!ota::is_trusted_redirect_target("https://evilgithub.com/x"));
+  EXPECT_TRUE(!ota::is_trusted_redirect_target(
+      "https://github.com.evil.example/x"));
+  EXPECT_TRUE(!ota::is_trusted_redirect_target(
+      "https://githubusercontent.com.evil.example/x"));
+  EXPECT_TRUE(!ota::is_trusted_redirect_target(
+      "http://release-assets.githubusercontent.com/x"));
+  EXPECT_TRUE(!ota::is_trusted_redirect_target(
+      "https://github.com@evil.example/x"));
+  EXPECT_TRUE(!ota::is_trusted_redirect_target("github.com/x"));
+  EXPECT_TRUE(!ota::is_trusted_redirect_target(""));
+}
+
+// The downgrade the board must refuse today: the only official stable
+// release is v0.1.2, and the running build (0.1.56 at the pinned main) is
+// strictly newer, so no offer may be made from it.
+HOST_TEST(ota_trust_official_v012_is_not_newer_than_running_0156) {
+  EXPECT_TRUE(!ota::is_newer("v0.1.2", "0.1.56"));
+  EXPECT_TRUE(ota::is_newer("v0.1.57", "0.1.56"));
+  EXPECT_TRUE(!ota::is_newer("v0.1.56", "0.1.56"));
 }

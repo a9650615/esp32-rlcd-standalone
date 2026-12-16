@@ -91,6 +91,7 @@ add_executable(host_tests
     ../../components/ota/ota_quiesce.cpp
     ../../components/ota/ota_prefix.cpp
     ../../components/ota/ota_version.cpp
+    ../../components/ota/ota_release_trust.cpp
     ../../components/ui/ui_strings.cpp
     ../../components/ui/settings_menu.cpp
     ../../modules/airplay/artwork.cpp

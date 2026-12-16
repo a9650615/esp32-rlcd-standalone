@@ -25,6 +25,7 @@
 #include "ota_image.hpp"
 #include "ota_pull.hpp"
 #include "ota_release.hpp"
+#include "ota_release_trust.hpp"
 #include "ota_session.hpp"
 #include "wifi_provision.hpp"
 
@@ -204,6 +205,8 @@ std::string render_form_page(const std::string& error, const std::string& pw) {
 std::string render_update_page(const std::string& pw,
                                const std::string& release_message,
                                const std::string& release_url,
+                               const std::string& release_sha256,
+                               uint64_t release_size,
                                const std::string& error) {
   std::string html =
       "<!DOCTYPE html><html><head><title>RLCD Firmware</title>"
@@ -224,10 +227,19 @@ std::string render_update_page(const std::string& pw,
   // Only offered once a check actually found a newer build with an asset, so
   // the install button cannot be pressed on a guess.
   if (!release_url.empty()) {
+    // The published checksum and size ride along as hidden fields, so the
+    // install POST can hold the download to exactly what check_latest_release
+    // verified. (They gate the pull; they are not the authorisation - the
+    // page password above is. Anyone holding it could omit them and use the
+    // manual form below, which needs the same password.)
     html +=
         "<form method=\"POST\" action=\"/ota-url\">"
         "<input type=\"hidden\" name=\"pw\" value=\"" + pw + "\">"
         "<input type=\"hidden\" name=\"url\" value=\"" + release_url + "\">"
+        "<input type=\"hidden\" name=\"sha256\" value=\"" + release_sha256 +
+        "\">"
+        "<input type=\"hidden\" name=\"size\" value=\"" +
+        std::to_string(release_size) + "\">"
         "<input type=\"submit\" value=\"Install this release\"></form>";
   }
 
@@ -669,8 +681,38 @@ esp_err_t ota_url_post_handler(httpd_req_t* req) {
     return ESP_OK;
   }
 
+  // A release install carries the size+SHA-256 check_latest_release
+  // verified, as hidden fields on the install form. Either field present
+  // means verified intent: both must then be well-formed, or the pull is
+  // refused here rather than silently demoted to a manual fetch of the
+  // same URL. Neither present is the manual "Fetch a URL" form below,
+  // unchanged.
+  std::string sha256;
+  std::string size_text;
+  wifi_config::find_form_value(body, "sha256", sha256);
+  wifi_config::find_form_value(body, "size", size_text);
+  const bool verified_intent = !sha256.empty() || !size_text.empty();
+  uint64_t expected_size = 0;
+  if (verified_intent) {
+    char* end = nullptr;
+    expected_size =
+        size_text.empty()
+            ? 0
+            : static_cast<uint64_t>(std::strtoull(size_text.c_str(), &end, 10));
+    const bool size_ok = end != nullptr && *end == '\0' && expected_size > 0;
+    if (!ota::valid_sha256_hex(sha256) || !size_ok) {
+      ESP_LOGW(kTag, "POST /ota-url -> malformed verified-release fields");
+      send_html(req, render_form_page(
+                         "Release checksum fields are malformed; refused.", pw));
+      return ESP_OK;
+    }
+  }
+
   // Same downloader the settings row runs, so the two cannot drift.
-  if (!ota::start_pull(url)) {
+  const bool started =
+      verified_intent ? ota::start_pull(url, sha256, expected_size)
+                      : ota::start_pull(url);
+  if (!started) {
     ESP_LOGE(kTag, "POST /ota-url -> could not start the download task");
     send_html(req, render_form_page("Device busy; try again.", pw));
     return ESP_OK;
@@ -693,7 +735,7 @@ esp_err_t update_get_handler(httpd_req_t* req) {
   // No check is run on load: opening the page should not reach out to the
   // network, and a rate-limited API answer would be a confusing thing to greet
   // someone with.
-  send_html(req, render_update_page(pw, {}, {}, {}));
+  send_html(req, render_update_page(pw, {}, {}, {}, 0, {}));
   return ESP_OK;
 }
 
@@ -726,12 +768,16 @@ esp_err_t update_post_handler(httpd_req_t* req) {
   }
 
   const ota::ReleaseInfo release = ota::check_latest_release();
-  // The install button is offered only for a release that both parsed as newer
-  // and actually carries firmware; check_latest_release decides that, and this
-  // does not second-guess it.
-  const std::string url =
-      release.update_available ? release.firmware_url : std::string();
-  send_html(req, render_update_page(pw, release.message, url, {}));
+  // The install button is offered only for a release that is newer AND
+  // verified (stable, exact app asset, trusted URL, published size+SHA-256
+  // that fit the slot); check_latest_release decides that, and this does
+  // not second-guess it.
+  const bool offered = release.update_available && release.verified;
+  const std::string url = offered ? release.firmware_url : std::string();
+  send_html(req, render_update_page(pw, release.message, url,
+                                    offered ? release.firmware_sha256
+                                            : std::string(),
+                                    offered ? release.firmware_size : 0, {}));
   return ESP_OK;
 }
 

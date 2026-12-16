@@ -338,23 +338,40 @@ void apply_volume_preset_change() {
 // read by the LVGL thread when the install row is selected, so it is guarded
 // rather than merely assumed to be quiescent between the two.
 portMUX_TYPE g_found_lock = portMUX_INITIALIZER_UNLOCKED;
-std::string g_found_url;
 
-void set_found_url(const std::string& url) {
+// One verified offer: where the firmware is, and the size + SHA-256 the
+// release metadata published for it. The checksum and size ride along
+// because the install half of the settings row runs later, possibly after
+// other checks, and pull_from_url's gate is only as good as the values it
+// is handed - a URL alone would silently demote a verified release to a
+// manual pull.
+struct FoundUpdate {
+  std::string url;
+  std::string sha256_hex;
+  uint64_t size = 0;
+};
+FoundUpdate g_found_update;
+
+void set_found_update(const FoundUpdate& update) {
   // Copy before the lock and let the old value die after it: a portMUX section
   // runs with interrupts off, and neither malloc nor free belongs in one.
-  std::string copy = url;
+  FoundUpdate copy = update;
   taskENTER_CRITICAL(&g_found_lock);
-  copy.swap(g_found_url);
+  copy.url.swap(g_found_update.url);
+  copy.sha256_hex.swap(g_found_update.sha256_hex);
+  g_found_update.size = copy.size;
   taskEXIT_CRITICAL(&g_found_lock);
 }
 
-std::string take_found_url() {
+FoundUpdate take_found_update() {
   taskENTER_CRITICAL(&g_found_lock);
-  std::string url;
-  url.swap(g_found_url);
+  FoundUpdate update;
+  update.url.swap(g_found_update.url);
+  update.sha256_hex.swap(g_found_update.sha256_hex);
+  update.size = g_found_update.size;
+  g_found_update.size = 0;
   taskEXIT_CRITICAL(&g_found_lock);
-  return url;
+  return update;
 }
 
 // HTTPS plus a JSON parse - never touches flash, so its stack lives in
@@ -382,15 +399,17 @@ void update_check_task(void*) {
   const ota::ReleaseInfo release = ota::check_latest_release();
   ESP_LOGI(kTag, "update check: ok=%d newer=%d version=%s", release.ok,
            release.update_available, release.version.c_str());
-  const bool installable =
-      release.update_available && !release.firmware_url.empty();
+  const bool installable = release.update_available && release.verified &&
+                           !release.firmware_url.empty();
   // Found, not installed. Pulling firmware stays a decision, and making a
   // check silently reflash the device would mean there was no way to ask "is
   // there an update?" without getting one. What changes is only that the
   // answer is now reachable from the board: the row that asked the question
   // becomes the row that acts on it.
   if (installable) {
-    set_found_url(release.firmware_url);
+    set_found_update(FoundUpdate{release.firmware_url,
+                                 release.firmware_sha256,
+                                 release.firmware_size});
     ESP_LOGW(kTag, "update %s available at %s", release.version.c_str(),
              release.firmware_url.c_str());
   }
@@ -427,8 +446,8 @@ void show_update_prompt(bool showing, const std::string& peer,
 // neither branch may block: each hands off to a task and returns.
 void run_update_action(bool install) {
   if (install) {
-    const std::string url = take_found_url();
-    if (url.empty()) {
+    const FoundUpdate update = take_found_update();
+    if (update.url.empty()) {
       // The offer outlived the URL - a reboot, or a second install after the
       // first consumed it. Re-check rather than reflash something stale.
       ui::set_update_status("Check again before installing");
@@ -436,8 +455,12 @@ void run_update_action(bool install) {
     }
     // The same downloader POST /ota-url runs, feeding the same ota::Session as
     // a push, so all three routes share one set of header checks, one progress
-    // screen and one rollback path.
-    if (!ota::start_pull(url)) ui::set_update_status("Device busy");
+    // screen and one rollback path. Verified form: the offer was verified
+    // at check time, so the install is held to the published size+SHA-256
+    // rather than to headers alone.
+    if (!ota::start_pull(update.url, update.sha256_hex, update.size)) {
+      ui::set_update_status("Device busy");
+    }
     return;
   }
   // 16384 B: an HTTPS handshake plus a JSON parse, the same shape as

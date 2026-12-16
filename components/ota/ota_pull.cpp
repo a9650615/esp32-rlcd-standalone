@@ -9,9 +9,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <mbedtls/sha256.h>
 
 #include <memory>
 
+#include "ota_release_trust.hpp"
 #include "ota_session.hpp"
 
 namespace ota {
@@ -43,7 +45,8 @@ void report_failure(const char* reason) {
 //
 // esp_http_client_set_redirection is IDF's own function for this, the same one
 // perform() calls, so the URL rewriting is not reimplemented here.
-int open_following_redirects(esp_http_client_handle_t client) {
+int open_following_redirects(esp_http_client_handle_t client,
+                             bool restrict_to_github) {
   constexpr int kMaxRedirects = 5;
   for (int attempt = 0; attempt <= kMaxRedirects; ++attempt) {
     if (esp_http_client_open(client, 0) != ESP_OK) return -1;
@@ -52,6 +55,22 @@ int open_following_redirects(esp_http_client_handle_t client) {
     const bool redirect = status == 301 || status == 302 || status == 303 ||
                           status == 307 || status == 308;
     if (!redirect) return status;
+    if (restrict_to_github) {
+      // A verified pull only ever follows GitHub's own asset redirect
+      // (github.com -> release-assets.githubusercontent.com). Anything
+      // else means the download left the publisher's infrastructure, and
+      // its checksum would then be verified against bytes from a host
+      // the release never named. -2 marks this refusal distinctly from a
+      // transport failure so the log can say which gate fired.
+      char* location = nullptr;
+      const esp_err_t header_err =
+          esp_http_client_get_header(client, "Location", &location);
+      if (header_err != ESP_OK || location == nullptr ||
+          !is_trusted_redirect_target(location)) {
+        ESP_LOGE(kTag, "refusing redirect to an untrusted target");
+        return -2;
+      }
+    }
     if (esp_http_client_set_redirection(client) != ESP_OK) return status;
     // The body of the redirect response has to be drained before the socket
     // can carry the next request.
@@ -65,6 +84,32 @@ int open_following_redirects(esp_http_client_handle_t client) {
 }  // namespace
 
 PullResult pull_from_url(const std::string& url) {
+  return pull_from_url(url, "", 0);
+}
+
+PullResult pull_from_url(const std::string& url,
+                         const std::string& expected_sha256_hex,
+                         uint64_t expected_size) {
+  // Empty expectation is the manual form's marker (see the delegating
+  // overload above); any expectation at all turns every gate below on.
+  const bool verified_pull = !expected_sha256_hex.empty() || expected_size != 0;
+  if (verified_pull) {
+    // Refuse before any network traffic: a verified pull without a usable
+    // published checksum and size has nothing to verify against, and
+    // silently degrading to the manual form would arm a slot on the
+    // strength of headers alone.
+    if (!valid_sha256_hex(expected_sha256_hex) || expected_size == 0) {
+      ESP_LOGE(kTag, "refusing verified pull without a valid checksum/size");
+      report_failure("Release was not verified; refused");
+      return PullResult::ChecksumMismatch;
+    }
+    if (!is_trusted_redirect_target(url)) {
+      ESP_LOGE(kTag, "refusing verified pull from an untrusted host");
+      report_failure("Release URL is not trusted; refused");
+      return PullResult::ChecksumMismatch;
+    }
+  }
+
   if (url.rfind("https://", 0) != 0) {
     // Plain HTTP would let anything on the path substitute the firmware. The
     // image validator would still reject a non-image, but it cannot tell a
@@ -97,7 +142,11 @@ PullResult pull_from_url(const std::string& url) {
     }
   } closer{client};
 
-  const int status = open_following_redirects(client);
+  const int status = open_following_redirects(client, verified_pull);
+  if (status == -2) {
+    report_failure("Firmware redirect was not trusted");
+    return PullResult::ChecksumMismatch;
+  }
   if (status < 0) {
     report_failure("Could not reach the firmware host");
     return PullResult::TransportFailed;
@@ -109,15 +158,37 @@ PullResult pull_from_url(const std::string& url) {
   }
   const int64_t content_length = esp_http_client_get_content_length(client);
 
+  if (verified_pull && content_length > 0 &&
+      static_cast<uint64_t>(content_length) != expected_size) {
+    // The host is already describing different bytes than the release
+    // published. Fail here, before a slot is erased, rather than after
+    // writing them.
+    ESP_LOGE(kTag, "firmware size %lld does not match release size %llu",
+             static_cast<long long>(content_length),
+             static_cast<unsigned long long>(expected_size));
+    report_failure("Firmware size mismatch; nothing installed");
+    return PullResult::ChecksumMismatch;
+  }
+
   // A chunked response reports -1. That is workable - Session simply shows
   // WORKING instead of a percentage - so it is not treated as a failure.
+  // A verified pull knows its size regardless, so the panel gets a real
+  // percentage either way.
   const std::size_t total =
-      content_length > 0 ? static_cast<std::size_t>(content_length) : 0;
+      content_length > 0 ? static_cast<std::size_t>(content_length)
+                         : (verified_pull
+                                ? static_cast<std::size_t>(expected_size)
+                                : 0);
   ESP_LOGW(kTag, "pulling firmware, %s",
            total > 0 ? "size known" : "size unknown (chunked)");
 
   Session session(total);
   auto buffer = std::make_unique<uint8_t[]>(kChunkBytes);
+  // Streaming SHA-256 over exactly the bytes that arrive, fed in the same
+  // loop that writes them. The context lives on this task's stack (the
+  // pull task has 16 KiB of internal RAM) and costs no heap.
+  mbedtls_sha256_context sha;
+  if (verified_pull) mbedtls_sha256_init(&sha);
   for (;;) {
     const int read = esp_http_client_read(
         client, reinterpret_cast<char*>(buffer.get()), kChunkBytes);
@@ -140,6 +211,23 @@ PullResult pull_from_url(const std::string& url) {
       }
       break;
     }
+    if (verified_pull) {
+      mbedtls_sha256_update(&sha, buffer.get(),
+                            static_cast<size_t>(read));
+      if (static_cast<uint64_t>(session.written()) +
+              static_cast<uint64_t>(read) >
+          expected_size) {
+        // More bytes than the release published: stop before writing past
+        // the described image. (esp_ota_write would refuse at the slot
+        // boundary eventually, but "eventually" is after a full wrong
+        // download.)
+        ESP_LOGE(kTag, "firmware larger than release size %llu",
+                 static_cast<unsigned long long>(expected_size));
+        mbedtls_sha256_free(&sha);
+        report_failure("Firmware size mismatch; nothing installed");
+        return PullResult::ChecksumMismatch;
+      }
+    }
     const esp_err_t written =
         session.write(buffer.get(), static_cast<std::size_t>(read));
     if (written == ESP_ERR_INVALID_VERSION) {
@@ -152,6 +240,35 @@ PullResult pull_from_url(const std::string& url) {
       report_failure("Could not write to flash");
       return PullResult::WriteFailed;
     }
+  }
+
+  if (verified_pull) {
+    // The gate Session::finish() must not precede: size and SHA-256 of
+    // what actually arrived, against what the release published. Only
+    // past this point may the slot be armed; on mismatch the Session's
+    // destructor aborts the handle and the running image is untouched.
+    if (static_cast<uint64_t>(session.written()) != expected_size) {
+      ESP_LOGE(kTag, "firmware byte count %u does not match release size %llu",
+               static_cast<unsigned>(session.written()),
+               static_cast<unsigned long long>(expected_size));
+      report_failure("Firmware size mismatch; nothing installed");
+      return PullResult::ChecksumMismatch;
+    }
+    uint8_t digest[32];
+    mbedtls_sha256_finish(&sha, digest);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string actual;
+    actual.reserve(64);
+    for (const uint8_t byte : digest) {
+      actual.push_back(kHex[byte >> 4]);
+      actual.push_back(kHex[byte & 0x0F]);
+    }
+    if (!sha256_hex_equal(actual, expected_sha256_hex)) {
+      ESP_LOGE(kTag, "firmware SHA-256 mismatch (got %s)", actual.c_str());
+      report_failure("Firmware checksum mismatch; nothing installed");
+      return PullResult::ChecksumMismatch;
+    }
+    ESP_LOGI(kTag, "firmware SHA-256 verified against release metadata");
   }
 
   const esp_err_t finished = session.finish();
@@ -178,6 +295,8 @@ const char* pull_result_message(PullResult result) {
       return "Downloaded file is not valid firmware";
     case PullResult::WriteFailed:
       return "Could not write the firmware to flash";
+    case PullResult::ChecksumMismatch:
+      return "Firmware did not match the release checksum";
   }
   return "Update failed";
 }
@@ -215,10 +334,20 @@ bool claim_pull_slot() {
   return xSemaphoreTake(g_pull_busy, 0) == pdTRUE;
 }
 
+// Everything one pull needs, handed over by value: the URL plus, for a
+// verified pull, the size and SHA-256 to hold it to. An empty checksum and
+// zero size are the manual form and turn verified_pull off inside
+// pull_from_url.
+struct PullRequest {
+  std::string url;
+  std::string sha256_hex;
+  uint64_t size = 0;
+};
+
 void pull_task(void* argument) {
   // Owns the copy the caller handed over, so the URL cannot go out of scope
   // while the download is still running.
-  std::unique_ptr<std::string> url(static_cast<std::string*>(argument));
+  std::unique_ptr<PullRequest> request(static_cast<PullRequest*>(argument));
   // Started by a person, possibly long after the last scheduled window closed:
   // bring the link up before the download needs it, and let go of it when it
   // is over - a Session takes the same hold once the image starts arriving.
@@ -226,7 +355,8 @@ void pull_task(void* argument) {
   if (!connectivity::wait_online(30'000)) {
     ESP_LOGW(kTag, "no network for the pull");
   }
-  const PullResult result = pull_from_url(*url);
+  const PullResult result =
+      pull_from_url(request->url, request->sha256_hex, request->size);
   if (result == PullResult::Armed) {
     ESP_LOGW(kTag, "pulled firmware armed; restarting");
     esp_restart();  // Does not return; nothing left to release.
@@ -242,11 +372,18 @@ void pull_task(void* argument) {
 }  // namespace
 
 bool start_pull(const std::string& url) {
+  return start_pull(url, "", 0);
+}
+
+bool start_pull(const std::string& url,
+                const std::string& expected_sha256_hex,
+                uint64_t expected_size) {
   if (!claim_pull_slot()) {
     ESP_LOGW(kTag, "firmware pull refused: a pull is already in progress");
     return false;
   }
-  auto owned = std::make_unique<std::string>(url);
+  auto owned = std::make_unique<PullRequest>(
+      PullRequest{url, expected_sha256_hex, expected_size});
   // 16384 B: 4096 would not survive the TLS handshake. weather_monitor_task
   // needed this much for the handshake alone, and this additionally holds a
   // 4 KiB read buffer. Internal RAM - see pull_task's own comment for why
