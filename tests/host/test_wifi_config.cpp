@@ -296,6 +296,23 @@ HOST_TEST(setup_session_deadline_renew_and_due_boundary) {
   EXPECT_TRUE(!session.due(600000));
 }
 
+HOST_TEST(setup_session_renew_at_or_after_deadline_is_refused) {
+  // Validity comes from the monotonic deadline alone: activity at the exact
+  // deadline or later cannot move it (a delayed timer callback must not be
+  // able to resurrect the session through renew()).
+  wifi_config::SetupSession session;
+  session.enter(1000, 300000);  // deadline 301000
+  session.renew(300999, 300000);  // 1 ms before: accepted
+  EXPECT_EQ(session.deadline_ms(), 600999u);
+  wifi_config::SetupSession at_deadline;
+  at_deadline.enter(1000, 300000);
+  at_deadline.renew(301000, 300000);  // exactly at: refused
+  EXPECT_EQ(at_deadline.deadline_ms(), 301000u);
+  EXPECT_TRUE(at_deadline.due(301000));
+  at_deadline.renew(301001, 300000);  // after: still refused
+  EXPECT_EQ(at_deadline.deadline_ms(), 301000u);
+}
+
 HOST_TEST(setup_session_failure_is_terminal_until_reentry) {
   wifi_config::SetupSession session;
   session.enter(0, 300000);

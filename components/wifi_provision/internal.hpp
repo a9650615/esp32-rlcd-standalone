@@ -52,9 +52,12 @@ esp_err_t wifi_manager_init();
 // failure (mode/config/start): the caller must not publish a serving AP
 // the radio never brought up.
 esp_err_t wifi_manager_start_ap(const std::string& ssid);
-// Drops the AP interface; STA (already connected) is unaffected. No-op when
-// no AP is active, and when the radio is already off (nothing is serving).
-void wifi_manager_stop_ap();
+// Drops the AP interface; STA (already connected) is unaffected. No-op
+// (ESP_OK) when no AP is active, and when the radio is already off (nothing
+// is serving). Returns the esp_wifi_set_mode(STA) failure when the SDK
+// refuses the switch back: the AP is then still serving, and the caller
+// must not publish it as stopped.
+esp_err_t wifi_manager_stop_ap();
 // Configures and (re)starts the STA connection attempt.
 void wifi_manager_connect_sta(const wifi_config::Credentials& creds);
 // Retries the STA connection with the already-configured credentials, starting

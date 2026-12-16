@@ -45,7 +45,7 @@ SemaphoreHandle_t mutex_ = nullptr;
 esp_timer_handle_t connect_timeout_timer_ = nullptr;
 // The setup radio demand, registered in start() and taken/released with the
 // setup session (setup_session_ below): taken on entry for exactly the
-// session's remaining duration, released by end_session_locked() on every
+// session's remaining duration, released by clear_session_locked() on every
 // session end (exit, timeout, Connected, Offline). It is never held past
 // the session - leaving setup with the screen gone but this hold re-taken
 // for a "reconnect" was one of the reviewed blocks.
@@ -129,7 +129,12 @@ std::string status_for_state() {
   // network that does not exist. The session stays on this terminal page
   // (no hold, no deadline) until KEY retries the same entrance.
   if (setup_session_.phase() == wifi_config::SetupSession::Phase::Failed) {
-    return "Setup AP failed - press KEY to try again";
+    // Failed has two actual shapes, told apart by whether an AP is still
+    // serving: it never started, or it would not stop and is pending
+    // recovery on the next settlement. The text (and KEY's meaning) follows
+    // the serving state, not just the phase.
+    return ap_started_ ? "Setup AP could not stop - press KEY to try again"
+                       : "Setup AP failed - press KEY to try again";
   }
   switch (state_machine_->state()) {
     case State::Connecting: {
@@ -204,36 +209,66 @@ void arm_expire_timer_locked() {
   }
 }
 
-// Ends the setup session's radio presence: AP stopped (when asked and
-// serving), deadline disarmed, page password cleared, and only this
-// session's own hold released. Other holds, and a STA association another
-// demand is using, are untouched: stop_ap drops APSTA to STA mode, it does
-// not disconnect the station or stop the radio. A Failed session survives
-// this (its page
-// is the terminal state); toggle_setup() ends it explicitly before a retry.
-// Mutex must be held by the caller.
-void end_session_locked(bool stop_ap_now) {
-  if (stop_ap_now && ap_started_) {
-    wifi_manager_stop_ap();
-    ap_started_ = false;
-  }
+// Clears the session's own presence once the AP is confirmed gone:
+// deadline disarmed, page password cleared, and only this session's own
+// hold released. Other holds, and a STA association another demand is
+// using, are untouched. Mutex must be held by the caller.
+void clear_session_locked() {
   stop_expire_timer_locked();
-  if (setup_session_.active()) setup_session_.end();
+  setup_session_.end();
   portal_password_.clear();
   if (setup_hold_ >= 0) connectivity::release(setup_hold_);
 }
 
-// If the session deadline has passed, ends it now (AP down, own hold
-// released) and moves the state machine to the post-setup target. Returns
+// Ends the setup session's radio presence. Returns true only when the AP
+// is actually gone (stopped by the SDK, or never started) and the session
+// fully ended. When the SDK refuses the switch back to STA the AP is
+// still serving, so nothing is torn down: the session is marked Failed
+// (pending recovery - the next settlement retries the stop), ap_started_
+// and the page password stay, and the setup hold is retained, because all
+// three still describe the serving AP. Publishing derives UI/online from
+// that actual state, never from the intended one. Mutex held by caller.
+bool try_end_session_locked() {
+  if (ap_started_) {
+    const esp_err_t err = wifi_manager_stop_ap();
+    if (err != ESP_OK) {
+      ESP_LOGE(kTag, "setup AP stop refused (%s); AP still serving, "
+                     "session pending recovery",
+               esp_err_to_name(err));
+      setup_session_.fail();
+      return false;
+    }
+    ap_started_ = false;
+  }
+  clear_session_locked();
+  return true;
+}
+
+// The one settlement every entrance shares. If the monotonic deadline has
+// passed, the session ends now (AP stop attempted, own hold released only
+// on confirmed stop) and the state machine moves to the post-setup target.
+// Idempotent and re-enterable: the timer callback, every input handler and
+// the apply funnel all call it first, so deadline-vs-input ordering can
+// never change the outcome - an input at/past the deadline always acts on
+// the already-settled state. A stale callback against a fresh session is
+// a no-op because due() compares against the live deadline. Returns
 // whether it fired. Mutex must be held by the caller.
 bool expire_due_session_locked() {
   if (!setup_session_.due(now_ms())) return false;
   const wifi_config::StateMachine::State before = state_machine_->state();
   ESP_LOGW(kTag, "setup session timed out after %u ms without user activity",
            static_cast<unsigned>(kSetupDemandMs));
-  end_session_locked(true);
+  if (!try_end_session_locked()) {
+    ESP_LOGW(kTag, "setup timeout could not stop the AP; pending recovery");
+  }
   state_machine_->on_setup_exit();
   log_transition("setup_timeout", before);
+  // The settlement is an applied transition even when the caller goes on
+  // to act on the settled state without an intermediate publish (KEY at
+  // the deadline re-enters in the same lock): the next apply must read
+  // prev as the post-exit state, or its SetupAp entry detection would
+  // still see the long-expired session's SetupAp.
+  last_applied_state_ = state_machine_->state();
   return true;
 }
 
@@ -284,9 +319,10 @@ void apply_state_and_publish() {
 
   if (state == State::SetupAp) {
     if (setup_session_.phase() == wifi_config::SetupSession::Phase::Failed) {
-      // Terminal failure page: the AP attempt failed, nothing is serving,
-      // no hold and no deadline are running, and nothing retries on its
-      // own. toggle_setup() (KEY) is the one way back in.
+      // Terminal failure page: the AP attempt failed (nothing serving, no
+      // hold, no deadline), or a stop is pending recovery (still serving;
+      // toggle_setup()/link_down() retry it). Nothing retries on its own;
+      // toggle_setup() (KEY) is the one way back in.
       stop_expire_timer_locked();
     } else if (!setup_session_.active() && prev != State::SetupAp) {
       // Entering setup (gesture, boot without credentials, or the
@@ -341,24 +377,26 @@ void apply_state_and_publish() {
     // The AP goes away; the HTTP server stays. It is what a firmware push
     // from a machine on the same network arrives at, and leaving it up is
     // what makes that need no button to enable. Clearing the password (in
-    // end_session_locked) is what keeps the setup form shut: with none set,
+    // clear_session_locked, once the AP is confirmed gone) is what keeps
+    // the setup form shut: with none set,
     // portal_password_ok() refuses everything, so the only route that still
     // answers is the upload - and that one asks the board.
-    end_session_locked(true);
+    // try_end_session_locked publishes a still-serving AP (Failed, pending
+    // recovery) if the SDK refused the mode switch; this apply retries it
+    // on every entry until the AP is actually gone.
+    try_end_session_locked();
     if (!portal_active_) {
       portal_start();
       portal_active_ = true;
     }
     sta_has_ip_ = true;
-    if (setup_hold_ >= 0) connectivity::release(setup_hold_);
   } else if (state == State::Offline) {
     // Radio off (link_down stopped it before this apply, a session timeout
     // with no credentials landed here, or it never started): no AP can be
-    // serving and no station holds an address. end_session_locked's stop is
-    // a no-op when the radio already went off first.
-    end_session_locked(true);
+    // serving and no station holds an address. try_end's stop is a no-op
+    // when the radio already went off first.
+    try_end_session_locked();
     sta_has_ip_ = false;
-    if (setup_hold_ >= 0) connectivity::release(setup_hold_);
   } else if (state == State::Connecting) {
     // Leaving setup (KEY toggle-out, credentials just saved, or a timeout
     // whose target is Connecting): the session ends in this same apply -
@@ -367,7 +405,7 @@ void apply_state_and_publish() {
     // linger, scheduled sources) via the shell's link_up, never under a
     // leftover setup hold behind a hidden page, and never via a direct
     // kick here racing the shell.
-    end_session_locked(true);
+    try_end_session_locked();
   }
   last_applied_state_ = state;
 
@@ -382,7 +420,11 @@ void apply_state_and_publish() {
     // in flight (or, with no credentials, no station attempt exists) and
     // link_up()'s wait is bounded by its own timeout.
   }
-  snapshot_.setup.active = (state == State::SetupAp);
+  // The page is shown while setup is the state OR an AP is still actually
+  // serving (a stop the SDK refused leaves it pending recovery outside
+  // SetupAp). Derived from the serving facts, so the UI can never claim
+  // the AP closed while it is up, nor hide a failed start's retry page.
+  snapshot_.setup.active = (state == State::SetupAp) || ap_started_;
   snapshot_.setup.connected = sta_has_ip_ || state == State::Connected;
   snapshot_.setup.ap_ssid = ap_ssid_;
   snapshot_.setup.portal_password = portal_password_;
@@ -393,10 +435,11 @@ void apply_state_and_publish() {
   // persisted, and dead the moment setup mode exits; the page password (not
   // network isolation - the AP is open and the portal is LAN-reachable by
   // design) is the only thing protecting the portal.
-  // A QR for a session that is not serving (ended, or AP failed) would
-  // point the phone at nothing: only an active session publishes one.
+  // A QR for an AP that is not serving (ended, or never started) would
+  // point the phone at nothing: publish one only while an AP is actually
+  // up - including a stop-pending one, whose password is still valid.
   snapshot_.setup.qr_payload =
-      (setup_session_.active() && !ap_ssid_.empty())
+      (ap_started_ && !ap_ssid_.empty() && !portal_password_.empty())
           ? wifi_config::portal_qr_payload(kPortalUrl, portal_password_)
           : std::string{};
   snapshot_.setup.status = status_for_state();
@@ -478,8 +521,24 @@ esp_err_t start(const app_core::AppSnapshot& snapshot) {
 
 void toggle_setup() {
   lock();
+  // Deadline settlement first, shared with the timer callback: a KEY at or
+  // past the deadline always acts on the already-settled post-setup state,
+  // so KEY-first and timer-first at the same instant end identically (the
+  // expired session settles, then this gesture is a fresh entry).
+  expire_due_session_locked();
   const auto old_state = state_machine_->state();
-  if (setup_session_.phase() == wifi_config::SetupSession::Phase::Failed) {
+  if (setup_session_.phase() == wifi_config::SetupSession::Phase::Failed &&
+      ap_started_) {
+    // A stop the SDK refused is still pending and the AP still serving:
+    // KEY first retries that stop. Only once the AP is actually gone does
+    // the gesture apply (from the post-setup state it settled into).
+    if (!try_end_session_locked()) {
+      apply_state_and_publish();
+      unlock();
+      return;
+    }
+  } else if (setup_session_.phase() ==
+             wifi_config::SetupSession::Phase::Failed) {
     // The failed-AP page: KEY is the retry. Same entrance as every other
     // setup entry - clear Failed and let apply re-enter from a non-SetupAp
     // previous state (the state machine itself never left SetupAp).
@@ -506,6 +565,7 @@ void toggle_setup() {
 
 void handle_wifi_connected() {
   lock();
+  expire_due_session_locked();
   const auto old_state = state_machine_->state();
   last_disconnect_reason_ = DisconnectReason::None;
   if (old_state == wifi_config::StateMachine::State::SetupAp) {
@@ -528,6 +588,7 @@ void handle_wifi_connected() {
 
 void handle_wifi_disconnected(DisconnectReason reason) {
   lock();
+  expire_due_session_locked();
   const auto old_state = state_machine_->state();
   if (old_state == wifi_config::StateMachine::State::SetupAp) {
     // The background station dropped: forget the address and re-attempt
@@ -687,6 +748,7 @@ std::string current_portal_password() {
 
 void handle_credentials_saved(const wifi_config::Credentials& creds) {
   lock();
+  expire_due_session_locked();
   esp_err_t result = nvs_save(creds);
   if (result != ESP_OK) {
     ESP_LOGW(kTag, "NVS save failed: %s", esp_err_to_name(result));
@@ -709,6 +771,7 @@ void handle_credentials_saved(const wifi_config::Credentials& creds) {
 bool link_up(uint32_t timeout_ms) {
   using State = wifi_config::StateMachine::State;
   lock();
+  expire_due_session_locked();
   const State before = state_machine_->state();
   switch (before) {
     case State::Connected:
@@ -717,21 +780,24 @@ bool link_up(uint32_t timeout_ms) {
     case State::SetupAp:
       if (setup_session_.phase() ==
           wifi_config::SetupSession::Phase::Failed) {
-        // Terminal failure page: the radio mode this state demands is the
-        // failure display itself, which needs no radio. Report up so the
-        // shell neither cycles retries against a dead AP nor answers our
-        // "failure" with the cleanup down() below; other demands drive
-        // their own lifecycle, and KEY retries the AP. (The session hold
-        // was never taken, so a policy radio-off still reaches link_down.)
+        // Terminal failure page. Online is reported only from an actual
+        // station address: a failed first AP start has neither radio nor
+        // address, and claiming up put the shell "online" with no
+        // interface at all (providers then ran against nothing). The
+        // shell's bounded backoff drives link_down's cleanup below, and
+        // KEY - never a silent retry - restarts the AP. (A stop pending
+        // recovery never sits in SetupAp; expiry settles it out first.)
+        const bool held = sta_has_ip_;
         unlock();
-        return true;
+        return held;
       }
-      if (!setup_session_.active()) {
-        // Unreachable by construction (apply opens the session
-        // synchronously on entering SetupAp); fail closed rather than
-        // claim a serving AP there is not.
+      if (!setup_session_.active() || !ap_started_) {
+        // Unreachable by construction (apply opens the session and starts
+        // the AP synchronously on entering SetupAp); fail closed rather
+        // than claim a serving AP there is not.
+        const bool held = sta_has_ip_;
         unlock();
-        return false;
+        return held;
       }
       if (!has_credentials_ || sta_has_ip_) {
         // The demanded radio mode is the AP, and it is serving (started on
@@ -750,6 +816,14 @@ bool link_up(uint32_t timeout_ms) {
       // with no user action behind it.
       break;
     case State::Connecting:
+      // A stop pending recovery (Failed with the AP still serving) gets
+      // its retry here too: the shell's bring-up is a settlement entrance,
+      // and once the SDK switches to STA the kick below owns the station.
+      if (setup_session_.phase() ==
+              wifi_config::SetupSession::Phase::Failed &&
+          ap_started_) {
+        try_end_session_locked();
+      }
       // Kick the attempt only while no address is held: after a radio
       // stop nothing else re-associates (the event-driven kicks assume a
       // running radio), and an associated-but-DHCP-pending station is
@@ -773,43 +847,60 @@ bool link_up(uint32_t timeout_ms) {
 void link_down() {
   using State = wifi_config::StateMachine::State;
   lock();
+  // Same settlement as every other entrance: a deadline the delayed timer
+  // task has not landed yet ends here, whoever carried the clock here.
+  const bool expired = expire_due_session_locked();
   const State before = state_machine_->state();
 
-  if (setup_session_.active() && setup_session_.due(now_ms())) {
-    // The deadline passed and the timer path has not landed yet (delayed
-    // timer task, or the shell carried the clock here). The session ends
-    // now, whoever called: AP closed, only its own hold released.
-    ESP_LOGW(kTag, "setup session timed out (link_down path)");
-    end_session_locked(true);
-    if (connectivity::any_other_hold_active(setup_hold_)) {
-      // Another demand keeps the radio: the STA lifecycle continues under
-      // it (shell link_up from Connecting/Offline). Switching the radio
-      // off here would tear down work that is not this session's.
-      state_machine_->on_setup_exit();
-      log_transition("setup_timeout", before);
-      apply_state_and_publish();
-      unlock();
-      return;
-    }
-    // No other demand: fall through to the radio-off below.
-  } else if (before == State::SetupAp && setup_session_.active()) {
-    // The shell abandons a failed bring-up by calling down() while the
-    // session is live and not due. That cleanup is not a radio-off
-    // decision and not a session end: the AP and the background STA
-    // attempt both belong to the session, so leave them exactly as they
-    // are. (The old code disconnected the station here, killing the
-    // session's own attempt on every shell cycle.)
+  if (before == State::SetupAp &&
+      setup_session_.phase() == wifi_config::SetupSession::Phase::Failed &&
+      !ap_started_) {
+    // Policy radio-off while the failed-start page is showing: the radio
+    // goes off, the page and its KEY-retry state stay. No state
+    // transition - apply republishes the same terminal page with the
+    // address gone.
+    wifi_manager_radio_off();
+    sta_has_ip_ = false;
+    apply_state_and_publish();
     unlock();
     return;
   }
 
-  if (before == State::SetupAp &&
-      setup_session_.phase() == wifi_config::SetupSession::Phase::Failed) {
-    // Policy radio-off while the failure page is showing: the radio goes
-    // off, the page and its KEY-retry state stay. No state transition -
-    // apply republishes the same terminal page with the address gone.
-    wifi_manager_radio_off();
-    sta_has_ip_ = false;
+  if (before == State::SetupAp && setup_session_.active()) {
+    // Live and not due (settlement above just ran): the shell abandoning
+    // a failed bring-up is not a radio-off decision and not a session
+    // end. The AP and the background STA attempt belong to the session,
+    // so leave them exactly as they are. (The old code disconnected the
+    // station here, killing the session's own attempt on every cycle.)
+    unlock();
+    return;
+  }
+
+  // Post-setup states (including just-expired): a stop pending recovery
+  // retries here. If the SDK still refuses and another demand keeps the
+  // radio, leave the radio (and that demand) alone - the still-serving
+  // AP stays published as pending. With no other demand, the radio-off
+  // below is itself the recovery: stopping the radio takes the AP down
+  // for real, so the session then ends truthfully.
+  if (setup_session_.phase() == wifi_config::SetupSession::Phase::Failed &&
+      ap_started_) {
+    if (!try_end_session_locked() &&
+        connectivity::any_other_hold_active(setup_hold_)) {
+      apply_state_and_publish();
+      unlock();
+      return;
+    }
+    if (setup_session_.phase() ==
+        wifi_config::SetupSession::Phase::Failed) {
+      wifi_manager_radio_off();
+      ap_started_ = false;
+      clear_session_locked();
+    }
+  } else if (expired &&
+             connectivity::any_other_hold_active(setup_hold_)) {
+    // Another demand keeps the radio: the STA lifecycle continues under
+    // it (shell link_up from Connecting/Offline). Switching the radio
+    // off here would tear down work that is not this session's.
     apply_state_and_publish();
     unlock();
     return;
@@ -828,6 +919,15 @@ void link_down() {
 
 void renew_setup_demand() {
   lock();
+  // Deadline first: portal activity arriving at/past the deadline (timer
+  // callback delayed) settles the expired session instead of renewing it,
+  // and the settlement publishes in this same step. SetupSession::renew
+  // refuses a due session itself as the second line of the same rule.
+  if (expire_due_session_locked()) {
+    apply_state_and_publish();
+    unlock();
+    return;
+  }
   if (setup_session_.active()) {
     // Genuine user activity (a portal request): move the one deadline and
     // its mirror hold together, from the same instant.

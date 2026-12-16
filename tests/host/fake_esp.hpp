@@ -24,6 +24,15 @@ void set_now_us(int64_t now_us);
 // Advances the monotonic clock and fires every timer whose deadline passed,
 // earliest first. Timer callbacks run on the calling (test) task.
 void advance_ms(uint64_t ms);
+// Advances only the clock, firing nothing: models an esp_timer task delayed
+// past a deadline while other tasks keep running on the same monotonic clock.
+void advance_clock_ms(uint64_t ms);
+// Fires every active timer whose deadline has passed, earliest first.
+void fire_due_timers();
+// Invokes the named timer's callback even when inactive: models a callback
+// already dispatched by esp_timer but delayed until after its timer was
+// stopped/re-armed (a stale callback must settle by deadline, not by firing).
+void fire_timer_by_name(const char* name);
 
 // --- Fake Wi-Fi / provisioning --------------------------------------------
 // Mode and start outcomes are observable/scriptable; STA/IP events reach the
@@ -34,6 +43,10 @@ int wifi_mode();               // enum value from esp_wifi.h (STA=1, AP=2, APSTA
 bool wifi_started();
 bool ap_up();                  // started && (AP or APSTA)
 void set_wifi_set_mode_fails(bool fails);
+// Fails esp_wifi_set_mode only when switching TO `mode` (a wifi_mode_t
+// value); -1 clears. Models an SDK that can enter APSTA but refuses the
+// switch back to STA when leaving setup.
+void set_wifi_set_mode_fails_to(int mode);
 void set_wifi_start_fails(bool fails);
 int wifi_connect_count();
 void emit_sta_connected();

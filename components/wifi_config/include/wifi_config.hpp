@@ -131,7 +131,10 @@ class SetupSession {
   // of Failed: the same entrance retries from scratch.
   void enter(uint64_t now_ms, uint64_t duration_ms);
   // User activity: extends the deadline to now + duration. No-op unless
-  // Active (an idle or failed session has no deadline to move).
+  // Active and not yet due at `now_ms` (an idle or failed session has no
+  // deadline to move, and an expired one must stay expired - validity is
+  // the monotonic deadline alone, so activity arriving after it, e.g.
+  // behind a delayed timer callback, can never resurrect the session).
   void renew(uint64_t now_ms, uint64_t duration_ms);
   // Session over (exit, timeout, first-frame failure replaced by a retry):
   // back to Idle with no deadline.

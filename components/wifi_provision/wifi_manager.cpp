@@ -195,17 +195,25 @@ esp_err_t wifi_manager_start_ap(const std::string& ssid) {
   return ESP_OK;
 }
 
-void wifi_manager_stop_ap() {
-  if (!ap_active_) return;
-  ap_active_ = false;
+esp_err_t wifi_manager_stop_ap() {
+  if (!ap_active_) return ESP_OK;
   ESP_LOGI(kTag, "setup AP stopping: ssid=%s", ap_ssid_for_log_.c_str());
   // The radio may already be off (radio_off landed first): nothing is
   // serving then, and a mode change on a stopped radio only logs noise.
-  if (!wifi_started_) return;
+  if (!wifi_started_) {
+    ap_active_ = false;
+    return ESP_OK;
+  }
   const esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
   if (err != ESP_OK) {
+    // The mode did not change: the AP interface is still serving. Keep
+    // ap_active_ set and report the failure so the caller publishes the
+    // still-serving AP (pending recovery), not a closed one.
     ESP_LOGW(kTag, "esp_wifi_set_mode(STA) failed: %s", esp_err_to_name(err));
+    return err;
   }
+  ap_active_ = false;
+  return ESP_OK;
 }
 
 void wifi_manager_connect_sta(const wifi_config::Credentials& creds) {

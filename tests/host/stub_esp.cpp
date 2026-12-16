@@ -736,6 +736,7 @@ struct FakeTimer {
   void* arg = nullptr;
   int64_t deadline_us = 0;
   bool active = false;
+  std::string name;
 };
 std::vector<FakeTimer*> g_timers;
 }  // namespace
@@ -751,6 +752,7 @@ extern "C" esp_err_t esp_timer_create(const esp_timer_create_args_t* args,
   auto* timer = new FakeTimer();
   timer->callback = args->callback;
   timer->arg = args->arg;
+  timer->name = args->name != nullptr ? args->name : "";
   g_timers.push_back(timer);
   *out_handle = timer;
   log_event("timer_create");
@@ -784,8 +786,11 @@ extern "C" esp_err_t esp_timer_delete(esp_timer_handle_t handle) {
 
 namespace fake {
 
-void advance_ms(uint64_t ms) {
+void advance_clock_ms(uint64_t ms) {
   g_now_us += static_cast<int64_t>(ms) * 1000;
+}
+
+void fire_due_timers() {
   // Fire due one-shot timers earliest first. A callback may arm/stop other
   // timers (provision's apply paths do), so re-scan from scratch each time.
   for (int guard = 0; guard < 1000; ++guard) {
@@ -799,6 +804,20 @@ void advance_ms(uint64_t ms) {
     if (due == nullptr) return;
     due->active = false;
     due->callback(due->arg);
+  }
+}
+
+void advance_ms(uint64_t ms) {
+  advance_clock_ms(ms);
+  fire_due_timers();
+}
+
+void fire_timer_by_name(const char* name) {
+  for (FakeTimer* timer : g_timers) {
+    if (timer->name == name) {
+      timer->callback(timer->arg);
+      return;
+    }
   }
 }
 
@@ -1071,6 +1090,7 @@ namespace {
 int g_wifi_mode = WIFI_MODE_STA;
 bool g_wifi_started = false;
 bool g_wifi_set_mode_fails = false;
+int g_wifi_set_mode_fails_to = -1;
 bool g_wifi_start_fails = false;
 int g_wifi_connect_count = 0;
 struct FakeHandler {
@@ -1096,6 +1116,7 @@ extern "C" void fake_reset_wifi() {
   g_wifi_mode = WIFI_MODE_STA;
   g_wifi_started = false;
   g_wifi_set_mode_fails = false;
+  g_wifi_set_mode_fails_to = -1;
   g_wifi_start_fails = false;
   g_wifi_connect_count = 0;
   g_handlers.clear();
@@ -1119,7 +1140,10 @@ extern "C" esp_err_t esp_event_handler_register(esp_event_base_t base, int32_t i
 extern "C" esp_err_t esp_wifi_init(const wifi_init_config_t*) { return ESP_OK; }
 extern "C" esp_err_t esp_wifi_set_mode(wifi_mode_t mode) {
   log_event("wifi_set_mode");
-  if (g_wifi_set_mode_fails) return ESP_FAIL;
+  if (g_wifi_set_mode_fails ||
+      g_wifi_set_mode_fails_to == static_cast<int>(mode)) {
+    return ESP_FAIL;
+  }
   g_wifi_mode = mode;
   return ESP_OK;
 }
@@ -1163,6 +1187,7 @@ bool ap_up() {
          (g_wifi_mode == WIFI_MODE_AP || g_wifi_mode == WIFI_MODE_APSTA);
 }
 void set_wifi_set_mode_fails(bool fails) { g_wifi_set_mode_fails = fails; }
+void set_wifi_set_mode_fails_to(int mode) { g_wifi_set_mode_fails_to = mode; }
 void set_wifi_start_fails(bool fails) { g_wifi_start_fails = fails; }
 int wifi_connect_count() { return g_wifi_connect_count; }
 

@@ -13,6 +13,8 @@
 
 #include "internal.hpp"
 
+#include "esp_wifi.h"  // stub: WIFI_MODE_STA for selective SDK failures
+
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -251,4 +253,126 @@ HOST_TEST(setup_timeout_then_shell_radio_off_stops_radio) {
   wifi_provision::link_driver().down();
   EXPECT_TRUE(!fake::wifi_started());
   EXPECT_TRUE(!g_last_snapshot.setup.active);
+}
+
+// Review case 1: the expire timer task is delayed past the deadline, then
+// portal activity arrives. The monotonic deadline wins: the activity must
+// not renew an already-expired session for another full window, and the
+// late timer callback afterwards is a no-op (one settlement, by deadline).
+HOST_TEST(delayed_timer_portal_activity_cannot_renew_expired_setup) {
+  begin_case(false);  // AP-only first setup, deadline at kSetupMs
+  EXPECT_TRUE(fake::ap_up());
+  fake::advance_clock_ms(kSetupMs + 1);  // clock past deadline, timer delayed
+  wifi_provision::renew_setup_demand();  // portal activity entry point
+  EXPECT_TRUE(!fake::ap_up());
+  EXPECT_TRUE(!g_last_snapshot.setup.active);
+  EXPECT_TRUE(g_last_snapshot.setup.portal_password.empty());
+  EXPECT_TRUE(!setup_hold_active(kSetupMs + 1));
+  fake::fire_due_timers();  // the delayed callback finally lands
+  EXPECT_TRUE(!fake::ap_up());
+  EXPECT_TRUE(!g_last_snapshot.setup.active);
+  fake::advance_ms(kSetupMs);  // a wrongful renewal would still be serving
+  EXPECT_TRUE(!fake::ap_up());
+  EXPECT_TRUE(!g_last_snapshot.setup.active);
+}
+
+// Boundary companion: one millisecond before the deadline portal activity
+// still renews (crossing the original deadline serving), and activity
+// exactly at the renewed deadline is refused the same way.
+HOST_TEST(portal_activity_before_deadline_renews_at_deadline_refused) {
+  begin_case(false);
+  fake::advance_clock_ms(kSetupMs - 1);
+  wifi_provision::renew_setup_demand();
+  fake::advance_clock_ms(2);  // 1 ms past the ORIGINAL deadline
+  fake::fire_due_timers();    // rearmed timer is not due yet
+  EXPECT_TRUE(g_last_snapshot.setup.active);
+  EXPECT_TRUE(fake::ap_up());
+  fake::advance_clock_ms(kSetupMs - 2);  // exactly the renewed deadline
+  wifi_provision::renew_setup_demand();
+  EXPECT_TRUE(!fake::ap_up());
+  EXPECT_TRUE(!g_last_snapshot.setup.active);
+}
+
+// Review case 2 (KEY first): at the exact deadline the KEY gesture settles
+// expiry first, then applies to the settled state - a fresh entry, exactly
+// as when the timer ran first. A stale, already-dispatched expire callback
+// landing inside the fresh session must not end it early.
+HOST_TEST(key_at_deadline_settles_expiry_first_then_reenters) {
+  begin_case(true);
+  wifi_provision::toggle_setup();  // enter setup at t=0
+  fake::advance_clock_ms(kSetupMs);  // exactly the deadline, timer delayed
+  wifi_provision::toggle_setup();    // KEY at the deadline moment
+  EXPECT_TRUE(g_last_snapshot.setup.active);
+  EXPECT_TRUE(fake::ap_up());
+  fake::fire_timer_by_name("wifi_setup_expire");  // stale callback
+  EXPECT_TRUE(g_last_snapshot.setup.active);
+  EXPECT_TRUE(fake::ap_up());
+  fake::advance_ms(kSetupMs);  // the fresh session's own deadline
+  EXPECT_TRUE(!fake::ap_up());
+  EXPECT_TRUE(!g_last_snapshot.setup.active);
+}
+
+// Review case 2 (timer first): expiry settles and publishes, then KEY
+// enters a fresh session - the same final state as KEY-first ordering.
+HOST_TEST(timer_at_deadline_then_key_reenters_setup) {
+  begin_case(true);
+  wifi_provision::toggle_setup();
+  fake::advance_ms(kSetupMs);  // expire timer fires first
+  EXPECT_TRUE(!g_last_snapshot.setup.active);
+  EXPECT_TRUE(!fake::ap_up());
+  wifi_provision::toggle_setup();
+  EXPECT_TRUE(g_last_snapshot.setup.active);
+  EXPECT_TRUE(fake::ap_up());
+}
+
+// Review case 3: leaving setup asks the SDK to switch APSTA -> STA and the
+// SDK refuses. The AP is therefore still serving: the UI must not publish
+// "setup closed", the failure must be visible, no online signal may be
+// claimed without a station address, and another demand's hold is kept.
+// Once the SDK recovers, the same KEY entrance completes the stop retry
+// and a further KEY exits cleanly.
+HOST_TEST(stop_ap_mode_failure_stays_visible_and_recovers_via_key) {
+  begin_case(true);
+  wifi_provision::toggle_setup();  // APSTA serving
+  const connectivity::HoldId other =
+      connectivity::add_hold("operator", connectivity::Need::Online);
+  connectivity::hold(other);
+  fake::set_wifi_set_mode_fails_to(WIFI_MODE_STA);
+  wifi_provision::toggle_setup();  // exit intent; SDK refuses STA switch
+  EXPECT_TRUE(fake::ap_up());      // AP really still serving
+  EXPECT_TRUE(g_last_snapshot.setup.active);  // UI must not claim it closed
+  EXPECT_TRUE(g_last_snapshot.setup.error);
+  EXPECT_TRUE(fake::hold_active_at(other, 0));  // other demand untouched
+  EXPECT_TRUE(!wifi_provision::link_driver().up(1000));  // no address, no online
+  EXPECT_TRUE(!g_last_snapshot.setup.connected);
+  fake::set_wifi_set_mode_fails_to(-1);  // SDK recovers
+  wifi_provision::toggle_setup();        // retries the pending stop, re-enters
+  EXPECT_TRUE(g_last_snapshot.setup.active);
+  EXPECT_TRUE(fake::ap_up());
+  EXPECT_TRUE(!g_last_snapshot.setup.error);
+  wifi_provision::toggle_setup();  // now exits for real
+  EXPECT_TRUE(!fake::ap_up());
+  EXPECT_TRUE(!g_last_snapshot.setup.active);
+  EXPECT_TRUE(fake::hold_active_at(other, 0));
+}
+
+// Review case 4: the first AP start fails - no AP, no station address - so
+// link_up must not report up (that put the connectivity shell "online"
+// with no interface at all). The Failed page stays terminal until KEY.
+HOST_TEST(failed_first_ap_start_link_up_is_not_online) {
+  begin_case(true);
+  fake::set_wifi_set_mode_fails(true);
+  wifi_provision::toggle_setup();  // AP start fails terminally
+  EXPECT_TRUE(!fake::ap_up());
+  EXPECT_TRUE(g_last_snapshot.setup.error);
+  EXPECT_TRUE(!g_last_snapshot.setup.connected);
+  EXPECT_TRUE(!wifi_provision::link_driver().up(1000));
+  wifi_provision::link_driver().down();  // shell cleanup after the failed up
+  EXPECT_TRUE(g_last_snapshot.setup.error);  // same terminal page
+  EXPECT_TRUE(!fake::ap_up());
+  fake::set_wifi_set_mode_fails(false);
+  wifi_provision::toggle_setup();  // KEY retries through the same entrance
+  EXPECT_TRUE(g_last_snapshot.setup.active);
+  EXPECT_TRUE(fake::ap_up());
+  EXPECT_TRUE(!g_last_snapshot.setup.error);
 }
