@@ -5,8 +5,11 @@
 
 #include <esp_log.h>
 #include <esp_partition.h>
+#include <esp_system.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 
 namespace ota {
 namespace {
@@ -37,29 +40,83 @@ void hold_link() { connectivity::hold_for(ota_hold_id(), kOtaHoldMs); }
 void release_link() { connectivity::release(ota_hold_id()); }
 
 namespace {
-SemaphoreHandle_t write_lock_mutex() {
-  // See claim_write_lock()'s contract in the header: function-local
-  // static creation is what makes the first claim race-free without an
-  // init call every entry point would have to remember.
-  static SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
-  return mutex;
+SemaphoreHandle_t write_permit() {
+  // See claim_write_lock()'s contract in the header for why this is a
+  // binary semaphore and not a mutex: the claiming and releasing tasks
+  // differ by design. Function-local static creation (here: also the
+  // initial give that makes the permit claimable) is what makes the
+  // first claim race-free without an init call every entry point would
+  // have to remember.
+  static SemaphoreHandle_t permit = [] {
+    SemaphoreHandle_t created = xSemaphoreCreateBinary();
+    if (created != nullptr) xSemaphoreGive(created);
+    return created;
+  }();
+  return permit;
+}
+
+void restart_timer_fired(void*) { esp_restart(); }
+
+// The timer's fallback: a dedicated one-shot task. It runs on its own
+// task so the delay never blocks the caller, and esp_restart() happens
+// on this task - never synchronously in an HTTP handler, which would
+// drop the response the user is waiting for.
+void restart_after_delay_task(void* argument) {
+  const uint32_t delay_ms = static_cast<uint32_t>(
+      reinterpret_cast<uintptr_t>(argument));
+  vTaskDelay(pdMS_TO_TICKS(delay_ms));
+  esp_restart();
+  vTaskDelete(nullptr);  // Unreachable: esp_restart does not return.
 }
 }  // namespace
 
 bool claim_write_lock() {
-  const SemaphoreHandle_t mutex = write_lock_mutex();
-  if (mutex == nullptr) return false;
-  return xSemaphoreTake(mutex, 0) == pdTRUE;
+  const SemaphoreHandle_t permit = write_permit();
+  if (permit == nullptr) return false;
+  return xSemaphoreTake(permit, 0) == pdTRUE;
 }
 
 void release_write_lock() {
-  const SemaphoreHandle_t mutex = write_lock_mutex();
-  if (mutex == nullptr) return;
-  // Give unconditionally: releasing on a path where the claim failed is
-  // a caller bug, but xSemaphoreGive on an unheld mutex is harmless,
-  // whereas silently keeping the lock would wedge every later update
-  // until reboot with no trace of why.
-  xSemaphoreGive(mutex);
+  const SemaphoreHandle_t permit = write_permit();
+  if (permit == nullptr) return;
+  // Binary give: harmless when the permit is already free (giving a full
+  // binary semaphore is a no-op), and legal from any task - the caller
+  // has by contract already finished its Session cleanup. Silently
+  // keeping the permit instead would wedge every later update until
+  // reboot with no trace of why.
+  xSemaphoreGive(permit);
+}
+
+bool schedule_restart_after_response(uint32_t delay_ms) {
+  esp_timer_handle_t timer = nullptr;
+  esp_timer_create_args_t args{};
+  args.callback = &restart_timer_fired;
+  args.name = "ota_restart";
+  if (esp_timer_create(&args, &timer) == ESP_OK) {
+    if (esp_timer_start_once(timer, static_cast<uint64_t>(delay_ms) * 1000) ==
+        ESP_OK) {
+      return true;
+    }
+    ESP_LOGE(kTag, "restart timer would not start; falling back to a task");
+    esp_timer_delete(timer);
+  } else {
+    ESP_LOGE(kTag, "restart timer unavailable; falling back to a task");
+  }
+  if (xTaskCreate(&restart_after_delay_task, "ota_restart", 2048,
+                  reinterpret_cast<void*>(
+                      static_cast<uintptr_t>(delay_ms)),
+                  tskIDLE_PRIORITY + 1, nullptr) == pdPASS) {
+    return true;
+  }
+  // Neither mechanism exists. The write permit stays held (by design),
+  // so no second write can start against an armed slot; the caller
+  // tells the user to restart manually, and that reboot is also what
+  // clears the permit. Recovery: power-cycle or press reset, then the
+  // rollback guard verifies (or rejects) the armed image as usual.
+  ESP_LOGE(kTag,
+           "no restart mechanism available; a manual restart is required "
+           "before the armed image can boot");
+  return false;
 }
 
 Session::Session(std::size_t total_bytes) : total_(total_bytes) { hold_link(); }
@@ -114,6 +171,21 @@ esp_err_t Session::open_slot() {
     }
   }
 
+  // A declared size larger than the slot itself can never succeed, and
+  // esp_ota_begin() would only say so after the quiesce below has already
+  // torn modules down (and, with OTA_SIZE_UNKNOWN semantics, after
+  // starting an erase). Refuse here, against the partition we actually
+  // resolved, before anything is dismantled. The verified pull checks the
+  // same bound earlier against the metadata; this is the backstop that
+  // also covers the manual and browser-upload routes.
+  if (total_ > 0 && total_ > partition_->size) {
+    ESP_LOGE(kTag,
+             "refusing to write: %u bytes do not fit slot %s (%u bytes)",
+             static_cast<unsigned>(total_), partition_->label,
+             static_cast<unsigned>(partition_->size));
+    return ESP_ERR_INVALID_SIZE;
+  }
+
   // Before the first erase, and on this task, so a module can put its
   // hardware somewhere safe. A push sent during playback produced loud noise
   // from the speaker and then failed; the amplifier was left enabled with an
@@ -129,9 +201,19 @@ esp_err_t Session::open_slot() {
   // choice when the feeder had no Content-Length to pass on.
   const std::size_t erase_size =
       total_ > 0 ? total_ : static_cast<std::size_t>(OTA_SIZE_UNKNOWN);
+  handle_ = 0;
   const esp_err_t result = esp_ota_begin(partition_, erase_size, &handle_);
   if (result != ESP_OK) {
     ESP_LOGE(kTag, "esp_ota_begin failed: %s", esp_err_to_name(result));
+    // esp_ota_begin() assigns the handle before it erases, so a failure
+    // part-way (erase error) can leave a live handle behind in a local
+    // nobody else owns. Abort it here: storing it in handle_ would leak
+    // it into a later write attempt against an erased-or-not slot, and
+    // dropping it silently leaves the SDK's erase state dangling.
+    if (handle_ != 0) {
+      (void)esp_ota_abort(handle_);
+      handle_ = 0;
+    }
     return result;
   }
   open_ = true;

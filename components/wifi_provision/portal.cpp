@@ -5,7 +5,6 @@
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_system.h>
-#include <esp_timer.h>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
 #include <esp_heap_caps.h>
@@ -137,23 +136,21 @@ void report_ota_failure(const char* reason) {
   set_ota(data);
 }
 
-void restart_timer_fired(void*) { esp_restart(); }
-
 // Rebooting inside the request handler drops the socket mid-response, so the
 // phone reports a network error for an update that in fact succeeded. Answer
-// first, give the response time to drain, then restart.
-void schedule_restart() {
-  static esp_timer_handle_t timer = nullptr;
-  if (timer != nullptr) return;
-  esp_timer_create_args_t args{};
-  args.callback = &restart_timer_fired;
-  args.name = "ota_restart";
-  if (esp_timer_create(&args, &timer) != ESP_OK) {
-    ESP_LOGE(kTag, "restart timer unavailable; restarting immediately");
-    esp_restart();
-  }
-  (void)esp_timer_start_once(timer, 1'500'000);
-}
+// first (the 1.5 s delay gives the response time to drain), then restart.
+// Scheduling itself lives in ota::schedule_restart_after_response
+// (ota_session.hpp): a one-shot timer, a dedicated one-shot task if the
+// timer cannot be created/started, and never a synchronous restart here.
+// When it reports false the caller must say so in its response - the user
+// then restarts manually, and the write permit stays held until that
+// reboot so no second write can start against an armed slot.
+constexpr uint32_t kRestartDelayMs = 1500;
+
+constexpr const char* kManualRestartNotice =
+    " The device could not schedule its own restart: please restart it "
+    "manually (power cycle or reset button) now. Until the new firmware "
+    "has booted, do not start another update.";
 
 std::string error_text(wifi_config::CredentialError error) {
   switch (error) {
@@ -477,8 +474,8 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
   // before the confirmation wait - so this upload can never run against
   // a pull (or a second upload) writing the same slot. Every failure
   // return below releases it only after its Session is aborted; the
-  // success return deliberately does not, because schedule_restart()
-  // reboots within moments and the lock is held to the reset.
+  // success return deliberately does not, because the scheduled restart
+  // reboots within moments and the permit is held to the reset.
   if (!ota::claim_write_lock()) {
     ESP_LOGW(kTag, "POST /ota -> refused: a firmware write is in progress");
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -664,13 +661,20 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     return ESP_OK;
   }
 
+  // Schedule first, then answer: the delay leaves the response time to
+  // drain, and scheduling first lets a failure be reported in this very
+  // response instead of leaving the user watching a board that never
+  // restarts. The permit stays held on the failure path too (see
+  // kManualRestartNotice), so nothing else can write until that reboot.
+  const bool restart_scheduled =
+      ota::schedule_restart_after_response(kRestartDelayMs);
   httpd_resp_sendstr(req,
-                     "Firmware accepted. The device is restarting and will "
-                     "verify the new image; if it fails, it rolls back on its "
-                     "own. Watch the display.");
-  // Answer first, then restart: rebooting inside the handler drops the socket
-  // and the phone shows a network error for an update that actually worked.
-  schedule_restart();
+                     (std::string("Firmware accepted. The device is "
+                                  "restarting and will verify the new "
+                                  "image; if it fails, it rolls back on "
+                                  "its own. Watch the display.") +
+                      (restart_scheduled ? "" : kManualRestartNotice))
+                         .c_str());
   return ESP_OK;
 }
 
@@ -984,11 +988,15 @@ const httpd_uri_t kForceChargingGet = {"/force-charging", HTTP_GET,
 // press would only mean the cable stays.
 esp_err_t restart_post_handler(httpd_req_t* req) {
   ESP_LOGW(kTag, "POST /restart -> restarting on request");
-  // Answer first, then restart: rebooting inside the handler drops the socket
-  // and the caller sees a network error for a reboot that worked. Same reason
-  // the OTA handler does it in this order.
-  httpd_resp_sendstr(req, "Restarting.\n");
-  schedule_restart();
+  // Schedule first, then answer (same reasoning as the OTA handlers): if
+  // no restart mechanism could be created, this response must say a
+  // manual restart is needed rather than claim a reboot is coming.
+  const bool restart_scheduled =
+      ota::schedule_restart_after_response(kRestartDelayMs);
+  httpd_resp_sendstr(
+      req, (std::string("Restarting.\n") +
+            (restart_scheduled ? "" : kManualRestartNotice))
+               .c_str());
   return ESP_OK;
 }
 

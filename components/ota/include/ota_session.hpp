@@ -41,7 +41,7 @@ inline constexpr unsigned kOtaHoldMs = 15 * 60 * 1000;
 void hold_link();
 void release_link();
 
-// The one firmware-write lock, shared by every route that writes flash:
+// The one firmware-write permit, shared by every route that writes flash:
 // the URL pull (manual and verified), and the browser upload. Claimed at
 // operation start - before a download, before the confirmation prompt -
 // so two operations can never interleave a Session each: without it, a
@@ -49,21 +49,46 @@ void release_link();
 // letting the bytes on the wire and the bytes in flash belong to two
 // different updates.
 //
-// Non-blocking: a second operation is refused immediately ("device
-// busy") rather than queued behind the first, because the callers are a
-// phone browser and a person at the panel, neither of whom benefits from
-// an invisible wait. The first claim also has no lazy-init race:
-// claim_write_lock() creates the mutex under the C++ runtime's
-// function-local-static guard, safe from any task.
+// It is a counting-free binary semaphore, deliberately NOT a mutex.
+// Claims happen on one task (the HTTP handler or the LVGL thread via
+// start_pull) while the matching release happens on another (the pull
+// task, after its own cleanup). A mutex released by a non-owner task is
+// an assertion failure in this FreeRTOS build - the release path is
+// exactly the failure path, so the assert would fire precisely when the
+// device is already in trouble. A binary semaphore has no owner; the
+// discipline below is by contract instead of by enforcement:
 //
-// Release discipline is the caller's contract, and it is asymmetric on
-// purpose: release only after the operation has failed AND its Session
-// has been cleaned up (aborted/destroyed). On success the lock is never
-// released - every success path reboots within moments, and holding it
-// to the restart closes the window where a second request could start
-// writing while the first image is armed but not yet booted.
+//   * Claim non-blocking at operation start. A second claim is refused
+//     immediately ("device busy") rather than queued: the callers are a
+//     phone browser and a person at the panel, neither of whom benefits
+//     from an invisible wait.
+//   * Release ONLY after the operation has failed AND its Session has
+//     been cleaned up (aborted/destroyed) and its link hold dropped.
+//     Whoever releases follows the cleanup, on whichever task that is.
+//   * On success the permit is never released: every success path
+//     reboots, and holding it to the restart closes the window where a
+//     second request could start writing while the first image is armed
+//     but not yet booted. If the restart itself cannot be scheduled
+//     (see below), the permit staying held is also the guarantee that
+//     no second write starts against the armed slot; the user is told
+//     to restart manually, which clears it by rebooting.
+//
+// The first claim also has no lazy-init race: creation (plus the initial
+// give that makes it claimable) happens under the C++ runtime's
+// function-local-static guard, safe from any task.
 bool claim_write_lock();
 void release_write_lock();
+
+// Schedules a reboot `delay_ms` from now, for callers that must answer an
+// HTTP request before the board goes away. Primary mechanism is a
+// one-shot esp_timer; if the timer cannot be created or started, a
+// dedicated one-shot task waits and restarts instead - deliberately
+// never a synchronous esp_restart() inside the caller's context, which
+// would drop the response it just sent. Returns false only when neither
+// mechanism could be created; the caller must then tell the user a
+// manual restart is required. The write permit stays held either way
+// until the reboot, so a failed schedule cannot admit a second write.
+bool schedule_restart_after_response(uint32_t delay_ms);
 
 class Session {
  public:

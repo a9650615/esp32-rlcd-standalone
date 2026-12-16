@@ -20,6 +20,7 @@ idf_component_register(
     PRIV_REQUIRES
         esp_partition
         esp_http_client
+        esp_system
         esp_timer
         esp-tls
         mbedtls
