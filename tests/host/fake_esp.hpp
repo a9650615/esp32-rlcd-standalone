@@ -56,8 +56,12 @@ bool has_last_task();
 void run_last_task(int task_id);  // Runs the last xTaskCreate'd fn as `task_id`; catches fake esp_restart.
 
 void set_running_version(const char* version);
-void set_flash_bytes(uint32_t bytes);  // 0 = esp_flash_get_size fails
+void set_flash_bytes(uint32_t bytes);  // Set both configured and physical size.
 void set_psram_bytes(size_t bytes);
+void set_physical_flash_bytes(uint32_t bytes);
+void set_psram_chip_bytes(size_t bytes);
+void set_psram_heap_bytes(size_t bytes);
+void override_next_slot(const char* label, unsigned after_reads = 0);
 // Mutate one entry of the fake partition table (restored by reset()).
 enum class PartitionField { kOffset, kSize, kSubtype, kType };
 void corrupt_partition(const char* label, PartitionField field, uint32_t value);

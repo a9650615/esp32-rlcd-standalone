@@ -6,6 +6,7 @@
 #include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_sleep.h>
+#include <esp_timer.h>
 #include <freertos/task.h>
 
 #include "board_pins.hpp"
@@ -19,7 +20,7 @@ constexpr UBaseType_t kQueueLength = 8;
 constexpr TickType_t kPollPeriod = pdMS_TO_TICKS(ButtonFilter::kSamplePeriodMs);
 
 StaticQueue_t g_queue_storage;
-uint8_t g_queue_buffer[kQueueLength * sizeof(ButtonEvent)];
+uint8_t g_queue_buffer[kQueueLength * sizeof(QueuedButtonEvent)];
 QueueHandle_t g_queue = nullptr;
 ButtonFilter g_filter;
 TaskHandle_t g_task = nullptr;
@@ -55,10 +56,12 @@ void button_poll_task(void*) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     bool delivered = false;
     do {
+      const int64_t sampled_us = esp_timer_get_time();
       const ButtonFilter::Events events = g_filter.sample(
           gpio_get_level(kKey) == 0, gpio_get_level(kBoot) == 0);
       for (std::size_t index = 0; index < events.count; ++index) {
-        if (xQueueSend(g_queue, &events.events[index], 0) != pdTRUE) {
+        const QueuedButtonEvent event{events.events[index], sampled_us};
+        if (xQueueSend(g_queue, &event, 0) != pdTRUE) {
           ESP_LOGW(kTag, "button event queue full; dropping newest event");
         }
         delivered = true;
@@ -78,7 +81,7 @@ esp_err_t buttons_start() {
     return ESP_OK;
   }
 
-  g_queue = xQueueCreateStatic(kQueueLength, sizeof(ButtonEvent),
+  g_queue = xQueueCreateStatic(kQueueLength, sizeof(QueuedButtonEvent),
                                g_queue_buffer, &g_queue_storage);
   if (g_queue == nullptr) {
     ESP_LOGE(kTag, "failed to create button event queue");

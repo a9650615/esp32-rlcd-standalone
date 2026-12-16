@@ -179,29 +179,43 @@ class SettingsMenu {
   // Applies the item's own behaviour where that behaviour is purely local
   // (language cycling) and reports everything else for the caller to carry
   // out.
-  SettingsAction activate();
+  SettingsAction activate(int64_t button_us);
 
   // Reset on every entry, so the menu always opens on the first row instead of
   // wherever it was left days ago. The offer is cleared too: an update found
   // days ago should be re-checked rather than installed on trust.
   void reset() {
     focused_ = SettingsItem::Language;
-    update_offer_generation_ = 0;
+    hide_update_frame();
   }
 
-  // The generation of the offer this row is currently offering (0 when
-  // nothing is offered), so the same row switches from asking to
-  // offering. Carrying the generation - not a bool - is the point: an
-  // install press must name the exact offer this screen rendered, never
-  // "whatever is current" behind it.
-  void set_update_offered(uint64_t generation) {
-    update_offer_generation_ = generation;
+  void hide_update_frame() {
+    update_offer_generation_ = 0;
+    presented_us_ = 0;
   }
+  bool frame_presented() const { return presented_us_ != 0; }
   uint64_t update_offer_generation() const { return update_offer_generation_; }
+
+  // draw returns the time of the completed panel transfer, or zero on
+  // failure. A key sampled mid-transfer cannot answer this frame.
+  template <typename Draw>
+  bool render_update_frame(uint64_t generation, Draw draw) {
+    const int64_t presented_us = draw();
+    if (presented_us == 0) {
+      hide_update_frame();
+      return false;
+    }
+    update_offer_generation_ = generation;
+    presented_us_ = presented_us;
+    presented_focus_ = focused_;
+    return true;
+  }
 
  private:
   SettingsItem focused_ = SettingsItem::Language;
   uint64_t update_offer_generation_ = 0;
+  int64_t presented_us_ = 0;
+  SettingsItem presented_focus_ = SettingsItem::Language;
 };
 
 // The label shown for an item, in the active language.

@@ -138,6 +138,7 @@ add_executable(test_ota_engine
     ../../components/ota/ota_pull.cpp
     ../../components/ota/ota_release.cpp
     ../../components/ota/ota_offer.cpp
+    ../../components/ota/ota_device_profile.cpp
     ../../components/ota/ota_image.cpp
     ../../components/ota/ota_prefix.cpp
     ../../components/ota/ota_version.cpp

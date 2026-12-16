@@ -93,25 +93,26 @@ HOST_TEST(settings_activation_only_acts_where_acting_makes_sense) {
   // of what activate() would have done. Only the four actionable rows remain
   // here.
   while (menu.focused() != ui::SettingsItem::Language) menu.focus_next();
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::LanguageChanged);
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::LanguageChanged);
   EXPECT_TRUE(ui::language() == ui::Language::TraditionalChinese);
   // Cycles rather than latching, so the only control available can undo
   // itself - picking the wrong language must not strand anyone.
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::LanguageChanged);
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::LanguageChanged);
   EXPECT_TRUE(ui::language() == ui::Language::English);
 
   while (menu.focused() != ui::SettingsItem::CheckUpdates) menu.focus_next();
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::StartUpdateCheck);
+  EXPECT_TRUE(menu.render_update_frame(0, [] { return 10; }));
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::StartUpdateCheck);
   while (menu.focused() != ui::SettingsItem::WifiSetup) menu.focus_next();
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::EnterWifiSetup);
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::EnterWifiSetup);
 
   while (menu.focused() != ui::SettingsItem::Volume) menu.focus_next();
   ui::set_volume_preset(ui::VolumePreset::Medium);
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::VolumeChanged);
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::VolumeChanged);
   EXPECT_TRUE(ui::volume_preset() == ui::VolumePreset::High);
   // Cycles through all four and wraps, same as Language above - there is
   // no way to go back with one button, so every level must stay reachable.
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::VolumeChanged);
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::VolumeChanged);
   EXPECT_TRUE(ui::volume_preset() == ui::VolumePreset::Off);
 }
 
@@ -200,25 +201,47 @@ HOST_TEST(update_row_installs_only_what_a_check_actually_found) {
   ui::SettingsMenu menu;
   while (menu.focused() != ui::SettingsItem::CheckUpdates) menu.focus_next();
 
-  // Nothing found yet: the row asks.
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::StartUpdateCheck);
+  EXPECT_TRUE(menu.render_update_frame(0, [] { return 10; }));
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::StartUpdateCheck);
 
-  // The row carries the offered generation, not a bool: an install press
-  // must name the exact offer this screen rendered.
-  menu.set_update_offered(7);
+  EXPECT_TRUE(menu.render_update_frame(7, [] { return 20; }));
   EXPECT_TRUE(menu.update_offer_generation() == 7);
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::StartUpdateInstall);
+  EXPECT_TRUE(menu.activate(21) == ui::SettingsAction::StartUpdateInstall);
 
-  // Generation 0 is "nothing offered", whatever set it last.
-  menu.set_update_offered(0);
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::StartUpdateCheck);
-
-  // Re-entering the menu drops the offer. An update found days ago is a URL
-  // that may no longer exist, and a row that still reads "install" would
-  // reflash on the strength of a stale answer.
   menu.reset();
   while (menu.focused() != ui::SettingsItem::CheckUpdates) menu.focus_next();
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::StartUpdateCheck);
+  EXPECT_TRUE(menu.activate(21) == ui::SettingsAction::None);
+}
+
+HOST_TEST(queued_update_selection_uses_the_completed_frame) {
+  ui::SettingsMenu menu;
+  while (menu.focused() != ui::SettingsItem::CheckUpdates) menu.focus_next();
+  EXPECT_TRUE(menu.render_update_frame(7, [] { return 10; }));
+
+  // The result for offer 8 was received after the first key was queued.
+  EXPECT_TRUE(!menu.render_update_frame(8, [&] {
+    EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::StartUpdateInstall);
+    EXPECT_EQ(menu.update_offer_generation(), 7u);
+    return 0;  // Transfer failed.
+  }));
+  EXPECT_TRUE(menu.update_offer_generation() != 8);
+  EXPECT_TRUE(menu.activate(20) == ui::SettingsAction::None);
+
+  EXPECT_TRUE(menu.render_update_frame(9, [] { return 30; }));
+  EXPECT_EQ(menu.update_offer_generation(), 9u);
+  EXPECT_TRUE(menu.activate(29) == ui::SettingsAction::None);
+  EXPECT_TRUE(menu.activate(30) == ui::SettingsAction::None);
+  EXPECT_TRUE(menu.activate(31) == ui::SettingsAction::StartUpdateInstall);
+
+  menu.hide_update_frame();  // An OTA prompt took over the panel.
+  EXPECT_TRUE(menu.activate(32) == ui::SettingsAction::None);
+
+  menu.focus_next();
+  EXPECT_TRUE(menu.render_update_frame(9, [] { return 40; }));
+  while (menu.focused() != ui::SettingsItem::CheckUpdates) menu.focus_next();
+  EXPECT_TRUE(menu.activate(41) == ui::SettingsAction::None);
+  EXPECT_TRUE(menu.render_update_frame(9, [] { return 50; }));
+  EXPECT_TRUE(menu.activate(51) == ui::SettingsAction::StartUpdateInstall);
 }
 
 HOST_TEST(every_page_spells_a_temperature_the_same_way) {
@@ -308,11 +331,11 @@ HOST_TEST(airplay_row_toggles_and_reports_through_its_own_store_handler) {
   });
   ui::SettingsMenu menu;
   while (menu.focused() != ui::SettingsItem::Airplay) menu.focus_next();
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::AirplayChanged);
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::AirplayChanged);
   EXPECT_TRUE(ui::airplay_enabled());
   EXPECT_EQ(stores, 1);
   EXPECT_TRUE(last);
-  EXPECT_TRUE(menu.activate() == ui::SettingsAction::AirplayChanged);
+  EXPECT_TRUE(menu.activate(11) == ui::SettingsAction::AirplayChanged);
   EXPECT_TRUE(!ui::airplay_enabled());
   EXPECT_EQ(stores, 2);
   // Restoring the value already in force (the boot-time restore) stores nothing.

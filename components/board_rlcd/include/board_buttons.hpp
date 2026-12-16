@@ -22,6 +22,11 @@ namespace board {
 // power cycle clears.
 enum class ButtonEvent : uint8_t { Next, Previous, EnterSetup, OpenMenu };
 
+struct QueuedButtonEvent {
+  ButtonEvent event;
+  int64_t sampled_us;
+};
+
 // A dependency-free active-low debounce filter. Call sample() once per 10 ms.
 class ButtonFilter {
  public:

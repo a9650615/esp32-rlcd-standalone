@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <mbedtls/sha256.h>
@@ -159,6 +160,54 @@ void test_capacity_profile_exactness() {
         "manual rescue ignores the verified-route profile");
 }
 
+void test_physical_capacity_and_selected_slots() {
+  const auto image = make_image("0.1.57", 512);
+  const auto download = [&] {
+    fake::script_hops({ok_hop(image)});
+    return ota::pull_from_url(kReleaseUrl, sha256_hex(image), image.size(),
+                              "v0.1.57");
+  };
+  fake::reset();
+  fake::set_physical_flash_bytes(8u << 20);
+  CHECK(download() != ota::PullResult::Armed &&
+            !fake::log_contains("http_init"),
+        "physical 8 MiB flash refused despite 16 MiB image configuration");
+  fake::reset();
+  fake::set_physical_flash_bytes(0);
+  CHECK(download() != ota::PullResult::Armed &&
+            !fake::log_contains("http_init"),
+        "a failed physical flash capacity read refuses verified OTA");
+  fake::reset();
+  fake::set_psram_chip_bytes((8u << 20) - 1);
+  CHECK(download() != ota::PullResult::Armed &&
+            !fake::log_contains("http_init"),
+        "PSRAM chip must report exactly 8 MiB even if heap reports 8 MiB");
+  fake::reset();
+  fake::set_running_slot("storage");
+  CHECK(download() != ota::PullResult::Armed &&
+            !fake::log_contains("http_init"),
+        "running partition must be a verified application table entry");
+  fake::reset();
+  fake::override_next_slot("ota_0");
+  CHECK(download() != ota::PullResult::Armed &&
+            !fake::log_contains("http_init"),
+        "even a valid table entry cannot be used to erase the running app");
+  fake::reset();
+  fake::override_next_slot("storage", 1);
+  CHECK(download() != ota::PullResult::Armed &&
+            !fake::log_contains("ota_begin:"),
+        "destination must still be a verified OTA slot at the erase boundary");
+  fake::reset();
+  fake::set_running_slot("factory");
+  fake::set_psram_heap_bytes(6u << 20);
+  CHECK(download() == ota::PullResult::Armed && fake::armed_slot() == "ota_0",
+        "an 8 MiB chip with a smaller heap can update from factory to ota_0");
+  fake::reset();
+  fake::set_running_slot("ota_1");
+  CHECK(download() == ota::PullResult::Armed && fake::armed_slot() == "ota_0",
+        "ota_1 can update to ota_0");
+}
+
 // ------------------------------------------------------- Stage B (review r3)
 // Form-field presence is by NAME: a stale/edited page carrying legacy
 // verified-install fields (sha256=, size=) must be refused at any value,
@@ -214,68 +263,90 @@ void test_generation_field_single_complete_decimal() {
         "leading zeros are still one complete decimal");
 }
 
-// The portal install adapter chain, end to end over the real store: a
-// well-formed single gen consumes; a duplicated gen is refused before
-// any consume and leaves the live offer untouched.
-void test_portal_form_adapter_chain() {
-  fake::reset();
-  fake::set_now_us(5'000'000);
-  const uint64_t gen = ota::publish_offer(make_offer("v0.1.57"));
-  uint64_t parsed = 0;
-  const std::string body = "pw=x&gen=" + std::to_string(gen);
-  CHECK(ota::parse_single_generation_field(body, "gen", parsed) &&
-            parsed == gen,
-        "portal body parses to the published generation");
-  CHECK(ota::consume_offer(parsed).generation == gen, "parsed gen consumes");
-
-  fake::reset();
-  fake::set_now_us(6'000'000);
-  const uint64_t gen2 = ota::publish_offer(make_offer("v0.1.58"));
-  const std::string dup = "gen=" + std::to_string(gen2) + "&gen=" +
-                          std::to_string(gen2);
-  uint64_t parsed2 = 0;
-  CHECK(!ota::parse_single_generation_field(dup, "gen", parsed2),
-        "duplicated gen refused at the adapter");
-  CHECK(ota::current_offer_generation() == gen2,
-        "refusal left the live offer untouched");
-  CHECK(ota::consume_offer(gen2).tag == "v0.1.58",
-        "live offer still installable by its own page");
+uint64_t finish_offer(ota::Offer offer) {
+  const uint64_t epoch = ota::begin_check();
+  CHECK(ota::complete_check(epoch, "Found an update", std::move(offer)),
+        "latest check can publish");
+  return epoch;
 }
 
-// Panel tracker: leaving the settings flow cancels only the generation
-// the panel displayed; a portal offer published meanwhile survives. A
-// failed (old) query makes no tracker call and revokes nothing.
-void test_panel_tracker_leave_and_failure() {
-  fake::reset();
-  fake::set_now_us(7'000'000);
-  const uint64_t gen_panel = ota::publish_offer(make_offer("v0.1.57"));
-  ota::panel_offer_displayed(gen_panel);
-  const uint64_t gen_portal = ota::publish_offer(make_offer("v0.1.58"));
-  ota::panel_offer_cancel();  // leave the settings flow
-  CHECK(ota::current_offer_generation() == gen_portal,
-        "leave cancels own generation only");
-  CHECK(ota::consume_offer(gen_portal).tag == "v0.1.58",
-        "portal offer intact after panel leave");
+std::string portal_form(uint64_t generation) {
+  return "pw=x&gen=" + std::to_string(generation);
+}
 
-  fake::reset();
-  fake::set_now_us(8'000'000);
-  const uint64_t gen_own = ota::publish_offer(make_offer("v0.1.57"));
-  ota::panel_offer_displayed(gen_own);
-  ota::panel_offer_cancel();
-  CHECK(ota::current_offer_generation() == 0,
-        "leave cancels the panel's own offer");
+ota::ReleaseInfo available_release() {
+  ota::ReleaseInfo release;
+  release.ok = release.verified = release.update_available = true;
+  release.version = "v0.1.57";
+  release.firmware_url = kReleaseUrl;
+  release.message = "Found 0.1.57";
+  return release;
+}
 
+void test_portal_form_adapter_chain() {
   fake::reset();
-  fake::set_now_us(9'000'000);
-  const uint64_t gen_still = ota::publish_offer(make_offer("v0.1.57"));
-  ota::panel_offer_displayed(gen_still);
-  // A failed re-check publishes nothing and cancels nothing: the
-  // displayed generation remains the tracked one.
-  CHECK(ota::panel_offer_generation() == gen_still,
-        "failed check leaves tracked generation unchanged");
-  CHECK(ota::consume_offer(ota::panel_offer_generation()).generation ==
-            gen_still,
-        "tracked generation still consumable after failed check");
+  const auto response = ota::check_portal_offer(&available_release);
+  const uint64_t gen = response.offer_generation;
+  CHECK(gen != 0 && response.status == "Found 0.1.57",
+        "portal status and form come from its own request");
+  const std::string body = portal_form(gen);
+  const std::string duplicate = body + "&gen=" + std::to_string(gen);
+  CHECK(ota::consume_portal_offer(duplicate).generation == 0,
+        "duplicate form field is refused");
+  CHECK(ota::consume_portal_offer(body).generation == gen,
+        "the genuine form still consumes");
+  CHECK(ota::consume_portal_offer(body).generation == 0, "form is one-time");
+}
+
+void test_portal_response_cannot_supersede_a_newer_check() {
+  // Simulate a panel trigger and completion during the portal HTTPS call.
+  static uint64_t panel_epoch;
+  for (const auto query : {
+           +[] {
+             panel_epoch = finish_offer(make_offer("v0.1.58"));
+             return available_release();
+           },
+           +[] {
+             panel_epoch = finish_offer(make_offer("v0.1.58"));
+             ota::ReleaseInfo up_to_date;
+             up_to_date.ok = true;
+             return up_to_date;
+           },
+           +[] {
+             panel_epoch = finish_offer(make_offer("v0.1.58"));
+             return ota::ReleaseInfo{};
+           },
+       }) {
+    fake::reset();
+    const auto response = ota::check_portal_offer(query);
+    CHECK(response.offer_generation == 0,
+          "a superseded HTTP check cannot return an install form");
+    CHECK(ota::consume_offer(panel_epoch).tag == "v0.1.58",
+          "slow HTTP result preserves the later panel offer");
+  }
+}
+
+void test_panel_leave_and_pending_check() {
+  fake::reset();
+  const uint64_t left = ota::begin_check();
+  ota::cancel_check(left);  // KEY-long before the task replies.
+  CHECK(!ota::complete_release_check(left, available_release(), true),
+        "leaving cancels a check still in flight");
+  CHECK(!ota::read_check(left) && ota::consume_offer(left).generation == 0,
+        "a late answer cannot come back after leaving");
+
+  const uint64_t panel = finish_offer(make_offer("v0.1.57"));
+  const auto portal = ota::check_portal_offer(&available_release);
+  ota::cancel_check(panel);
+  CHECK(portal.offer_generation != 0 &&
+            ota::consume_portal_offer(portal_form(portal.offer_generation)).generation
+                == portal.offer_generation,
+        "leaving a superseded panel does not revoke the portal form");
+
+  const uint64_t own = finish_offer(make_offer("v0.1.57"));
+  ota::cancel_check(own);
+  CHECK(!ota::read_check(own) && ota::consume_offer(own).generation == 0,
+        "leaving also revokes the offer this panel already published");
 }
 
 // ------------------------------------------------------- Stage A (review r3)
@@ -478,8 +549,8 @@ void test_pull_success_holds_permit() {
 void test_offer_stale_consume_preserves_current() {
   fake::reset();
   fake::set_now_us(1'000'000);
-  const uint64_t gen_a = ota::publish_offer(make_offer("v0.1.57"));
-  const uint64_t gen_b = ota::publish_offer(make_offer("v0.1.58"));
+  const uint64_t gen_a = finish_offer(make_offer("v0.1.57"));
+  const uint64_t gen_b = finish_offer(make_offer("v0.1.58"));
   CHECK(gen_a != 0 && gen_b == gen_a + 1, "generations strictly increase");
   const ota::Offer stale = ota::consume_offer(gen_a);
   CHECK(stale.generation == 0, "superseded generation cannot be consumed");
@@ -497,41 +568,46 @@ void test_offer_panel_cannot_take_portal_offer() {
   // check then publishes Q. The panel's install press names P: it must
   // refuse, and Q must remain installable from the portal page that
   // displayed it.
-  const uint64_t gen_panel = ota::publish_offer(make_offer("v0.1.57"));
-  const uint64_t gen_portal = ota::publish_offer(make_offer("v0.1.58"));
+  const uint64_t gen_panel = finish_offer(make_offer("v0.1.57"));
+  const uint64_t gen_portal = finish_offer(make_offer("v0.1.58"));
   CHECK(ota::consume_offer(gen_panel).generation == 0,
         "panel cannot install the portal's newer offer");
   const ota::Offer portal = ota::consume_offer(gen_portal);
   CHECK(portal.tag == "v0.1.58", "portal offer intact for its own page");
 }
 
-void test_offer_bound_invalidate_and_peek() {
+void test_trigger_order_and_atomic_completion() {
   fake::reset();
-  fake::set_now_us(2'500'000);
-  const uint64_t gen_a = ota::publish_offer(make_offer("v0.1.57"));
-  CHECK(ota::current_offer_generation() == gen_a, "peek names the live offer");
-  CHECK(ota::current_offer_generation() == gen_a, "peek does not consume");
-  const uint64_t gen_b = ota::publish_offer(make_offer("v0.1.58"));
-  // Cancelling the superseded generation must not touch the live one.
-  ota::invalidate_offer(gen_a);
-  CHECK(ota::current_offer_generation() == gen_b,
-        "bound invalidate of old generation leaves current intact");
-  // Generation 0 names nothing.
-  ota::invalidate_offer(0);
-  CHECK(ota::current_offer_generation() == gen_b,
-        "invalidate(0) clears nothing");
-  // The fresh-no-offer pattern: peek then invalidate that generation.
-  ota::invalidate_offer(ota::current_offer_generation());
-  CHECK(ota::current_offer_generation() == 0,
-        "peek+bound-invalidate cancels the current offer");
-  CHECK(ota::consume_offer(gen_b).generation == 0,
-        "cancelled offer cannot be consumed");
+  const uint64_t old_offer = finish_offer(make_offer("v0.1.57"));
+  const uint64_t first = ota::begin_check();
+  CHECK(!ota::read_check(old_offer) && ota::consume_offer(old_offer).generation == 0,
+        "starting a check retires the previous offer before any network work");
+  const uint64_t second = ota::begin_check();
+  CHECK(first < second && !ota::complete_release_check(first, available_release(), true),
+        "first check cannot publish if second has triggered but not finished");
+  const auto pending = ota::read_check(second);
+  CHECK(pending && pending->pending && pending->offer_generation == 0,
+        "pending epoch has no offer");
+  auto release = available_release();
+  release.notes = "Release notes";
+  CHECK(ota::complete_release_check(second, release, true), "later check finishes");
+  const auto result = ota::read_check(second);
+  CHECK(result && !result->pending && result->offer_generation == second &&
+            result->status == "Found 0.1.57 - Release notes",
+        "panel status and token are from the same completed epoch");
+  CHECK(!ota::complete_check(first, "Network failed") &&
+            !ota::complete_check(second, "Duplicate completion"),
+        "late failure and duplicate completion cannot revoke the offer");
+  ota::cancel_check(0);
+  CHECK(ota::consume_offer(0).generation == 0, "zero is never a wildcard");
+  CHECK(ota::consume_offer(second).generation == second,
+        "exact consume still succeeds");
 }
 
 void test_offer_expiry() {
   fake::reset();
   fake::set_now_us(3'000'000);
-  const uint64_t gen = ota::publish_offer(make_offer("v0.1.57"));
+  const uint64_t gen = finish_offer(make_offer("v0.1.57"));
   fake::set_now_us(3'000'000 + ota::kOfferTtlMs * 1000 + 1000);
   CHECK(ota::consume_offer(gen).generation == 0, "expired offer refused");
   CHECK(ota::consume_offer(0).generation == 0,
@@ -542,18 +618,18 @@ void test_stale_form_gen_cannot_start_pull() {
   fake::reset();
   fake::set_current_task(1);
   fake::set_now_us(4'000'000);
-  const uint64_t gen_old = ota::publish_offer(make_offer("v0.1.57"));
-  const uint64_t gen_new = ota::publish_offer(make_offer("v0.1.58"));
+  const uint64_t gen_old = finish_offer(make_offer("v0.1.57"));
+  const uint64_t gen_new = finish_offer(make_offer("v0.1.58"));
   // A stale portal page submits the old generation: the handler's consume
   // finds nothing, so no pull may start.
-  const ota::Offer stale = ota::consume_offer(gen_old);
+  const ota::Offer stale = ota::consume_portal_offer(portal_form(gen_old));
   if (stale.generation != 0) {
     ota::start_pull(stale.url, stale.sha256_hex, stale.size, stale.tag);
   }
   CHECK(!fake::log_contains("http_init"),
         "stale form generation starts no download");
   // The current page's generation still installs, through the real pull.
-  const ota::Offer current = ota::consume_offer(gen_new);
+  const ota::Offer current = ota::consume_portal_offer(portal_form(gen_new));
   CHECK(current.generation == gen_new, "current offer consumable after stale try");
   const std::vector<uint8_t> image = make_image("0.1.57", 512);
   fake::script_hops({ok_hop(image)});
@@ -790,10 +866,12 @@ void test_schedule_restart_fallbacks() {
 int main() {
   test_partition_profile_exactness();
   test_capacity_profile_exactness();
+  test_physical_capacity_and_selected_slots();
   test_form_field_presence_by_name();
   test_generation_field_single_complete_decimal();
   test_portal_form_adapter_chain();
-  test_panel_tracker_leave_and_failure();
+  test_portal_response_cannot_supersede_a_newer_check();
+  test_panel_leave_and_pending_check();
   test_a2_scoped_session_cleanup_order();
   test_a3_pull_request_not_leaked();
   test_fake_sha256_vector();
@@ -804,7 +882,7 @@ int main() {
   test_pull_success_holds_permit();
   test_offer_stale_consume_preserves_current();
   test_offer_panel_cannot_take_portal_offer();
-  test_offer_bound_invalidate_and_peek();
+  test_trigger_order_and_atomic_completion();
   test_offer_expiry();
   test_stale_form_gen_cannot_start_pull();
   test_exact_url_required_for_verified_pull();

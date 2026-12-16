@@ -23,6 +23,7 @@
 #include <esp_log.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <esp_psram.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <mbedtls/sha256.h>
@@ -39,6 +40,10 @@ extern "C" void fake_reset_task_flags();
 // C++ allocation in this process routes through these replacements.
 int g_live_allocations = 0;
 
+struct esp_flash_t {};
+static esp_flash_t g_fake_default_chip;
+esp_flash_t* esp_flash_default_chip = &g_fake_default_chip;
+
 namespace {
 
 std::vector<std::string> g_log;
@@ -47,6 +52,11 @@ int64_t g_now_us = 0;
 int g_sem_violations = 0;
 uint32_t g_flash_bytes = 16u << 20;
 size_t g_psram_bytes = 8u << 20;
+uint32_t g_physical_flash_bytes = 16u << 20;
+size_t g_psram_chip_bytes = 8u << 20;
+const char* g_override_next_slot = nullptr;
+unsigned g_override_after_reads = 0;
+unsigned g_next_slot_reads = 0;
 
 void log_event(std::string event) { g_log.push_back(std::move(event)); }
 
@@ -174,6 +184,8 @@ void reset() {
   // Rebuild storage deterministically (labels are how tests address it).
   for (size_t i = 0; i < sizeof(kPartitions) / sizeof(kPartitions[0]); ++i) {
     auto& out = g_partition_storage[i];
+    out.flash_chip = esp_flash_default_chip;
+    out.readonly = false;
     out.type = (i == 0 || i == 1 || i == 5) ? ESP_PARTITION_TYPE_DATA
                                              : ESP_PARTITION_TYPE_APP;
     out.subtype = kPartitions[i].subtype;
@@ -201,6 +213,11 @@ void reset() {
   g_timer_start_fails = false;
   g_flash_bytes = 16u << 20;
   g_psram_bytes = 8u << 20;
+  g_physical_flash_bytes = 16u << 20;
+  g_psram_chip_bytes = 8u << 20;
+  g_override_next_slot = nullptr;
+  g_override_after_reads = 0;
+  g_next_slot_reads = 0;
   g_restart_requested = false;
   g_delayed_restart_tasks = 0;
   g_task_fails_remaining = 0;
@@ -256,8 +273,15 @@ void set_running_version(const char* version) {
   g_running_version = version;
   g_desc.version = version;
 }
-void set_flash_bytes(uint32_t bytes) { g_flash_bytes = bytes; }
-void set_psram_bytes(size_t bytes) { g_psram_bytes = bytes; }
+void set_flash_bytes(uint32_t bytes) { g_flash_bytes = g_physical_flash_bytes = bytes; }
+void set_psram_bytes(size_t bytes) { g_psram_bytes = g_psram_chip_bytes = bytes; }
+void set_physical_flash_bytes(uint32_t bytes) { g_physical_flash_bytes = bytes; }
+void set_psram_chip_bytes(size_t bytes) { g_psram_chip_bytes = bytes; }
+void set_psram_heap_bytes(size_t bytes) { g_psram_bytes = bytes; }
+void override_next_slot(const char* label, unsigned after_reads) {
+  g_override_next_slot = label;
+  g_override_after_reads = after_reads;
+}
 void corrupt_partition(const char* label, PartitionField field, uint32_t value) {
   for (auto& p : g_partition_storage) {
     if (std::string(label) != p.label) continue;
@@ -431,6 +455,9 @@ extern "C" esp_err_t esp_partition_erase_range(const esp_partition_t* partition,
 extern "C" const esp_partition_t* esp_ota_get_next_update_partition(
     const esp_partition_t* start_from) {
   (void)start_from;
+  if (++g_next_slot_reads > g_override_after_reads && g_override_next_slot != nullptr) {
+    return find_partition(g_override_next_slot);
+  }
   if (g_running != nullptr && g_running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY) {
     return find_partition("ota_0");
   }
@@ -650,6 +677,14 @@ extern "C" esp_err_t esp_flash_get_size(esp_flash_t* chip, uint32_t* out_size) {
   *out_size = g_flash_bytes;
   return ESP_OK;
 }
+
+extern "C" esp_err_t esp_flash_get_physical_size(esp_flash_t*, uint32_t* size) {
+  if (g_physical_flash_bytes == 0) return ESP_FAIL;
+  *size = g_physical_flash_bytes;
+  return ESP_OK;
+}
+
+extern "C" size_t esp_psram_get_size() { return g_psram_chip_bytes; }
 
 struct RestartSignal {};
 // vTaskDelete(nullptr) must skip stack destructors exactly like the real

@@ -1,6 +1,7 @@
 #include "ota_offer.hpp"
 
 #include "ota_release_trust.hpp"
+#include "ota_release.hpp"
 
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -20,140 +21,122 @@ SemaphoreHandle_t offer_mutex() {
   return mutex;
 }
 
+enum class CheckState { Cancelled, Pending, Complete };
+
+uint64_t g_epoch = 0;
+CheckState g_state = CheckState::Cancelled;
+std::string g_status;
 Offer g_offer;
 int64_t g_issued_ms = 0;
-uint64_t g_next_generation = 0;
 
 int64_t now_ms() { return esp_timer_get_time() / 1000; }
 
-// Caller holds the mutex. Expiry is judged here, at the moment of use,
-// never cached: an offer read as live and installed minutes later would
-// outlive the TTL the check above promises.
-bool live_locked(uint64_t wanted_generation) {
-  return offer_is_live(g_offer.generation, wanted_generation, g_issued_ms,
+class OfferLock {
+ public:
+  OfferLock() : mutex_(offer_mutex()) {
+    if (mutex_ != nullptr) xSemaphoreTake(mutex_, portMAX_DELAY);
+  }
+  ~OfferLock() {
+    if (mutex_ != nullptr) xSemaphoreGive(mutex_);
+  }
+  explicit operator bool() const { return mutex_ != nullptr; }
+  OfferLock(const OfferLock&) = delete;
+  OfferLock& operator=(const OfferLock&) = delete;
+
+ private:
+  SemaphoreHandle_t mutex_;
+};
+
+bool live_locked(uint64_t generation) {
+  return offer_is_live(g_offer.generation, generation, g_issued_ms,
                        now_ms(), kOfferTtlMs);
 }
 
-void clear_locked() {
-  g_offer = Offer{};
-  g_issued_ms = 0;
-}
-
 }  // namespace
 
-uint64_t publish_offer(Offer offer) {
-  const SemaphoreHandle_t mutex = offer_mutex();
-  if (mutex == nullptr) return 0;
-  xSemaphoreTake(mutex, portMAX_DELAY);
-  // Generation 0 is reserved for "no offer" / "any current", so skip it
-  // if the counter ever wraps there.
-  uint64_t generation = ++g_next_generation;
-  if (generation == 0) generation = ++g_next_generation;
-  offer.generation = generation;
-  g_offer = std::move(offer);
-  g_issued_ms = now_ms();
-  xSemaphoreGive(mutex);
-  return generation;
+uint64_t begin_check() {
+  const OfferLock lock;
+  if (!lock) return 0;
+  if (++g_epoch == 0) ++g_epoch;
+  g_state = CheckState::Pending;
+  g_status.clear();
+  g_offer = {};
+  return g_epoch;
+}
+
+void cancel_check(uint64_t epoch) {
+  const OfferLock lock;
+  if (!lock || epoch == 0 || epoch != g_epoch) return;
+  g_state = CheckState::Cancelled;
+  g_status.clear();
+  g_offer = {};
+}
+
+std::optional<CheckSnapshot> read_check(uint64_t epoch) {
+  const OfferLock lock;
+  if (!lock || epoch == 0 || epoch != g_epoch ||
+      g_state == CheckState::Cancelled) {
+    return std::nullopt;
+  }
+  const bool live = live_locked(epoch);
+  if (!live && g_offer.generation == epoch) {
+    return CheckSnapshot{"Offer expired; check again."};
+  }
+  return CheckSnapshot{g_status, live ? epoch : 0,
+                       g_state == CheckState::Pending};
+}
+
+bool complete_check(uint64_t epoch, std::string status, Offer offer) {
+  const OfferLock lock;
+  if (!lock || epoch == 0 || epoch != g_epoch ||
+      g_state != CheckState::Pending) {
+    return false;
+  }
+  g_state = CheckState::Complete;
+  g_status = std::move(status);
+  if (!offer.url.empty()) {
+    offer.generation = epoch;
+    g_offer = std::move(offer);
+    g_issued_ms = now_ms();
+  }
+  return true;
+}
+
+bool complete_release_check(uint64_t epoch, const ReleaseInfo& release,
+                            bool include_notes) {
+  Offer offer;
+  std::string status = release.message;
+  if (release.ok && release.update_available && release.verified &&
+      !release.firmware_url.empty()) {
+    offer.tag = release.version;
+    offer.asset_name = expected_asset_name(release.version);
+    offer.url = release.firmware_url;
+    offer.size = release.firmware_size;
+    offer.sha256_hex = release.firmware_sha256;
+    if (include_notes && !release.notes.empty()) {
+      status += " - " + release.notes;
+    }
+  }
+  return complete_check(epoch, std::move(status), std::move(offer));
+}
+
+CheckSnapshot check_portal_offer(ReleaseInfo (*query)()) {
+  const uint64_t epoch = begin_check();
+  if (epoch == 0) return {"Device busy; try again."};
+  complete_release_check(epoch, query(), false);
+  return read_check(epoch).value_or(CheckSnapshot{"Check superseded; try again."});
+}
+
+Offer consume_portal_offer(std::string_view body) {
+  uint64_t generation = 0;
+  if (!parse_single_generation_field(body, "gen", generation)) return {};
+  return consume_offer(generation);
 }
 
 Offer consume_offer(uint64_t generation) {
-  const SemaphoreHandle_t mutex = offer_mutex();
-  if (mutex == nullptr) return {};
-  xSemaphoreTake(mutex, portMAX_DELAY);
-  // A zero wanted-generation means "whatever is current". Device callers
-  // pass the generation their own screen displayed (the portal form's
-  // hidden field, the panel's tracked generation); zero is retained only
-  // so the store has one unambiguous "current" spelling.
-  const uint64_t wanted = generation == 0 ? g_offer.generation : generation;
-  if (live_locked(wanted)) {
-    Offer taken = std::move(g_offer);
-    clear_locked();
-    xSemaphoreGive(mutex);
-    return taken;
-  }
-  // Not consumable by this caller. Two very different reasons, and only
-  // one of them may clear the store:
-  //
-  //   * The stored offer is expired. It is dead whoever asks next, so
-  //     drop it now rather than let a later caller resurrect it.
-  //   * The stored offer is live but a different generation than the one
-  //     asked for - a stale page, an old panel display, a superseded
-  //     form. That offer belongs to a newer screen's sequence and must
-  //     survive untouched: clearing it here would let any stale surface
-  //     silently kill a live offer it never displayed.
-  if (g_offer.generation != 0 && !live_locked(g_offer.generation)) {
-    clear_locked();
-  }
-  xSemaphoreGive(mutex);
-  return {};
-}
-
-uint64_t current_offer_generation() {
-  const SemaphoreHandle_t mutex = offer_mutex();
-  if (mutex == nullptr) return 0;
-  xSemaphoreTake(mutex, portMAX_DELAY);
-  uint64_t generation = 0;
-  if (live_locked(g_offer.generation)) {
-    generation = g_offer.generation;
-  } else if (g_offer.generation != 0) {
-    clear_locked();  // Expired: judged dead here, dropped here.
-  }
-  xSemaphoreGive(mutex);
-  return generation;
-}
-
-namespace {
-SemaphoreHandle_t panel_mutex() {
-  static SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
-  return mutex;
-}
-uint64_t g_panel_generation = 0;
-}  // namespace
-
-void panel_offer_displayed(uint64_t generation) {
-  const SemaphoreHandle_t mutex = panel_mutex();
-  if (mutex == nullptr) return;
-  xSemaphoreTake(mutex, portMAX_DELAY);
-  g_panel_generation = generation;
-  xSemaphoreGive(mutex);
-}
-
-uint64_t panel_offer_generation() {
-  const SemaphoreHandle_t mutex = panel_mutex();
-  if (mutex == nullptr) return 0;
-  xSemaphoreTake(mutex, portMAX_DELAY);
-  const uint64_t generation = g_panel_generation;
-  xSemaphoreGive(mutex);
-  return generation;
-}
-
-void panel_offer_cancel() {
-  uint64_t generation = 0;
-  if (SemaphoreHandle_t mutex = panel_mutex()) {
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    generation = g_panel_generation;
-    g_panel_generation = 0;
-    xSemaphoreGive(mutex);
-  }
-  // Bound by the tracked generation: if the portal (or a newer panel
-  // check) has since published, this cancels nothing of theirs.
-  if (generation != 0) invalidate_offer(generation);
-}
-
-void invalidate_offer(uint64_t generation) {
-  // Generation-bound by design: a caller cancels only the offer its own
-  // screen published/displayed. Generation 0 names nothing and clears
-  // nothing - an unbound clear would let a stale surface kill a newer
-  // offer it never saw. (A fresh authoritative "no offer" answer uses
-  // invalidate_offer(current_offer_generation()): the bound is read
-  // under the same lock discipline, so an offer published after the
-  // peek survives.)
-  if (generation == 0) return;
-  const SemaphoreHandle_t mutex = offer_mutex();
-  if (mutex == nullptr) return;
-  xSemaphoreTake(mutex, portMAX_DELAY);
-  if (g_offer.generation == generation) clear_locked();
-  xSemaphoreGive(mutex);
+  const OfferLock lock;
+  if (!lock || generation == 0 || !live_locked(generation)) return {};
+  return std::exchange(g_offer, Offer{});
 }
 
 }  // namespace ota

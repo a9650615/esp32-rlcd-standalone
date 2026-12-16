@@ -3,12 +3,10 @@
 
 #include <esp_app_desc.h>
 #include <esp_crt_bundle.h>
-#include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_ota_ops.h>
-#include <esp_partition.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -16,6 +14,7 @@
 
 #include <memory>
 
+#include "ota_device_profile.hpp"
 #include "ota_release_trust.hpp"
 #include "ota_session.hpp"
 #include "ota_version.hpp"
@@ -95,7 +94,6 @@ PullResult pull_from_url(const std::string& url,
   const bool verified_pull = !expected_sha256_hex.empty() || expected_size != 0 ||
                              !expected_tag.empty();
   std::string expected_descriptor_version;
-  uint32_t device_flash_mib = 0;
   if (verified_pull) {
     // Refuse before any network traffic: a verified pull without a usable
     // published checksum, size, and strict tag has nothing to verify
@@ -141,74 +139,10 @@ PullResult pull_from_url(const std::string& url,
       report_failure("Release URL is not trusted; refused");
       return PullResult::ChecksumMismatch;
     }
-    // C-1 device profile, measured on this device before connecting -
-    // and therefore before any erase: flash capacity and PSRAM total
-    // from the IDF capacity APIs, and factory / ota_0 / ota_1 / otadata
-    // each compared field by field (type/subtype/offset/size) against
-    // this repo's fixed partition table (kDevicePartitionExpectations).
-    // The image side (16 MiB flash class) is judged in Session against
-    // the measured flash before open_slot() erases. This proves the
-    // supported configuration only: there is no model/serial readout
-    // on this hardware, and none is pretended here. Manual rescue
-    // routes carry no profile requirement.
-    //
-    // PSRAM is judged as a range, not an equality: heap_caps reports
-    // the usable heap total, which sits up to a bootloader reserve
-    // below the module's 8 MiB - an exact-equality gate would refuse
-    // genuine target boards. 256 KiB of slack separates "8 MiB module
-    // minus reserve" from a smaller-PSRAM variant.
-    constexpr uint32_t kTargetFlashBytes = 16u << 20;
-    constexpr std::size_t kTargetPsramBytes = 8u << 20;
-    constexpr std::size_t kPsramReserveSlack = 256u << 10;
-    uint32_t flash_bytes = 0;
-    const bool flash_read_ok =
-        esp_flash_get_size(nullptr, &flash_bytes) == ESP_OK;
-    const std::size_t psram_bytes =
-        heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
-    bool profile_ok = flash_read_ok && flash_bytes == kTargetFlashBytes &&
-                      psram_bytes + kPsramReserveSlack >= kTargetPsramBytes &&
-                      psram_bytes <= kTargetPsramBytes;
-    const char* mismatch_label = nullptr;
-    if (profile_ok) {
-      for (const PartitionExpectation& expected :
-           kDevicePartitionExpectations) {
-        const esp_partition_t* partition = esp_partition_find_first(
-            ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, expected.label);
-        PartitionReading reading;
-        if (partition != nullptr) {
-          reading.found = true;
-          reading.type = static_cast<uint8_t>(partition->type);
-          reading.subtype = static_cast<uint8_t>(partition->subtype);
-          reading.offset = partition->address;
-          reading.size = partition->size;
-        }
-        if (!partition_matches(expected, reading)) {
-          profile_ok = false;
-          mismatch_label = expected.label;
-          ESP_LOGE(kTag,
-                   "refusing verified pull: partition %s does not match "
-                   "the supported layout (found=%d type=%u subtype=%u "
-                   "offset=0x%x size=0x%x)",
-                   expected.label, reading.found ? 1 : 0,
-                   static_cast<unsigned>(reading.type),
-                   static_cast<unsigned>(reading.subtype),
-                   static_cast<unsigned>(reading.offset),
-                   static_cast<unsigned>(reading.size));
-          break;
-        }
-      }
-    }
-    if (!profile_ok) {
-      ESP_LOGE(kTag,
-               "refusing verified pull: unsupported device configuration "
-               "(flash_ok=%d flash=%u psram=%u partition=%s)",
-               flash_read_ok ? 1 : 0, static_cast<unsigned>(flash_bytes),
-               static_cast<unsigned>(psram_bytes),
-               mismatch_label != nullptr ? mismatch_label : "-");
+    if (!matches_release_device_profile(next_slot)) {
       report_failure("Device configuration not supported; refused");
       return PullResult::ChecksumMismatch;
     }
-    device_flash_mib = flash_bytes / (1024u * 1024u);
   }
 
   if (url.rfind("https://", 0) != 0) {
@@ -349,7 +283,7 @@ PullResult pull_from_url(const std::string& url,
     // must be the offered release's strict version. Set before the first
     // byte is fed, judged inside Session before any erase.
     session.expect_descriptor_version(expected_descriptor_version);
-    session.expect_flash_class_mib(device_flash_mib);
+    session.require_release_profile();
   }
   auto buffer = std::make_unique<uint8_t[]>(kChunkBytes);
   // Streaming SHA-256 over exactly the bytes that arrive, fed in the same

@@ -1,6 +1,7 @@
 #include "ota_session.hpp"
 
 #include "connectivity.hpp"
+#include "ota_device_profile.hpp"
 #include "ota_quiesce.hpp"
 
 #include <esp_log.h>
@@ -144,6 +145,12 @@ esp_err_t Session::open_slot() {
     ESP_LOGE(kTag, "no OTA slot available to write into");
     return ESP_ERR_NOT_FOUND;
   }
+  // Check the destination actually handed to esp_ota_begin after the download
+  // starts, against the same profile checked before connecting.
+  if (require_release_profile_ && !matches_release_device_profile(partition_)) {
+    return ESP_ERR_INVALID_STATE;
+  }
+
   // Asked before the quiesce, not left to esp_ota_begin() below.
   //
   // With rollback enabled, esp_ota_begin() refuses while the running image is
@@ -253,8 +260,8 @@ esp_err_t Session::write(const uint8_t* data, std::size_t length) {
                prefix_.info().version.c_str());
       return ESP_ERR_INVALID_VERSION;
     }
-    if (expected_flash_mib_ != 0 &&
-        prefix_.info().flash_size_mib != expected_flash_mib_) {
+    if (require_release_profile_ &&
+        prefix_.info().flash_size_mib != kVerifiedFlashMib) {
       // Right project/chip/descriptor, built for a different flash size
       // than this device measured. Booting such an image risks exactly
       // the failures the rollback guard exists for, so refuse before
@@ -263,7 +270,7 @@ esp_err_t Session::write(const uint8_t* data, std::size_t length) {
                "rejecting upload: image flash class %u MiB is not this "
                "device's %u MiB",
                static_cast<unsigned>(prefix_.info().flash_size_mib),
-               static_cast<unsigned>(expected_flash_mib_));
+               static_cast<unsigned>(kVerifiedFlashMib));
       return ESP_ERR_INVALID_VERSION;
     }
     if (!expected_version_.empty() &&

@@ -202,7 +202,6 @@ std::string render_form_page(const std::string& error, const std::string& pw) {
 // nothing is fetched just because the page was opened.
 std::string render_update_page(const std::string& pw,
                                const std::string& release_message,
-                               const std::string& release_url,
                                uint64_t offer_generation,
                                const std::string& error) {
   std::string html =
@@ -223,7 +222,7 @@ std::string render_update_page(const std::string& pw,
       "<input type=\"submit\" value=\"Check now\"></form>";
   // Only offered once a check actually found a newer build with an asset, so
   // the install button cannot be pressed on a guess.
-  if (!release_url.empty()) {
+  if (offer_generation != 0) {
     // The install form carries only the offer's generation. Everything
     // worth trusting - tag, asset, URL, size, SHA-256 - lives in the
     // board-side offer store (ota_offer.hpp), deposited there by this
@@ -762,7 +761,7 @@ esp_err_t update_get_handler(httpd_req_t* req) {
   // No check is run on load: opening the page should not reach out to the
   // network, and a rate-limited API answer would be a confusing thing to greet
   // someone with.
-  send_html(req, render_update_page(pw, {}, {}, 0, {}));
+  send_html(req, render_update_page(pw, {}, 0, {}));
   return ESP_OK;
 }
 
@@ -798,28 +797,17 @@ esp_err_t update_install_post_handler(httpd_req_t* req) {
     return ESP_OK;
   }
 
-  // Exactly one complete decimal generation (ota_release_trust.hpp):
-  // duplicates, empty, signed, spaced, junk-suffixed or overflowing
-  // values are a malformed form, never a best-effort strtoull.
-  uint64_t generation = 0;
-  if (!ota::parse_single_generation_field(body, "gen", generation)) {
-    ESP_LOGW(kTag, "POST /update-install -> malformed offer generation");
-    send_html(req, render_update_page(pw, "Offer expired; check again.", {}, 0,
-                                      {}));
-    return ESP_OK;
-  }
-
-  const ota::Offer offer = ota::consume_offer(generation);
+  const ota::Offer offer = ota::consume_portal_offer(body);
   if (offer.generation == 0) {
     ESP_LOGW(kTag, "POST /update-install -> no live offer for generation");
-    send_html(req, render_update_page(pw, "Offer expired; check again.", {}, 0,
+    send_html(req, render_update_page(pw, "Offer expired; check again.", 0,
                                       {}));
     return ESP_OK;
   }
 
   if (!ota::start_pull(offer.url, offer.sha256_hex, offer.size, offer.tag)) {
     ESP_LOGW(kTag, "POST /update-install -> could not start the download");
-    send_html(req, render_update_page(pw, "Device busy; try again.", {}, 0,
+    send_html(req, render_update_page(pw, "Device busy; try again.", 0,
                                       {}));
     return ESP_OK;
   }
@@ -862,38 +850,9 @@ esp_err_t update_post_handler(httpd_req_t* req) {
     return ESP_OK;
   }
 
-  const ota::ReleaseInfo release = ota::check_latest_release();
-  // The install button is offered only for a release that is newer AND
-  // verified (stable, exact app asset, trusted URL, published size+SHA-256
-  // that fit the slot); check_latest_release decides that, and this does
-  // not second-guess it. Offering deposits the board-side offer first,
-  // then renders from its generation - the page never carries the values
-  // worth trusting, only the number that claims them (ota_offer.hpp).
-  const bool offered = release.update_available && release.verified;
-  uint64_t generation = 0;
-  std::string url;
-  if (offered) {
-    ota::Offer offer;
-    offer.tag = release.version;
-    offer.asset_name = ota::expected_asset_name(release.version);
-    offer.url = release.firmware_url;
-    offer.size = release.firmware_size;
-    offer.sha256_hex = release.firmware_sha256;
-    generation = ota::publish_offer(std::move(offer));
-    url = generation != 0 ? release.firmware_url : std::string();
-  } else if (release.ok) {
-    // This fresh check SUCCEEDED and found nothing installable. (A failed
-    // check takes neither branch: it cancels only its own sequence,
-    // which published nothing, so it revokes nothing.) An offer from an
-    // earlier check must not outlive the answer that supersedes it -
-    // a stale page still carrying its generation would otherwise stay
-    // installable behind a page now saying there is nothing. Cancel is
-    // generation-bound (peek, then invalidate that generation): an
-    // offer published after the peek, e.g. by a panel check landing
-    // concurrently, survives untouched.
-    ota::invalidate_offer(ota::current_offer_generation());
-  }
-  send_html(req, render_update_page(pw, release.message, url, generation, {}));
+  const auto result = ota::check_portal_offer(&ota::check_latest_release);
+  send_html(req, render_update_page(pw, result.status, result.offer_generation,
+                                    {}));
   return ESP_OK;
 }
 

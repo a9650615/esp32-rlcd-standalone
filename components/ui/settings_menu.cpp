@@ -85,7 +85,7 @@ void SettingsMenu::focus_next() {
   focused_ = static_cast<SettingsItem>(next);
 }
 
-SettingsAction SettingsMenu::activate() {
+SettingsAction SettingsMenu::activate(int64_t button_us) {
   switch (focused_) {
     case SettingsItem::Language: {
       const auto next = static_cast<Language>(
@@ -110,9 +110,14 @@ SettingsAction SettingsMenu::activate() {
       // One row, two jobs: it asks until there is an answer, then it offers.
       // A separate install row would sit there inert most of the time and
       // still need the check to have run first.
-      return update_offer_generation_ != 0
-                 ? SettingsAction::StartUpdateInstall
-                             : SettingsAction::StartUpdateCheck;
+      if (!frame_presented() || button_us <= presented_us_) {
+        return SettingsAction::None;
+      }
+      if (update_offer_generation_ != 0 && focused_ != presented_focus_) {
+        return SettingsAction::None;
+      }
+      return update_offer_generation_ != 0 ? SettingsAction::StartUpdateInstall
+                                           : SettingsAction::StartUpdateCheck;
     case SettingsItem::Runtime:
     case SettingsItem::Battery:
     case SettingsItem::Firmware:

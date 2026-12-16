@@ -20,9 +20,7 @@
 #include "history.hpp"
 #include "history_store.hpp"
 #include "ota_offer.hpp"
-#include "ota_pull.hpp"
 #include "ota_release.hpp"
-#include "ota_release_trust.hpp"
 #include "ota_session.hpp"
 #include "shtc3.hpp"
 #include "ui_app.hpp"
@@ -33,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <string>
 
 #include <driver/i2c_master.h>
@@ -337,51 +336,8 @@ void apply_volume_preset_change() {
   }
 }
 
-// Where the last check left its download URL. Written by the check task and
-// read by the LVGL thread when the install row is selected, so it is guarded
-// rather than merely assumed to be quiescent between the two.
-// Check generations. Every press of the update row starts a check task,
-// and a double press starts two; without a generation, the slower first
-// answer could publish over the newer second one - panel saying "up to
-// date" (or the reverse) for a check nobody currently believes, with a
-// matching stale offer behind it. Only the latest generation may publish
-// anything: the offer (ota_offer.hpp) and the status line are published
-// together, under g_publish_mutex, after re-checking currency. The
-// counter itself moves under the portMUX because the bump happens at
-// task start on whatever task spawned it; the mutex serializes the
-// slower publish path, where a blocking take is fine.
-portMUX_TYPE g_check_gen_lock = portMUX_INITIALIZER_UNLOCKED;
-uint64_t g_check_generation = 0;
-
-uint64_t next_check_generation() {
-  taskENTER_CRITICAL(&g_check_gen_lock);
-  const uint64_t generation = ++g_check_generation;
-  taskEXIT_CRITICAL(&g_check_gen_lock);
-  return generation;
-}
-
-uint64_t current_check_generation() {
-  taskENTER_CRITICAL(&g_check_gen_lock);
-  const uint64_t generation = g_check_generation;
-  taskEXIT_CRITICAL(&g_check_gen_lock);
-  return generation;
-}
-
-SemaphoreHandle_t publish_mutex() {
-  static SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
-  return mutex;
-}
-
-// The panel's displayed generation is tracked beside the offer store
-// (ota::panel_offer_displayed in ota_offer.hpp), set inside the publish
-// block below together with the status line, and cancelled - bound to
-// that generation - when the settings flow is left or a fresh non-offer
-// answer supersedes it. The install press itself carries the generation
-// the screen rendered (see run_update_action), so it can only ever
-// consume what was actually on the glass.
-
 // HTTPS plus a JSON parse - never touches flash, so its stack lives in
-// PSRAM (see run_update_action()'s xTaskCreateWithCaps call) rather than
+// PSRAM (see start_update_check) rather than
 // costing internal DRAM: this exact task, on demand at the exact moment a
 // button was pressed, is what starved net_log's listener when it was made
 // permanent instead - see the git history on this function for that
@@ -390,11 +346,9 @@ SemaphoreHandle_t publish_mutex() {
 // and self-deletion through it is explicitly supported (idf_additions.c's
 // prvTaskDeleteWithCapsTask()).
 void update_check_task(void* argument) {
-  // The epoch was claimed at the press that spawned this task (see
-  // run_update_action): a later press claims the next generation and
-  // silently retires this task's eventual answer, whenever it lands.
-  const uint64_t generation =
-      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argument));
+  auto* requested_epoch = static_cast<uint64_t*>(argument);
+  const uint64_t epoch = *requested_epoch;
+  delete requested_epoch;
   // Pressing this row is the way a person brings a board that is offline onto
   // the network on purpose, so the check is also an online window: the link
   // comes up for the check and stays for kOperatorWindowMs, long enough to push
@@ -407,69 +361,16 @@ void update_check_task(void* argument) {
   if (!connectivity::wait_online(30'000)) {
     ESP_LOGW(kTag, "update check: the network did not come up");
   }
-  const ota::ReleaseInfo release = ota::check_latest_release();
-  ESP_LOGI(kTag, "update check: ok=%d newer=%d version=%s", release.ok,
-           release.update_available, release.version.c_str());
-  const bool installable = release.update_available && release.verified &&
-                           !release.firmware_url.empty();
-  // Found, not installed. Pulling firmware stays a decision, and making a
-  // check silently reflash the device would mean there was no way to ask "is
-  // there an update?" without getting one. What changes is only that the
-  // answer is now reachable from the board: the row that asked the question
-  // becomes the row that acts on it.
-  //
-  // Publishing is generation-guarded and paired: the offer goes into the
-  // board-side store (ota_offer.hpp) and the status line reaches the
-  // panel together, only if no newer check has started since this one
-  // did. A superseded answer publishes neither - a slow first check must
-  // not resurrect an offer the second check already replaced.
-  std::string status = release.message;
-  if (installable && !release.notes.empty()) {
-    status += " - " + release.notes;
-  }
-  bool published = false;
-  uint64_t display_generation = 0;
-  if (SemaphoreHandle_t mutex = publish_mutex()) {
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    if (generation == current_check_generation()) {
-      if (installable) {
-        ota::Offer offer;
-        offer.tag = release.version;
-        offer.asset_name = ota::expected_asset_name(release.version);
-        offer.url = release.firmware_url;
-        offer.size = release.firmware_size;
-        offer.sha256_hex = release.firmware_sha256;
-        display_generation = ota::publish_offer(std::move(offer));
-        ota::panel_offer_displayed(display_generation);
-        ESP_LOGW(kTag, "update %s available at %s", release.version.c_str(),
-                 release.firmware_url.c_str());
-      } else if (release.ok) {
-        // A fresh authoritative non-offer answer (up to date, or nothing
-        // verified) supersedes the panel's own older offer: the panel
-        // is about to say there is nothing to install, so nothing of
-        // *its* may remain installable behind it. Bound to the tracked
-        // generation. A FAILED check (!ok) lands in neither branch: it
-        // cancels only its own epoch, which published nothing, so it
-        // revokes nothing - not even the panel's own previous display.
-        ota::panel_offer_cancel();
-      }
-      // Notes ride along only when there is an actual decision to help
-      // with - showing them next to "up to date" or an error answers a
-      // question nobody is being asked. release.notes is already
-      // ASCII-safe and pre-truncated (see ota_notes.hpp); this is the one
-      // and only place they reach the panel, through the same
-      // ui::set_update_status() the plain message always used, not
-      // through OtaData - see that struct's own comment on why it stays
-      // that way.
-      ui::set_update_status(status, display_generation);
-      published = true;
+  {
+    const ota::ReleaseInfo release = ota::check_latest_release();
+    ESP_LOGI(kTag, "update check: ok=%d newer=%d version=%s", release.ok,
+             release.update_available, release.version.c_str());
+    if (ota::complete_release_check(epoch, release, true)) {
+      board::lvgl_wake();
+    } else {
+      ESP_LOGI(kTag, "update check epoch=%llu superseded",
+               static_cast<unsigned long long>(epoch));
     }
-    xSemaphoreGive(mutex);
-  }
-  if (!published) {
-    ESP_LOGW(kTag,
-             "update check gen=%llu superseded; answer dropped",
-             static_cast<unsigned long long>(generation));
   }
   vTaskDeleteWithCaps(nullptr);
 }
@@ -488,61 +389,19 @@ void show_update_prompt(bool showing, const std::string& peer,
   wifi_provision::set_ota(data);
 }
 
-// The settings update row, both halves of it. Called on the LVGL thread, so
-// neither branch may block: each hands off to a task and returns.
-void run_update_action(bool install, uint64_t generation) {
-  if (install) {
-    // Consume the board-side offer (ota_offer.hpp) by the generation
-    // this screen actually rendered, carried by the press itself:
-    // one-time, expiring, superseded by any newer check from either
-    // surface. Generation 0 (nothing was rendered) must never fall
-    // through to "whatever is current" - that could install a
-    // portal-published offer this panel never showed.
-    const ota::Offer offer =
-        generation != 0 ? ota::consume_offer(generation) : ota::Offer{};
-    if (offer.generation == 0) {
-      // The offer expired, was superseded, or was already spent - a
-      // reboot, or a second install after the first consumed it.
-      // Re-check rather than reflash something stale.
-      ui::set_update_status("Check again before installing");
-      return;
-    }
-    // The same downloader POST /ota-url runs, feeding the same ota::Session as
-    // a push, so all routes share one set of header checks, one progress
-    // screen and one rollback path. Verified form: the offer bound the
-    // tag, asset, URL, size and SHA-256 at check time, so the install is
-    // held to all of them rather than to headers alone.
-    if (!ota::start_pull(offer.url, offer.sha256_hex, offer.size, offer.tag)) {
-      ui::set_update_status("Device busy");
-    }
+// HTTPS and JSON parsing use a 16 KiB on-demand PSRAM stack. Carry the
+// full epoch into the task, even though this target has 32-bit pointers.
+void start_update_check(uint64_t epoch) {
+  auto* requested_epoch = new (std::nothrow) uint64_t(epoch);
+  if (requested_epoch != nullptr &&
+      xTaskCreateWithCaps(&update_check_task, "ota_check", 16384,
+                          requested_epoch, tskIDLE_PRIORITY + 1, nullptr,
+                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
     return;
   }
-  // 16384 B: an HTTPS handshake plus a JSON parse, the same shape as
-  // weather_monitor_task, which needed this much for the same reasons. In
-  // PSRAM (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), not internal RAM - see
-  // update_check_task's own comment. This is still created on demand, right
-  // here, at the moment the row is pressed: that used to be the fragile
-  // part (a 16 KiB *internal* request at the worst possible moment for the
-  // heap to grant it); moving it to PSRAM removes the internal-RAM cost
-  // entirely instead of moving it to boot, so on-demand creation stops
-  // being a problem rather than needing to be avoided.
-  // Allocate this check's epoch at the press, before the task exists:
-  // the currency guard in update_check_task then retires an older
-  // task's answer whenever it lands, not whenever it happened to start.
-  const uint64_t check_generation = next_check_generation();
-  if (xTaskCreateWithCaps(
-          &update_check_task, "ota_check", 16384,
-          reinterpret_cast<void*>(static_cast<uintptr_t>(check_generation)),
-                          tskIDLE_PRIORITY + 1, nullptr,
-                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-    ESP_LOGE(kTag,
-             "update check task creation failed: free PSRAM=%u largest "
-             "PSRAM block=%u",
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
-             static_cast<unsigned>(
-                 heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
-    ui::set_update_status("Device busy");
-  }
+  delete requested_epoch;
+  ESP_LOGE(kTag, "update check task creation failed");
+  ota::complete_check(epoch, "Device busy");
 }
 
 // Readings arrive far faster than a history slot. They are averaged here and
@@ -1548,8 +1407,7 @@ extern "C" void app_main() {
   // depending on it and inverting the layering.
   ota::set_progress_handler(&wifi_provision::set_ota);
   ui::set_setup_gesture_handler(&wifi_provision::toggle_setup);
-  ui::set_update_handler(&run_update_action);
-  ui::set_update_leave_handler([] { ota::panel_offer_cancel(); });
+  ui::set_update_check_handler(&start_update_check);
   ui::set_volume_changed_handler(&apply_volume_preset_change);
   // Lets GET /shot answer with what is on the panel right now. No-op in a
   // release build, where the route does not exist - and there the snapshot
