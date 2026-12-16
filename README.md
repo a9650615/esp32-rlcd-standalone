@@ -5,33 +5,43 @@ ESP32-S3-RLCD-4.2, built to run on its own: no proxy, no cloud service, no
 companion app. The board joins your Wi-Fi through its own captive portal and
 fetches everything itself.
 
-![Home clock and Taiwan market page layouts](docs/assets/ui-layout-samples.svg)
+Actual screens from the existing 0.1.56 firmware, captured from the
+verified board's framebuffer (what the firmware drew — not a photograph of
+the reflective glass):
 
-The image above is a layout sample drawn from the UI geometry, not a
-photograph of a panel. Reflective-panel contrast and legibility can only be
-judged on real hardware in real light.
+![Home page: clock, weather and indoor sensor tiles](docs/assets/home-0.1.56.png)
+![Taiwan market page: TAIEX chart and range](docs/assets/tw-market-0.1.56.png)
+![US market page: S&P 500 and NASDAQ](docs/assets/us-market-0.1.56.png)
 
-### Screens shown, and screens still missing
+The panel text is shown exactly as shipped: Traditional Chinese labels
+(with English index names and values) — it has not been translated for
+these docs. Only public market/weather values and onboard sensor readings
+are visible; there is no network name, address, account, or location
+information in the frames. These captures show the 0.1.56 firmware already
+running on the test board during QA; they are not evidence that any newer
+update candidate has been flashed or released — see
+[Status](#status-what-is-released-what-is-not) for release state.
+Reflective-panel contrast and legibility can only be judged on a
+photograph of the glass in real light.
 
-This is the only image used in the public docs, and it is labelled as a
-simulation everywhere it appears. A real capture set for the 0.1.56
-candidate does not exist in the repository yet; producing one needs the
-authorized test board and is scheduled with the release hardware
-verification, not with this documentation change. Needed, in capture
-order: Home, Taiwan market, US market, Weather, Indoor, and the
-settings/update page. Suggested method for whoever runs it: on the
-candidate debug build, capture each page with the firmware's own
-screenshot route (`scripts/remote.sh shot`, decoded by
+Separately, this older drawing is a **simulated layout mockup**, kept for
+geometry reference and not a capture of any firmware:
+
+![Home clock and Taiwan market page layouts (simulated mockup)](docs/assets/ui-layout-samples.svg)
+
+### Screens still missing
+
+Weather, Indoor, and the settings/update page still have no published
+capture, and no page has a glass photograph yet. Suggested method for
+whoever runs it: on the candidate debug build, capture each page with the
+firmware's own screenshot route (`scripts/remote.sh shot`, decoded by
 `scripts/decode-screenshots.py`) and pair it with a camera photograph of
 the glass — the screenshot shows what was drawn, the photograph shows what
 can be read. Use sample/demo data where the firmware offers it; never
 capture the Setup page (its screenshot route refuses by design, because
 the page shows the session password). Strip EXIF/GPS from photographs,
-use generic file names (`home.png`, not a dated or host-named file), and
-confirm no SSID, IP address, MAC address, account, or private feed name is
-visible before publishing. Until then, no image in these docs claims to
-show the candidate's actual panel, and none should be read as evidence
-that any update path is live.
+use generic file names, and confirm no SSID, IP address, MAC address,
+account, or private feed name is visible before publishing.
 
 ## Status: what is released, what is not
 
