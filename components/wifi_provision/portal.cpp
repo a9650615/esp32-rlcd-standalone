@@ -473,9 +473,10 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
   // The shared firmware-write lock (ota_session.hpp), claimed at entry -
   // before the confirmation wait - so this upload can never run against
   // a pull (or a second upload) writing the same slot. Every failure
-  // return below releases it only after its Session is aborted; the
-  // success return deliberately does not, because the scheduled restart
-  // reboots within moments and the permit is held to the reset.
+  // return below releases it only after its Session is destroyed
+  // (ScopedSession::destroy - destructor, link hold and all); the
+  // success return deliberately does not release, because the scheduled
+  // restart reboots within moments and the permit is held to the reset.
   if (!ota::claim_write_lock()) {
     ESP_LOGW(kTag, "POST /ota -> refused: a firmware write is in progress");
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -578,7 +579,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
 
   // content_len of 0 means the client sent no length, in which case the panel
   // shows WORKING rather than a fabricated percentage.
-  ota::Session session(static_cast<std::size_t>(req->content_len));
+  ota::ScopedSession session(static_cast<std::size_t>(req->content_len));
   ESP_LOGW(kTag, "POST /ota -> firmware upload starting, %u bytes declared",
            static_cast<unsigned>(req->content_len));
 
@@ -591,14 +592,14 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
   // Whatever was read to identify the image goes in first, in order, before
   // anything still on the wire.
   if (preamble_len > 0) {
-    const esp_err_t written = session.write(preamble, preamble_len);
+    const esp_err_t written = session->write(preamble, preamble_len);
     if (written != ESP_OK) {
       const char* reason = written == ESP_ERR_INVALID_VERSION
-                               ? ota::image_verdict_message(session.verdict())
+                               ? ota::image_verdict_message(session->verdict())
                                : esp_err_to_name(written);
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
-      session.abort();
+      session.destroy();
       ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
@@ -612,23 +613,24 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     if (received <= 0) {
       ESP_LOGE(kTag, "POST /ota -> transfer died with %u bytes left",
                static_cast<unsigned>(remaining));
-      // Abort explicitly before releasing the write lock: the lock's
-      // contract is cleanup first, then release, and the destructor
-      // would only run after this return.
-      session.abort();
+      // Destroy the Session before releasing the permit: the permit's
+      // contract is cleanup first (abort + destructor + link hold),
+      // then release - a destructor left to return-time would run
+      // after the permit is already back.
+      session.destroy();
       report_ota_failure("Upload interrupted");
       ota::release_write_lock();
       return ESP_FAIL;
     }
     const esp_err_t written =
-        session.write(buffer.get(), static_cast<std::size_t>(received));
+        session->write(buffer.get(), static_cast<std::size_t>(received));
     if (written != ESP_OK) {
       const char* reason = written == ESP_ERR_INVALID_VERSION
-                               ? ota::image_verdict_message(session.verdict())
+                               ? ota::image_verdict_message(session->verdict())
                                : esp_err_to_name(written);
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
-      session.abort();
+      session.destroy();
       ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
@@ -636,7 +638,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     remaining -= static_cast<std::size_t>(received);
   }
 
-  const esp_err_t finished = session.finish();
+  const esp_err_t finished = session->finish();
   // Right after esp_ota_end()'s esp_image_verify() - the path that actually
   // overflowed the old 4 KiB default - regardless of whether it passed, since
   // a rejected image still ran the same verification code on this stack.
@@ -655,11 +657,16 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                              : "Image failed its own integrity check";
     ESP_LOGE(kTag, "POST /ota -> %s (%s)", reason, esp_err_to_name(finished));
     report_ota_failure(reason);
-    session.abort();
+    session.destroy();
     ota::release_write_lock();
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
     return ESP_OK;
   }
+
+  // Success: destroy the Session now (its abort is a no-op after
+  // finish(); the link hold drops here) - the permit itself is never
+  // released on this path, it is held to the reboot below.
+  session.destroy();
 
   // Schedule first, then answer: the delay leaves the response time to
   // drain, and scheduling first lets a failure be reported in this very

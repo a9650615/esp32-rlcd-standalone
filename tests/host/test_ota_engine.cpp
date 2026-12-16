@@ -80,6 +80,71 @@ const char* kReleaseUrl =
     "https://github.com/a9650615/esp32-rlcd-standalone/releases/download/"
     "v0.1.57/layout_carousel-0.1.57.bin";
 
+// ------------------------------------------------------- Stage A (review r3)
+// A2: the browser handler's failure tail now destroys the Session
+// (ScopedSession::destroy - abort, destructor, link hold) before
+// releasing the permit. The pre-fix order (abort, release, scope-exit
+// destructor) put sem_give before link_release; that exact replication
+// failed before the fix and this production-adapter form passes now.
+void test_a2_scoped_session_cleanup_order() {
+  fake::reset();
+  fake::set_current_task(1);
+  CHECK(ota::claim_write_lock(), "upload claims the permit");
+  {
+    ota::ScopedSession session(512);
+    const std::vector<uint8_t> image = make_image("0.1.57", 512);
+    (void)session->write(image.data(), image.size());
+    session.destroy();
+    ota::release_write_lock();
+  }
+  const int link_at = fake::index_of("link_release");
+  // The permit's creation seed-give is also a sem_give; the release that
+  // matters is the one after the link cleanup.
+  int give_at = -1;
+  for (size_t i = link_at >= 0 ? static_cast<size_t>(link_at) : 0;
+       i < fake::log().size(); ++i) {
+    if (fake::log()[i] == "sem_give") {
+      give_at = static_cast<int>(i);
+      break;
+    }
+  }
+  CHECK(link_at >= 0 && give_at > link_at,
+        "link cleanup precedes permit release");
+  CHECK(fake::log_contains("ota_abort"), "destroy aborted the open session");
+  CHECK(fake::semaphore_violations() == 0, "no violations");
+  fake::set_current_task(2);
+  CHECK(ota::claim_write_lock(), "permit claimable after scoped cleanup");
+  ota::release_write_lock();
+}
+
+// A3: pull_task's unique_ptr<PullRequest> is still alive when it calls
+// vTaskDelete(nullptr), which never runs destructors - the request's
+// strings leak on every pull. Two identical failing pulls must leave
+// the live-allocation count unchanged (log entries are identical, so
+// they cancel out of the delta).
+int run_one_failing_pull() {
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  fake::script_hops({ok_hop(image)});
+  fake::set_current_task(1);
+  const std::string wrong_sha = sha256_hex(std::vector<uint8_t>{1, 2, 3});
+  if (!ota::start_pull(kReleaseUrl, wrong_sha, image.size(), "v0.1.57")) {
+    return -1;
+  }
+  fake::run_last_task(2);
+  return fake::live_allocations();
+}
+
+void test_a3_pull_request_not_leaked() {
+  fake::reset();
+  fake::set_current_task(1);
+  const int after_first = run_one_failing_pull();
+  CHECK(after_first > 0, "first failing pull ran");
+  fake::reset();  // clears the (identical) log; permit state reset too
+  const int after_second = run_one_failing_pull();
+  CHECK(after_second == after_first,
+        "second identical pull leaks no request allocations");
+}
+
 // ------------------------------------------------------------------ Stage 0
 // The fake SHA-256 must itself be right before any checksum assertion in
 // this file means anything. Known vector: SHA-256("abc").
@@ -535,6 +600,8 @@ void test_schedule_restart_fallbacks() {
 }  // namespace
 
 int main() {
+  test_a2_scoped_session_cleanup_order();
+  test_a3_pull_request_not_leaked();
   test_fake_sha256_vector();
   test_permit_cross_task_release();
   test_begin_failure_aborts_handle();

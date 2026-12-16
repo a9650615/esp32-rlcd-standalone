@@ -520,6 +520,13 @@ void pull_task(void* argument) {
   // ordering the lock contract requires. Nothing to reboot for; the
   // running image is untouched and the carousel simply carries on.
   ESP_LOGE(kTag, "firmware pull failed: %s", pull_result_message(result));
+  // Explicitly free the request before self-deleting: vTaskDelete never
+  // returns and never runs this stack's destructors, so without the
+  // reset the PullRequest (and its strings) leak on every pull. Order:
+  // transport already stopped and Session destroyed inside
+  // pull_from_url, then the request, then the link hold, then the
+  // write permit - the same cleanup sequence every route follows.
+  request.reset();
   release_link();
   release_write_lock();
   vTaskDelete(nullptr);

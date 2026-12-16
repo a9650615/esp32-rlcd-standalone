@@ -6,8 +6,11 @@
 // "current task" the test sets, mirroring tasks.c's owner assert.
 #include "fake_esp.hpp"
 
+#include <csetjmp>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <memory>
 #include <set>
 
@@ -31,6 +34,10 @@
 
 extern "C" void reset_semaphores();
 extern "C" void fake_reset_task_flags();
+
+// Live-allocation counter for leak assertions (engine binary only): every
+// C++ allocation in this process routes through these replacements.
+int g_live_allocations = 0;
 
 namespace {
 
@@ -221,6 +228,7 @@ int log_count(const std::string& needle) {
 }
 
 void set_current_task(int task_id) { g_current_task = task_id; }
+int live_allocations() { return g_live_allocations; }
 int semaphore_violations() { return g_sem_violations; }
 void set_now_us(int64_t now_us) { g_now_us = now_us; }
 
@@ -252,6 +260,36 @@ void set_flash_bytes(uint32_t bytes) { g_flash_bytes = bytes; }
 void set_psram_bytes(size_t bytes) { g_psram_bytes = bytes; }
 
 }  // namespace fake
+
+// ------------------------------------------------- allocation counting
+void* operator new(std::size_t size) {
+  ++g_live_allocations;
+  void* p = std::malloc(size == 0 ? 1 : size);
+  if (p == nullptr) throw std::bad_alloc();
+  return p;
+}
+void* operator new[](std::size_t size) {
+  ++g_live_allocations;
+  void* p = std::malloc(size == 0 ? 1 : size);
+  if (p == nullptr) throw std::bad_alloc();
+  return p;
+}
+void operator delete(void* p) noexcept {
+  if (p != nullptr) --g_live_allocations;
+  std::free(p);
+}
+void operator delete[](void* p) noexcept {
+  if (p != nullptr) --g_live_allocations;
+  std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept {
+  if (p != nullptr) --g_live_allocations;
+  std::free(p);
+}
+void operator delete[](void* p, std::size_t) noexcept {
+  if (p != nullptr) --g_live_allocations;
+  std::free(p);
+}
 
 // --------------------------------------------------------------- esp_err/libc
 extern "C" const char* esp_err_to_name(esp_err_t err) {
@@ -590,6 +628,11 @@ extern "C" esp_err_t esp_flash_get_size(esp_flash_t* chip, uint32_t* out_size) {
 }
 
 struct RestartSignal {};
+// vTaskDelete(nullptr) must skip stack destructors exactly like the real
+// call (the task vanishes; nothing unwinds). A longjmp out of the task
+// body reproduces that; a C++ exception would not (unwinding runs them).
+sigjmp_buf g_task_exit_jump;
+bool g_task_exit_armed = false;
 
 extern "C" void esp_restart(void) {
   g_restart_requested = true;
@@ -780,17 +823,27 @@ void run_last_task(int task_id) {
   g_last_task_fn = nullptr;
   g_last_task_param = nullptr;
   if (fn == nullptr) return;
-  try {
-    fn(param);
-  } catch (const RestartSignal&) {
-    // esp_restart unwind: the simulated reboot happened here.
+  g_task_exit_armed = true;
+  if (sigsetjmp(g_task_exit_jump, 1) == 0) {
+    try {
+      fn(param);
+    } catch (const RestartSignal&) {
+      // esp_restart unwind: the simulated reboot happened here.
+    }
   }
+  g_task_exit_armed = false;
 }
 }  // namespace fake
 
 extern "C" void vTaskDelete(TaskHandle_t handle) {
-  (void)handle;
   log_event("task_delete");
+  // Self-deletion never returns on device - and therefore never runs
+  // stack destructors. Longjmp out of the task body so the fake
+  // matches: any cleanup the task owed had to happen explicitly
+  // before this call.
+  if (handle == nullptr && g_task_exit_armed) {
+    siglongjmp(g_task_exit_jump, 1);
+  }
 }
 
 extern "C" void vTaskDelay(TickType_t ticks) {

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -160,6 +161,34 @@ class Session {
   int published_percent_ = -1;
   bool open_ = false;
   bool finished_ = false;
+};
+
+// A Session with an explicit destruction point, for callers that hold the
+// write permit across the Session's life (the browser-upload handler).
+// The permit contract orders cleanup as: transport stopped, Session
+// fully gone (abort *and* destructor, which drops the Session's link
+// hold), operation heap released, own link hold dropped, then - and
+// only then - the permit given back. A stack Session cannot promise
+// that: its destructor runs during the caller's return, after any
+// release statement before it, so a second operation could claim the
+// permit while the first Session's link hold is still being dropped.
+// ScopedSession makes the destruction a statement the caller places:
+// destroy() runs the destructor exactly there. Failure paths destroy
+// then release; the success path destroys (no-op abort after finish())
+// and keeps the permit held to the reboot.
+class ScopedSession {
+ public:
+  explicit ScopedSession(std::size_t total_bytes)
+      : session_(std::make_unique<Session>(total_bytes)) {}
+  ScopedSession(const ScopedSession&) = delete;
+  ScopedSession& operator=(const ScopedSession&) = delete;
+
+  Session& operator*() { return *session_; }
+  Session* operator->() { return session_.get(); }
+  void destroy() { session_.reset(); }
+
+ private:
+  std::unique_ptr<Session> session_;
 };
 
 }  // namespace ota

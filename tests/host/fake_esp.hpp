@@ -17,6 +17,7 @@ int log_count(const std::string& needle);
 int index_of(const std::string& needle);  // -1 when absent
 
 void set_current_task(int task_id);
+int live_allocations();  // C++ allocations currently live (leak assertions)
 int semaphore_violations();  // cross-task mutex gives, double-gives, etc.
 
 void set_now_us(int64_t now_us);
