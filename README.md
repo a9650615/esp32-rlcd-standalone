@@ -215,7 +215,7 @@ Cheapest first; do not escalate straight to erasing:
 1. `otadata` corrupt → the bootloader falls back to `factory` unaided.
 2. App broken, USB enumerating → reflash from the host (full flash, below).
 3. USB not enumerating → PWR off, then PWR on while holding BOOT for ~1 s
-   to enter the ROM downloader.
+   to enter the ROM downloader (see [ROM download mode](#rom-download-mode)).
 4. Everything else → restore your full verified backup from offset `0x0`.
 
 A full restore also restores the NVS contents of that backup, so Wi-Fi
@@ -231,16 +231,40 @@ contrast comes from ambient light, which is why fonts and strokes are
 deliberately heavy and why a full-screen repaint is visible enough to be worth
 avoiding.
 
-| Position | Button | Behaviour |
-| --- | --- | --- |
-| Left | PWR | Short press powers on, long press powers off |
-| Middle | KEY (GPIO18) | Short = previous page, long ~2 s = enter/exit setup |
-| Right | BOOT (GPIO0) | Short = next page; held during power-on = ROM downloader |
+![Button and USB-C positions, Hardware Overview viewpoint](docs/assets/board-buttons-overview.svg)
 
-The official docs give these functions but not their positions. To identify
-them on another unit, press each while watching serial: KEY and BOOT log
-`ui_app: button event=`, and PWR logs nothing because it is not an application
+Original simplified diagram (**not to scale**) in the viewpoint of
+Waveshare's
+[Hardware Overview](https://docs.waveshare.com/ESP32-S3-RLCD-4.2#hardware-overview).
+Looking at that face, the three buttons sit along the top edge and USB-C is
+on the left edge:
+
+| Position (top edge, left → right) | Button | Behaviour |
+| --- | --- | --- |
+| Leftmost of the three | BOOT (GPIO0) | Firmware: short = next page, long press = settings menu. Hardware: held at power-on = ROM download mode (below) |
+| Middle | PWR | Short press powers on, long press powers off |
+| Rightmost of the three | KEY (GPIO18) | Short = previous page, long ~2 s = enter/exit setup |
+
+BOOT has two unrelated jobs. The runtime behaviours above are firmware
+behaviour once this firmware is running. The power-on job is hardware: the
+ROM samples GPIO0 before any firmware starts, so holding BOOT while powering
+on enters the ROM download mode instead — the firmware's long-press
+settings gesture does not apply there. To identify KEY and BOOT on another
+unit, press each while watching serial: they log `ui_app: button event=`.
+PWR logs nothing because it is a power-circuit button, not an application
 GPIO.
+
+### ROM download mode
+
+Use this when the board does not enumerate over USB — for a first flash or
+to recover a board whose firmware will not boot:
+
+1. Long-press PWR to power the board off.
+2. Hold BOOT down.
+3. Short-press PWR to power on, still holding BOOT.
+4. Release BOOT once the board has powered on into download mode.
+5. Leave the USB-C data cable connected and flash from the host (see
+   [First flash](#first-flash)).
 
 ## Building
 
@@ -273,7 +297,9 @@ local `sdkconfig`.
 Resolve the port by MAC rather than trusting a port number — names like
 `/dev/cu.usbmodem1101` are handed out in enumeration order, so another USB
 serial device can take the one you meant. Replace the placeholder below
-with your own board's MAC (`esptool read_mac` prints it):
+with your own board's MAC (`esptool read_mac` prints it). If the board does
+not enumerate over USB at all, put it into ROM download mode first — see
+[ROM download mode](#rom-download-mode):
 
 ```bash
 RLCD_BOARD_MAC=aa:bb:cc:dd:ee:ff    # yours; read it with esptool read_mac
@@ -337,7 +363,8 @@ Recovery ladder, cheapest first:
 
 1. `otadata` corrupt → the bootloader falls back to `factory` unaided.
 2. App broken, USB enumerating → reflash from the host.
-3. USB not enumerating → PWR off, then PWR on while holding BOOT ~1 s.
+3. USB not enumerating → PWR off, then PWR on while holding BOOT ~1 s
+   (see [ROM download mode](#rom-download-mode)).
 4. Everything else → restore a full verified backup from `0x0`.
 
 ## Layout
