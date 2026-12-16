@@ -47,9 +47,9 @@ otadata + app** in one pass, because the app partition itself has moved.
 retyping offsets:
 
 ```bash
-cd /Users/birdyo/Projects/esp32-s3-rlcd-4.2/.worktrees/layout-carousel
 ./scripts/verify-factory-backup.sh
-rm -f sdkconfig && ./scripts/idf.sh build
+cp sdkconfig sdkconfig.bak   # never delete sdkconfig outright; see README "Traps"
+./scripts/idf.sh build
 ./scripts/idf.sh -p "$PORT" flash
 ```
 
@@ -110,7 +110,6 @@ Then, separately:
 Do not run `erase-flash`. Do not guess at partial fixes.
 
 ```bash
-cd /Users/birdyo/Projects/esp32-s3-rlcd-4.2/.worktrees/layout-carousel
 ./scripts/verify-factory-backup.sh   # must print "factory backup verified" before continuing
 
 # Enter ROM downloader: power off, hold BOOT, power on, hold BOOT ~1 s, release.

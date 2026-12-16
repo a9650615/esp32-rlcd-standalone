@@ -7,6 +7,84 @@ fetches everything itself.
 
 ![Home clock and Taiwan market page layouts](docs/assets/ui-layout-samples.svg)
 
+The image above is a layout sample drawn from the UI geometry, not a
+photograph of a panel. Reflective-panel contrast and legibility can only be
+judged on real hardware in real light.
+
+### Screens shown, and screens still missing
+
+This is the only image used in the public docs, and it is labelled as a
+simulation everywhere it appears. A real capture set for the 0.1.56
+candidate does not exist in the repository yet; producing one needs the
+authorized test board and is scheduled with the release hardware
+verification, not with this documentation change. Needed, in capture
+order: Home, Taiwan market, US market, Weather, Indoor, and the
+settings/update page. Suggested method for whoever runs it: on the
+candidate debug build, capture each page with the firmware's own
+screenshot route (`scripts/remote.sh shot`, decoded by
+`scripts/decode-screenshots.py`) and pair it with a camera photograph of
+the glass — the screenshot shows what was drawn, the photograph shows what
+can be read. Use sample/demo data where the firmware offers it; never
+capture the Setup page (its screenshot route refuses by design, because
+the page shows the session password). Strip EXIF/GPS from photographs,
+use generic file names (`home.png`, not a dated or host-named file), and
+confirm no SSID, IP address, MAC address, account, or private feed name is
+visible before publishing. Until then, no image in these docs claims to
+show the candidate's actual panel, and none should be read as evidence
+that any update path is live.
+
+## Status: what is released, what is not
+
+- **Public release: `v0.1.2`** (git tag `v0.1.2`). This is the version to
+  install if you want the published build.
+- **Candidate, not released: `0.1.56`** (this tree). It adds the standby-power
+  work described in the [0.1.56 release-notes draft](docs/releases/0.1.56-release-notes-draft.md)
+  and is still pending hardware QA. Do not treat it as a release, and do not
+  quote battery-life figures for it yet (see that draft).
+
+## Supported hardware — and its limits
+
+Support is claimed for exactly one board, because the pin map, display
+timing, and power behaviour below were measured on it:
+
+- **Waveshare ESP32-S3-RLCD-4.2** — ESP32-S3-WROOM-1-N16R8, 16 MiB QIO
+  flash, 8 MiB octal PSRAM, ST7305 reflective monochrome panel (native
+  300 × 400, presented as 400 × 300 landscape). Onboard SHTC3 sensor,
+  PCF85063 RTC, microSD, speaker amplifier, and battery sense divider.
+
+Not supported, and not tested:
+
+- Other RLCD or e-paper boards, other ESP32-S3 modules, and other panel
+  sizes. The pin map in the board skill must not be reused for similarly
+  named Touch-LCD boards.
+- Touch input and a backlight. This board has neither; firmware never
+  assumes them.
+- The optional audio / AirPlay modules under [`modules/`](modules/README.md).
+  They are Kconfig-gated, off unless you build them in, and are not part of
+  the supported core install. AirPlay additionally needs a key that is not
+  in this repository.
+
+Every other feature below (data sources, buttons, OTA routes) is claimed
+only as verified on this board; the acceptance checklist in
+[`docs/hardware/first-layout-checklist.md`](docs/hardware/first-layout-checklist.md)
+records what has and has not been confirmed on physical hardware.
+
+## Which firmware should I install?
+
+There is **no verified prebuilt download for the 0.1.56 candidate yet**, and
+CI currently builds the firmware without attaching a release asset. So:
+
+| You want | Use |
+| --- | --- |
+| The published release | Tag `v0.1.2` — build from source (below), or use a `v0.1.2` release asset if one is attached to that release on GitHub |
+| To test the candidate | This tree (`0.1.56`) — build from source; expect to re-flash as QA proceeds |
+
+Building produces an app-only image, `build/layout_carousel.bin`. That file
+alone is the OTA update payload; it is **not** a complete first-flash image.
+A first flash also writes the bootloader, partition table, and initial
+`otadata` — use the full-flash steps under [First flash](#first-flash), not
+`app-flash`.
+
 ## What it does
 
 A five-page carousel — a clock-dominant Home, Taiwan and US market pages,
@@ -46,25 +124,58 @@ easy to undo by accident:
 
 ## Firmware updates
 
-Two ways in, both feeding one `ota::Session` so they share the same checks:
+All routes feed one `ota::Session`, so they share the same image checks and
+the same rollback path:
 
-- **Browser upload** — pick a `.bin` on the setup page.
-- **URL pull** — give it an `https://` address and it downloads the image itself.
+- **Browser upload** — in setup mode (KEY long press, ~2 s), pick a `.bin`
+  on the setup page.
+- **URL pull** — give the setup page an `https://` address and the board
+  downloads the image itself.
+- **Settings-menu update row** (candidate) — BOOT long press opens the
+  settings menu; the update row checks for, then installs, an image. This
+  was started by someone holding the board, so it does not raise the
+  confirmation prompt below.
+- **LAN push** — `POST /ota` with the raw app `.bin` while the board is
+  online. In a release build the board shows the offered version (read from
+  the image itself, never claimed by the sender) and waits up to five
+  minutes for a BOOT press; nothing is erased while it waits, and a timeout
+  or rejection leaves the running firmware untouched. The development-only
+  bypass that skips this prompt (`CONFIG_OTA_ALLOW_UNCONFIRMED_PUSH`) is off
+  by Kconfig default and compiled out under `NDEBUG`; never enable it on a
+  network you do not control.
 
-Both refuse a wrong file before erasing anything. The first 112 bytes decide:
-a JPEG dies on byte one, an image for another chip dies at the chip id, a
-bootloader dies at the application descriptor, and another project's firmware
-dies on the project name. Erasing a 3 MiB slot to discover on the last byte
-that someone picked the wrong file is a bad trade.
+**GitHub-release updates are not live yet.** The candidate tree contains a
+check-latest-release path, but it is still in development and has **not**
+been verified end-to-end against a published release asset. Until a release
+announces otherwise, do not rely on it; update by upload or URL pull above.
+
+Every route refuses a wrong file before erasing anything. The first 112
+bytes decide: a JPEG dies on byte one, an image for another chip dies at
+the chip id, a bootloader dies at the application descriptor, and another
+project's firmware dies on the project name. Erasing a 3 MiB slot to
+discover on the last byte that someone picked the wrong file is a bad
+trade.
 
 A freshly written image boots unconfirmed. It has ~30 s to prove the render
-loop is actually turning; if it does not, the board rolls itself back and says
-`UPDATE ROLLED BACK` on the panel. It cannot rely on the watchdog to do this —
-see [the rollback note](#why-the-rollback-guard-watches-the-render-loop) below.
+loop is actually turning and the network is reachable; if it does not, the
+board rolls itself back and says `UPDATE ROLLED BACK` on the panel. It
+cannot rely on the watchdog to do this — see
+[the rollback note](#why-the-rollback-guard-watches-the-render-loop) below.
 
-Updating requires physical access: the portal only runs in setup mode, which
-is entered with a ~2 s KEY press. A board sitting on your network cannot be
-reflashed from a browser without someone walking over to it.
+### If an update goes wrong
+
+Cheapest first; do not escalate straight to erasing:
+
+1. `otadata` corrupt → the bootloader falls back to `factory` unaided.
+2. App broken, USB enumerating → reflash from the host (full flash, below).
+3. USB not enumerating → PWR off, then PWR on while holding BOOT for ~1 s
+   to enter the ROM downloader.
+4. Everything else → restore your full verified backup from offset `0x0`.
+
+A full restore also restores the NVS contents of that backup, so Wi-Fi
+credentials saved after the backup will be lost and must be entered again.
+**Never burn eFuses** (see [Before you flash anything](#before-you-flash-anything)):
+that is the one step conversion from recoverable to bricked.
 
 ## Hardware
 
@@ -98,15 +209,63 @@ cmake --build build-host --parallel
 ./build-host/host_tests
 ```
 
-To flash, resolve the port by MAC rather than trusting a port number — names
-like `/dev/cu.usbmodem1101` are handed out in enumeration order, so another USB
-serial device can take the one you meant:
+Before building a firmware you will actually deploy, review
+`sdkconfig.defaults`: the candidate tree carries developer-desk defaults
+(streamed plaintext LAN log, unconfirmed LAN push). For anything running on
+a network you do not fully control, turn `CONFIG_NET_LOG_ENABLE` and
+`CONFIG_OTA_ALLOW_UNCONFIRMED_PUSH` off (both default to `n` in Kconfig; the
+push bypass is also compiled out under `NDEBUG`). Edit the option in the
+generated `sdkconfig`, rebuild, and diff to confirm the value landed — see
+the `sdkconfig.defaults` trap under [Traps](#traps-this-board-has-already-sprung).
+Also calibrate the battery divider for your own board with a multimeter
+(`CONFIG_BATTERY_CALIBRATION_PERMILLE`, default 1000 = no trim); the value
+in this tree is trimmed for one specific unit and will read wrong on yours.
+
+## First flash
+
+Resolve the port by MAC rather than trusting a port number — names like
+`/dev/cu.usbmodem1101` are handed out in enumeration order, so another USB
+serial device can take the one you meant. Replace the placeholder below
+with your own board's MAC (`esptool read_mac` prints it):
 
 ```bash
 RLCD_BOARD_MAC=aa:bb:cc:dd:ee:ff    # yours; read it with esptool read_mac
 PORT="$(./scripts/find-board-port.sh)"
-./scripts/idf.sh -p "$PORT" app-flash
 ```
+
+Then, in order:
+
+1. **Back up the whole flash first** (see
+   [Before you flash anything](#before-you-flash-anything)). Keep the dump
+   private: it contains NVS, including your Wi-Fi credentials. Never commit
+   it or attach it to an issue.
+2. **Full flash.** This partition table (`factory` at `0x20000` plus
+   `ota_0`/`ota_1`) is already the layout in `v0.1.2`, so there is no
+   migration step from that release; coming from Waveshare's factory image,
+   however, the table moves. Write all four ranges with `idf.py flash` —
+   **not** `app-flash`, which writes only the app at the current CSV offset
+   and, once `otadata` points at an OTA slot, can succeed while the board
+   keeps booting the old image:
+
+   ```bash
+   ./scripts/idf.sh -p "$PORT" flash
+   ```
+
+   Confirm the build log's four ranges before trusting the command:
+   bootloader at `0x0`, partition table at `0x8000`, initial `otadata` at
+   `0x10000` (blank `otadata` boots `factory`), app at `0x20000`.
+3. **Verify the boot you got.** In the serial log require a clean boot with
+   no reset loop, QIO flash mode, 16 MiB flash and 8 MiB PSRAM detected,
+   and an `App version:` line matching `version.txt`. (`version.txt` is
+   read at CMake configure time only — if the version looks stale, remove
+   `build/` and rebuild; never delete `sdkconfig` for this. See the traps
+   below.)
+4. **Provision Wi-Fi.** With no saved credentials the board starts in setup
+   mode; a KEY long press (~2 s) also enters/exits it. Join the setup AP,
+   scan the on-screen QR or open the portal address it shows, and submit
+   your network's SSID/password there. The Setup page is what gates the
+   credential form — do not share its session password, and never paste it
+   into an issue.
 
 ## Before you flash anything
 
@@ -160,8 +319,10 @@ Two rules hold this together, both learned the hard way:
 mutex and is the only caller of `ui::publish_snapshot()`. Provider tasks call
 its setters. A second owner would race it.
 
-**No `lv_*` outside the LVGL thread.** Providers publish; a 100 ms timer
-applies. A publish that does not change page identity updates only the labels
+**No `lv_*` outside the LVGL thread.** Providers publish; the LVGL task
+sleeps until a publish or button event wakes it, and a 1 s UI timer polls
+only what cannot announce itself (carousel dwell, tray indicators, clock).
+A publish that does not change page identity updates only the labels
 whose text actually differs, because `lv_label_set_text` reallocates and
 invalidates even for an identical string. With several providers on their own
 timers this is load-bearing: an unconditional rebuild on publish cost a
@@ -222,14 +383,46 @@ More in [`.agents/skills/esp32-s3-rlcd-dev/SKILL.md`](.agents/skills/esp32-s3-rl
 design notes in [`docs/design/`](docs/design), and the physical acceptance
 record in [`docs/hardware/first-layout-checklist.md`](docs/hardware/first-layout-checklist.md).
 
-## Status
+## Known limits
 
-The firmware runs standalone with all four data sources live. What has not been
-confirmed on physical hardware is tracked in the acceptance checklist above and
-should not be assumed working — notably the ROM-downloader path after the OTA
-partition migration, the update flow end to end from a phone, and battery
-calibration (`CONFIG_BATTERY_CALIBRATION_PERMILLE` is still at its untrimmed
-default, so the overvoltage thresholds do not yet mean anything).
+The firmware runs standalone with all four data sources live. What has not
+been confirmed on physical hardware is tracked in the acceptance checklist
+above and should not be assumed working — notably the ROM-downloader path
+after the OTA partition migration and the update flow end to end from a
+phone. Battery percentage depends on per-board calibration (see
+[Building](#building)); with the default untrimmed value, treat the reading
+as approximate.
+
+Also note, by design in the candidate: the radio is off unless a data
+source is due or something holds the link. An idle board therefore does not
+answer on the network most of the time; it is reachable for five minutes
+after boot, for 30 s after each scheduled fetch batch, for five minutes
+after the settings-menu update row is used, while a log client is connected
+or a transfer is running, and in setup mode. A board that does not answer
+is usually just in one of the off windows — check the clock before assuming
+it is dead.
+
+## Reporting an issue
+
+Open a GitHub issue using the
+[bug report template](.github/ISSUE_TEMPLATE/bug_report.md). Include the
+firmware version (the `App version:` boot-log line, or the git
+tag/commit you built), the board (ESP32-S3-RLCD-4.2), and what you pressed,
+sent, or waited for, with the expected and actual result.
+
+**De-identify before you paste anything.** Remove, at minimum:
+
+- Wi-Fi SSID and password, and the setup-page session password;
+- IP addresses, MAC addresses, device hostnames, and your name or home
+  directory paths;
+- any token, key, or credential that appears in a URL or log line.
+
+Never attach a full-flash backup. It contains the NVS partition — your
+Wi-Fi credentials included — and cannot be un-shared once posted. If a log
+line seems to need a value you removed, replace it with a placeholder such
+as `<board-ip>` or `<ssid>` and say so in the issue.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a pull request.
 
 ## Licence
 
