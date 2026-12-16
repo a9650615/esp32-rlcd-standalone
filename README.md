@@ -245,17 +245,18 @@ cmake --build build-host --parallel
 ./build-host/host_tests
 ```
 
-Before building a firmware you will actually deploy, review
-`sdkconfig.defaults`: the candidate tree carries developer-desk defaults
-(streamed plaintext LAN log, unconfirmed LAN push). For anything running on
-a network you do not fully control, turn `CONFIG_NET_LOG_ENABLE` and
-`CONFIG_OTA_ALLOW_UNCONFIRMED_PUSH` off (both default to `n` in Kconfig; the
-push bypass is also compiled out under `NDEBUG`). Edit the option in the
+The tracked `sdkconfig.defaults` ship the safe values: the plaintext LAN
+log mirror (`CONFIG_NET_LOG_ENABLE`) and the unconfirmed LAN push bypass
+(`CONFIG_OTA_ALLOW_UNCONFIRMED_PUSH`) are both off — each is a
+developer-desk convenience to enable in your own generated `sdkconfig`,
+never in the tracked defaults (the push bypass is also compiled out
+under `NDEBUG`). If you enable either locally, edit the option in the
 generated `sdkconfig`, rebuild, and diff to confirm the value landed — see
 the `sdkconfig.defaults` trap under [Traps](#traps-this-board-has-already-sprung).
-Also calibrate the battery divider for your own board with a multimeter
-(`CONFIG_BATTERY_CALIBRATION_PERMILLE`, default 1000 = no trim); the value
-in this tree is trimmed for one specific unit and will read wrong on yours.
+The battery divider trim (`CONFIG_BATTERY_CALIBRATION_PERMILLE`) is
+likewise left at its untrimmed default (1000) in the tracked defaults:
+calibrate it for your own board with a multimeter and set it in your
+local `sdkconfig`.
 
 ## First flash
 

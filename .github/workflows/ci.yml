@@ -43,3 +43,16 @@ jobs:
           path: |
             layout_carousel-*.bin
             layout_carousel-*.bin.sha256
+      - name: Package the USB first-flash bundle
+        # The four parts a first USB flash at the documented offsets
+        # needs (bootloader, partition table, initial otadata, app),
+        # with a name/offset/size/sha256 manifest. Excludes NVS images
+        # and flash dumps by construction (explicit allowlist script).
+        run: |
+          version=$(tr -d '[:space:]' < version.txt)
+          scripts/make_first_flash_bundle.sh build-public "$version" \
+            "firstflash-${version}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: layout_carousel-firstflash
+          path: firstflash-*

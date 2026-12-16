@@ -354,3 +354,51 @@ kept; preserving one would need a staging partition, out of scope.
 Nothing here was flashed, pushed, tagged, or released; hardware
 first-flash → OTA → rollback verification remains pending the
 isolated-backend plan in the OTA design doc.
+
+## Review round 3 addendum (branch `a9650615/ota-round2-review-fixes`)
+
+The principle from the tasking stands: no new architecture, no
+parser-only test padding. Each item below is driven through a
+production-called adapter against a thin fake SDK/HTTP/UI boundary,
+red first on `5a403fe`, then green: 157 engine checks, 0 failures,
+plus the settings-menu host tests and clean firmware builds.
+
+- **A (portal guard).** Browser-upload failure tails now destroy the
+  Session (`ota::ScopedSession` in `ota_session.hpp`, the adapter the
+  handler actually uses) before releasing the permit - previously the
+  permit went back while the Session's destructor (link-hold drop) was
+  still pending at return. `pull_task` explicitly resets its
+  `PullRequest` before `vTaskDelete`, which never runs destructors;
+  the fake now longjmps out of self-deleting tasks so the leak is
+  observable (per-pull allocation delta). All seven prior
+  failure/success orderings still pass unchanged.
+- **B (confirm keys).** The portal's form decisions live in production
+  adapters (`ota::form_field_present`, `ota::parse_single_generation_field`
+  in `ota_release_trust.hpp`): legacy `sha256`/`size` fields are refused
+  by NAME at any value, and the generation must be exactly one complete
+  decimal. The settings menu carries the rendered generation (not a
+  bool) to the install press; the check epoch is allocated at the
+  press; leaving the settings flow cancels only the panel-tracked
+  generation (`ota::panel_offer_*` beside the store); failed checks on
+  both surfaces revoke nothing. Still not driven: the LVGL render loop
+  itself and the httpd glue around the portal handlers - wiring is
+  firmware-build-verified, decisions are adapter-tested.
+- **C (fingerprint, widened).** Before connecting or erasing, the
+  verified route now reads flash capacity (exactly 16 MiB), PSRAM
+  total (8 MiB class, 256 KiB reserve slack), and factory / ota_0 /
+  ota_1 / otadata field by field against `partitions.csv`
+  (`kDevicePartitionExpectations`); any single-field deviation or a
+  missing partition refuses with the label logged. Manual rescue
+  routes unchanged. Configuration compatibility only - no board
+  identity claim.
+- **CI/README.** `scripts/make_first_flash_bundle.sh` packages the
+  four USB first-flash parts (bootloader 0x0, partition table 0x8000,
+  initial otadata 0x10000, app 0x20000) by explicit allowlist with a
+  name/offset/size/sha256 manifest - no NVS image, no dump - and CI
+  uploads it beside the app asset. The README's stale "candidate tree
+  carries developer-desk defaults" paragraph is corrected: tracked
+  defaults ship the log mirror and push bypass off and the battery
+  trim at its untrimmed default.
+
+Hardware first-flash → OTA → rollback remains unverified; nothing was
+flashed, pushed, tagged, or released.
