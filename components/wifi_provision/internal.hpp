@@ -83,7 +83,8 @@ std::array<uint8_t, 6> wifi_manager_ap_mac();
 
 // --- wifi_provision.cpp, called from wifi_manager.cpp's event handlers ---
 void handle_wifi_connected();
-void handle_wifi_disconnected(DisconnectReason reason);
+void handle_wifi_disconnected(DisconnectReason reason,
+                              uint64_t timeout_token = 0);
 
 // --- wifi_provision.cpp, read/called by portal.cpp ---
 std::string current_ap_ssid();

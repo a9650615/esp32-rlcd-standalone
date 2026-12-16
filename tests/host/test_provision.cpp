@@ -698,3 +698,21 @@ HOST_TEST(set_config_failure_and_rollback_refusal_stays_truthful) {
   EXPECT_TRUE(!g_last_snapshot.setup.error);
   EXPECT_TRUE(!g_last_snapshot.setup.qr_payload.empty());
 }
+
+// Round 4 case A: the 15 s connect-timeout timer fired and its callback
+// was dispatched, but KEY entered Setup and the APSTA station got its
+// address before the dispatched callback ran. That callback belongs to
+// the superseded Connecting attempt: it must not clear the valid APSTA
+// address or kick an extra reconnect.
+HOST_TEST(dispatched_timeout_after_setup_entry_and_got_ip_is_ignored) {
+  begin_case(true);  // Connecting, attempt deadline 15000 armed
+  fake::advance_clock_ms(15000);  // timer fires, callback dispatched
+  wifi_provision::toggle_setup();  // KEY first: SetupAp
+  fake::emit_sta_connected();
+  fake::emit_got_ip();  // APSTA address held in setup
+  EXPECT_TRUE(g_last_snapshot.setup.connected);
+  const int kicks = fake::wifi_connect_count();
+  fake::fire_timer_by_name("wifi_connect_timeout");  // stale callback lands
+  EXPECT_TRUE(g_last_snapshot.setup.connected);
+  EXPECT_EQ(fake::wifi_connect_count(), kicks);
+}

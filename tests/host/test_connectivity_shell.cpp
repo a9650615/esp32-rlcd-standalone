@@ -31,7 +31,27 @@ bool fake_up(uint32_t) {
   return g_connected && g_up_mode == 0;
 }
 void fake_down() { ++g_down_calls; }
-bool fake_connected() { return g_connected; }
+// Round 4 case B interleaving hook: when armed, the next connected()
+// call returns its pre-recovery snapshot (false) but first runs the real
+// shell through a drop+recovery cycle - modelling the station losing and
+// regaining its address, with the shell publishing a fresh online bit,
+// entirely inside wait_online's check-then-clear window.
+bool g_recover_armed = false;
+bool g_recovering = false;
+connectivity::ShellState* g_hook_state = nullptr;
+bool fake_connected() {
+  if (g_recover_armed && !g_recovering && g_hook_state != nullptr) {
+    g_recover_armed = false;
+    g_recovering = true;
+    const bool snapshot = g_connected;  // false: address already lost
+    connectivity::shell_step(*g_hook_state, 0);  // shell observes the drop
+    g_connected = true;                           // station recovers
+    connectivity::shell_step(*g_hook_state, 0);  // shell publishes anew
+    g_recovering = false;
+    return snapshot;
+  }
+  return g_connected;
+}
 void fake_streaming(bool) {}
 
 connectivity::LinkDriver make_driver() {
@@ -45,6 +65,9 @@ void begin_shell() {
   g_up_calls = 0;
   g_down_calls = 0;
   g_up_mode = 0;
+  g_recover_armed = false;
+  g_recovering = false;
+  g_hook_state = nullptr;
   connectivity::start(make_driver());
 }
 
@@ -129,4 +152,24 @@ HOST_TEST(shell_no_demand_calls_down_and_clears_online) {
   EXPECT_TRUE(!state.online);
   EXPECT_TRUE(g_down_calls >= 1);
   EXPECT_TRUE(!connectivity::wait_online(0));
+}
+
+// Round 4 case B: wait_online wakes on the stale bit, samples the driver
+// fact (address lost), and meanwhile the station recovers and the real
+// shell publishes a fresh online notification. Clearing the bit on the
+// stale observation would erase the fresh notification and answer false
+// for a live link. The waiter may only clear a bit the shell has not
+// republished since.
+HOST_TEST(wait_online_clear_keeps_fresh_shell_notification) {
+  begin_shell();
+  g_connected = true;
+  connectivity::ShellState state;
+  connectivity::shell_step(state, 0);  // online bit set for the first address
+  EXPECT_TRUE(state.online);
+  g_connected = false;  // address lost; shell has not stepped yet
+  g_hook_state = &state;
+  g_recover_armed = true;  // fires inside wait_online's connected() sample
+  EXPECT_TRUE(connectivity::wait_online(60000));
+  EXPECT_TRUE(g_connected);
+  EXPECT_TRUE(state.online);
 }

@@ -29,6 +29,13 @@ TaskHandle_t g_task = nullptr;
 HoldId g_boot_hold = -1;
 HoldId g_linger_hold = -1;
 bool g_streaming_applied = false;
+// Generation of the online bit, bumped under Lock on every shell publish
+// or clear - the shell is the bit's only writer. wait_online snapshots it
+// and may clear a stale bit only while the generation is unchanged: a
+// bit republished since (the station dropped and recovered and the shell
+// stepped meanwhile) is a fresh notification, and clearing it would
+// answer false for a live link.
+uint64_t g_online_generation = 0;
 
 SemaphoreHandle_t mutex() {
   // Created on first use rather than in start(): holds are registered by
@@ -47,6 +54,18 @@ Ms now_ms() { return static_cast<Ms>(esp_timer_get_time() / 1000); }
 
 void wake_task() {
   if (g_task != nullptr) xTaskNotifyGive(g_task);
+}
+
+void set_online_bit() {
+  Lock lock;
+  ++g_online_generation;
+  xEventGroupSetBits(g_events, kOnlineBit);
+}
+
+void clear_online_bit() {
+  Lock lock;
+  ++g_online_generation;
+  xEventGroupClearBits(g_events, kOnlineBit);
 }
 
 // Describes why the link is up, for the log: the reason a radio came on is the
@@ -167,7 +186,7 @@ TickType_t shell_step(ShellState& state, uint64_t now_value) {
     // itself, so a demand that landed after this decide is not switched off.)
     const bool was_up = state.online || g_driver.connected();
     g_driver.down();
-    xEventGroupClearBits(g_events, kOnlineBit);
+    clear_online_bit();
     state.online = false;
     g_streaming_applied = false;
     if (was_up) ESP_LOGI(kTag, "radio off");
@@ -176,7 +195,7 @@ TickType_t shell_step(ShellState& state, uint64_t now_value) {
 
   if (!g_driver.connected()) {
     state.online = false;
-    xEventGroupClearBits(g_events, kOnlineBit);
+    clear_online_bit();
     ESP_LOGI(kTag, "radio on (%s)", reasons);
     if (!g_driver.up(kLinkUpTimeoutMs) && !g_driver.connected()) {
       // Reconciled before any power-off: up() timed out, but the station
@@ -212,7 +231,7 @@ TickType_t shell_step(ShellState& state, uint64_t now_value) {
     }
   }
   state.online = true;
-  xEventGroupSetBits(g_events, kOnlineBit);
+  set_online_bit();
 
   if (d.streaming != g_streaming_applied && g_driver.set_streaming != nullptr) {
     g_driver.set_streaming(d.streaming);
@@ -327,10 +346,19 @@ bool wait_online(uint32_t timeout_ms) {
   if (g_events == nullptr) return false;
   // The online bit is the shell's belief; the driver's connected() fact is
   // the truth. A bit set for an address the station has since lost (the
-  // shell has not stepped since) must never answer true: clear the stale
-  // bit on sight and keep waiting - bounded by the one absolute deadline -
-  // for the shell to set it again from a live address.
+  // shell has not stepped since) must never answer true - but the bit may
+  // only be cleared while the shell has not republished it since: if the
+  // station dropped and recovered and the shell set a fresh bit between
+  // the wait returning and this clear, erasing it would answer false for
+  // a live link. The generation (shell-only writer, bumped under the same
+  // Lock) is the arbiter; the driver fact is sampled outside the Lock so
+  // no lock-order inversion arises. Bounded by the one absolute deadline.
   const Ms deadline = now_ms() + static_cast<Ms>(timeout_ms);
+  uint64_t seen_generation;
+  {
+    Lock lock;
+    seen_generation = g_online_generation;
+  }
   for (;;) {
     const Ms now = now_ms();
     const uint32_t remaining =
@@ -342,7 +370,13 @@ bool wait_online(uint32_t timeout_ms) {
         g_driver.connected != nullptr && g_driver.connected();
     if ((bits & kOnlineBit) != 0 && live) return true;
     if ((bits & kOnlineBit) != 0) {
-      xEventGroupClearBits(g_events, kOnlineBit);  // stale: no live address
+      Lock lock;
+      if (g_online_generation == seen_generation &&
+          (xEventGroupGetBits(g_events) & kOnlineBit) != 0) {
+        xEventGroupClearBits(g_events, kOnlineBit);  // stale, not republished
+        ++g_online_generation;
+      }
+      seen_generation = g_online_generation;
     }
     if (now_ms() >= deadline) return false;
   }

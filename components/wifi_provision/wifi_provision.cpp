@@ -10,6 +10,7 @@
 #include <freertos/event_groups.h>
 #include <freertos/semphr.h>
 
+#include <atomic>
 #include <cstdio>
 #include <optional>
 
@@ -56,6 +57,15 @@ bool connect_anchor_valid_ = false;
 // The deadline the timer is currently armed for (0 = not armed): repeated
 // applies in Connecting skip the stop/start when it already matches.
 uint64_t connect_timer_armed_deadline_ms_ = 0;
+// Attempt identity for the connect timer. Every arm, every address fact
+// (GOT_IP) and every apply outside Connecting mints a new token. The
+// timer callback snapshots the armed token when IDF dispatches it -
+// before it can take the handler lock - so a callback dispatched for an
+// attempt since superseded (KEY entered Setup, GOT_IP landed first)
+// carries a token that no longer matches and is ignored under the lock,
+// instead of clearing the fresh address or kicking a reconnect.
+std::atomic<uint64_t> connect_attempt_token_{0};
+std::atomic<uint64_t> connect_armed_token_{0};
 // The setup radio demand, registered in start() and taken/released with the
 // setup session (setup_session_ below): taken on entry for exactly the
 // session's remaining duration, released by clear_session_locked() on every
@@ -200,7 +210,12 @@ bool error_for_state() {
 // status text.
 void connect_timeout_cb(void*) {
   ESP_LOGW(kTag, "connect attempt timed out with no wifi event");
-  handle_wifi_disconnected(DisconnectReason::Timeout);
+  // Snapshot the armed attempt identity at dispatch, before the handler
+  // lock: events handled while this callback waits for the lock mint new
+  // tokens, and the mismatch is how the handler recognises this callback
+  // as belonging to a superseded attempt.
+  handle_wifi_disconnected(DisconnectReason::Timeout,
+                           connect_armed_token_.load());
 }
 
 void stop_expire_timer_locked() {
@@ -368,9 +383,13 @@ void apply_state_and_publish(EndAttempt& attempt, uint64_t now) {
                  esp_err_to_name(err));
       } else {
         connect_timer_armed_deadline_ms_ = connect_deadline_ms_;
+        connect_armed_token_.store(++connect_attempt_token_);
       }
     }
   } else {
+    // Leaving Connecting supersedes the armed attempt: any callback
+    // already dispatched for it is stale from here on.
+    ++connect_attempt_token_;
     esp_timer_stop(connect_timeout_timer_);
     connect_timer_armed_deadline_ms_ = 0;
     if (state == State::Connected || state == State::Offline) {
@@ -650,6 +669,10 @@ void toggle_setup() {
 void handle_wifi_connected() {
   lock();
   const uint64_t now = now_ms();
+  // An address fact ends the Connecting attempt's identity, in setup and
+  // out of it alike: a connect-timeout callback dispatched before this
+  // event must not act on the attempt it belonged to.
+  ++connect_attempt_token_;
   EndAttempt attempt;
   expire_due_session_locked(now, attempt);
   const auto old_state = state_machine_->state();
@@ -672,11 +695,13 @@ void handle_wifi_connected() {
   unlock();
 }
 
-void handle_wifi_disconnected(DisconnectReason reason) {
+void handle_wifi_disconnected(DisconnectReason reason,
+                              uint64_t timeout_token) {
   lock();
   const uint64_t now = now_ms();
   if (reason == DisconnectReason::Timeout &&
-      !(connect_anchor_valid_ && now >= connect_deadline_ms_)) {
+      (timeout_token != connect_attempt_token_.load() ||
+       !(connect_anchor_valid_ && now >= connect_deadline_ms_))) {
     // Stale connect-timeout callback: it was dispatched for an attempt
     // that has since completed (GOT_IP first - anchor cleared), been
     // counted already (new anchor in the future), or been superseded.

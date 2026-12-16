@@ -1052,6 +1052,11 @@ extern "C" EventBits_t xEventGroupClearBits(EventGroupHandle_t group, EventBits_
   return impl->bits;
 }
 
+extern "C" EventBits_t xEventGroupGetBits(EventGroupHandle_t group) {
+  auto* impl = reinterpret_cast<FakeEventGroupImpl*>(group);
+  return impl->bits;
+}
+
 extern "C" EventBits_t xEventGroupWaitBits(EventGroupHandle_t group,
                                            EventBits_t bits_to_wait,
                                            BaseType_t clear_on_exit,
