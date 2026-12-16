@@ -425,7 +425,10 @@ void apply_state_and_publish(EndAttempt& attempt, uint64_t now) {
         setup_session_.enter(now, kSetupDemandMs);
         arm_expire_timer_locked(now);
         if (setup_hold_ >= 0) {
-          connectivity::hold_for(setup_hold_, kSetupDemandMs);
+          // Mirror the session's absolute deadline itself, never a
+          // re-read now + TTL: one deadline, one expiry, everywhere.
+          connectivity::hold_until(setup_hold_,
+                                   setup_session_.deadline_ms());
         }
         // With saved credentials the station connects in the background
         // (APSTA): the board stays the AP the phone joined, and also
@@ -672,6 +675,18 @@ void handle_wifi_connected() {
 void handle_wifi_disconnected(DisconnectReason reason) {
   lock();
   const uint64_t now = now_ms();
+  if (reason == DisconnectReason::Timeout &&
+      !(connect_anchor_valid_ && now >= connect_deadline_ms_)) {
+    // Stale connect-timeout callback: it was dispatched for an attempt
+    // that has since completed (GOT_IP first - anchor cleared), been
+    // counted already (new anchor in the future), or been superseded.
+    // Acting on it would clear a valid address and regress Connected.
+    // The guard runs under the same lock as the handler, so no event
+    // can slip between the check and the handling. Genuine disconnect
+    // events never carry Timeout; only this callback synthesizes it.
+    unlock();
+    return;
+  }
   EndAttempt attempt;
   expire_due_session_locked(now, attempt);
   const auto old_state = state_machine_->state();
@@ -957,22 +972,8 @@ void link_down() {
   // The recorded attempt makes timer-first and down-first identical: one
   // SDK switch attempt per event, outcome reused below, never retried
   // again inside this same call.
-  const bool expired = expire_due_session_locked(now, attempt);
+  expire_due_session_locked(now, attempt);
   const State before = state_machine_->state();
-
-  if (before == State::SetupAp &&
-      setup_session_.phase() == wifi_config::SetupSession::Phase::Failed &&
-      !ap_started_) {
-    // Policy radio-off while the failed-start page is showing: the radio
-    // goes off, the page and its KEY-retry state stay. No state
-    // transition - apply republishes the same terminal page. The address
-    // is forgotten only when the radio actually stopped; a refused stop
-    // leaves the actual interface (and its address fact) untouched.
-    if (wifi_manager_radio_off() == ESP_OK) sta_has_ip_ = false;
-    apply_state_and_publish(attempt, now);
-    unlock();
-    return;
-  }
 
   if (before == State::SetupAp && setup_session_.active()) {
     // Live and not due (settlement above just ran): the shell abandoning
@@ -1010,11 +1011,31 @@ void link_down() {
       ap_started_ = false;
       clear_session_locked();
     }
-  } else if (expired &&
-             connectivity::any_other_hold_active(setup_hold_)) {
-    // Another demand keeps the radio: the STA lifecycle continues under
-    // it (shell link_up from Connecting/Offline). Switching the radio
-    // off here would tear down work that is not this session's.
+  }
+
+  // Latest-facts reconciliation before any actual power-off: this down()
+  // may have been scheduled before a setup expiry or a GOT_IP landed,
+  // and another demand may have been taken since the shell decided.
+  // Re-read the live demand now - if any other hold is in force, the
+  // radio (and a station address it holds) is not this session's to
+  // switch off, whatever this call was originally scheduled for. The
+  // shell owns the STA lifecycle under that demand from here; publish
+  // the actual state and leave the radio exactly as it is.
+  if (connectivity::any_other_hold_active(setup_hold_)) {
+    apply_state_and_publish(attempt, now);
+    unlock();
+    return;
+  }
+
+  if (before == State::SetupAp &&
+      setup_session_.phase() == wifi_config::SetupSession::Phase::Failed &&
+      !ap_started_) {
+    // Policy radio-off while the failed-start page is showing: the radio
+    // goes off, the page and its KEY-retry state stay. No state
+    // transition - apply republishes the same terminal page. The address
+    // is forgotten only when the radio actually stopped; a refused stop
+    // leaves the actual interface (and its address fact) untouched.
+    if (wifi_manager_radio_off() == ESP_OK) sta_has_ip_ = false;
     apply_state_and_publish(attempt, now);
     unlock();
     return;
@@ -1060,7 +1081,7 @@ void renew_setup_demand() {
   if (setup_session_.renew(now, kSetupDemandMs)) {
     arm_expire_timer_locked(now);
     if (setup_hold_ >= 0) {
-      connectivity::hold_for(setup_hold_, kSetupDemandMs);
+      connectivity::hold_until(setup_hold_, setup_session_.deadline_ms());
     }
   }
   unlock();

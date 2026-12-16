@@ -609,6 +609,75 @@ HOST_TEST(stop_refusal_generic_down_keeps_connected_state) {
   EXPECT_TRUE(!g_last_snapshot.setup.connected);
 }
 
+// Round 3 case 1 (down executes after expiry + GOT_IP): a down() scheduled
+// at bring-up timeout lands after the setup expiry settled and the station
+// got its address, with another hold still in force. Power-off must
+// reconcile with the latest demand/address facts at execution time.
+HOST_TEST(scheduled_down_reconciles_after_expiry_and_got_ip) {
+  begin_case(true);
+  wifi_provision::toggle_setup();
+  const connectivity::HoldId other =
+      connectivity::add_hold("operator", connectivity::Need::Online);
+  connectivity::hold(other);
+  fake::advance_clock_ms(kSetupMs + 1);  // expiry due, timer delayed
+  fake::emit_sta_connected();
+  fake::emit_got_ip();  // settlement + promotion: AP down, station online
+  EXPECT_TRUE(g_last_snapshot.setup.connected);
+  EXPECT_TRUE(!fake::ap_up());
+  wifi_provision::link_driver().down();  // the scheduled down lands now
+  EXPECT_TRUE(fake::wifi_started());     // radio kept for the other demand
+  EXPECT_TRUE(g_last_snapshot.setup.connected);
+  EXPECT_TRUE(fake::hold_active_at(other, kSetupMs + 1));
+}
+
+// Round 3 case 1 (timer settled first): expiry already landed via the
+// timer; a following down() still must not switch off the other demand.
+HOST_TEST(down_after_timer_expiry_keeps_other_hold_radio) {
+  begin_case(true);
+  wifi_provision::toggle_setup();
+  const connectivity::HoldId other =
+      connectivity::add_hold("operator", connectivity::Need::Online);
+  connectivity::hold(other);
+  fake::advance_ms(kSetupMs);  // timer expiry settles, other hold keeps radio
+  EXPECT_TRUE(fake::wifi_started());
+  EXPECT_TRUE(!fake::ap_up());
+  wifi_provision::link_driver().down();
+  EXPECT_TRUE(fake::wifi_started());
+  EXPECT_TRUE(fake::hold_active_at(other, kSetupMs));
+}
+
+// Round 3 case 2: the setup mirror hold expires at the session's single
+// absolute deadline - never at sample-time + relative TTL recomputed by
+// a second clock read (299999 activity, reads crossing the boundary,
+// timer arm refused).
+HOST_TEST(setup_hold_expires_at_absolute_session_deadline) {
+  begin_case(false);  // deadline 300000
+  fake::set_now_us(299999000);
+  fake::set_time_step_per_read_us(2000);
+  fake::set_timer_start_fails(true);
+  wifi_provision::renew_setup_demand();  // accepted at sample 299999
+  fake::set_time_step_per_read_us(0);
+  fake::set_timer_start_fails(false);
+  EXPECT_TRUE(setup_hold_active(599998));
+  EXPECT_TRUE(!setup_hold_active(599999));  // the absolute deadline itself
+}
+
+// Round 3 case 3: the 15 s connect-timeout callback was already
+// dispatched when GOT_IP landed first. The stale callback must not clear
+// the valid address or regress Connected to Connecting.
+HOST_TEST(stale_connect_timeout_after_got_ip_is_ignored) {
+  begin_case(true);  // Connecting, attempt deadline 15000
+  fake::advance_clock_ms(15000);  // deadline reached, callback dispatched
+  fake::emit_sta_connected();
+  fake::emit_got_ip();  // GOT_IP handled first -> Connected
+  EXPECT_TRUE(g_last_snapshot.setup.connected);
+  const int kicks = fake::wifi_connect_count();
+  fake::fire_timer_by_name("wifi_connect_timeout");  // stale callback lands
+  EXPECT_TRUE(g_last_snapshot.setup.connected);
+  EXPECT_TRUE(!g_last_snapshot.setup.error);
+  EXPECT_EQ(fake::wifi_connect_count(), kicks);
+}
+
 // Round 2 case 7b companion: set_config(AP) fails AND the rollback switch
 // is refused - the AP-mode interface really is up, so the Failed page
 // publishes active with no QR; KEY first stops it, then retries the start.

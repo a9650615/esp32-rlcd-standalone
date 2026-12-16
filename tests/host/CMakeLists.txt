@@ -166,6 +166,30 @@ target_include_directories(test_provision PRIVATE
 )
 add_test(NAME provision COMMAND test_provision)
 
+# Connectivity shell harness: steps the real connectivity_task iteration
+# (shell_step) against a scripted fake LinkDriver. Links the real
+# connectivity.cpp, so stub_esp.cpp's connectivity stubs are compiled out
+# for this target only (HOST_NO_STUB_CONNECTIVITY).
+add_executable(test_connectivity_shell
+    test_main.cpp
+    test_connectivity_shell.cpp
+    stub_esp.cpp
+    ../../components/connectivity/connectivity.cpp
+    ../../components/connectivity/link_policy.cpp
+)
+target_compile_definitions(test_connectivity_shell PRIVATE
+    HOST_NO_STUB_CONNECTIVITY
+    HOST_TEST_LIBRARY_ONLY
+)
+target_include_directories(test_connectivity_shell PRIVATE
+    stubs
+    ../../components/connectivity
+    ../../components/connectivity/include
+    ../../components/wifi_config/include
+    ${CJSON_DIR}
+)
+add_test(NAME connectivity_shell COMMAND test_connectivity_shell)
+
 add_executable(test_ota_engine
     test_ota_engine.cpp
     stub_esp.cpp

@@ -1,5 +1,7 @@
 #include "connectivity.hpp"
 
+#include "internal.hpp"
+
 #include <cstddef>
 #include <cstdio>
 
@@ -146,89 +148,95 @@ void run_batch(Ms now) {
   }
 }
 
-void connectivity_task(void*) {
-  bool online = false;
-  for (;;) {
-    const Ms now = now_ms();
-    Policy::Decision d;
-    char reasons[96];
+}  // namespace
+
+TickType_t shell_step(ShellState& state, uint64_t now_value) {
+  const Ms now = now_value;
+  Policy::Decision d;
+  char reasons[96];
+  {
+    Lock lock;
+    d = g_policy.decide(now);
+    describe_reasons(now, reasons, sizeof(reasons));
+  }
+
+  if (!d.link_up) {
+    // Always asked, whatever this task believes: down() is idempotent, and a
+    // link that was left half-up by a failed attempt has to be put away too.
+    // (The driver reconciles latest demand/address facts inside down()
+    // itself, so a demand that landed after this decide is not switched off.)
+    const bool was_up = state.online || g_driver.connected();
+    g_driver.down();
+    xEventGroupClearBits(g_events, kOnlineBit);
+    state.online = false;
+    g_streaming_applied = false;
+    if (was_up) ESP_LOGI(kTag, "radio off");
+    return wait_ticks(d.wake_ms, now);
+  }
+
+  if (!g_driver.connected()) {
+    state.online = false;
+    xEventGroupClearBits(g_events, kOnlineBit);
+    ESP_LOGI(kTag, "radio on (%s)", reasons);
+    if (!g_driver.up(kLinkUpTimeoutMs) && !g_driver.connected()) {
+      // Reconciled before any power-off: up() timed out, but the station
+      // may have connected across that boundary in the meantime (a GOT_IP
+      // landing just after the wait gave up). The latest driver fact
+      // wins over the stale timeout result - no down(), no backoff.
+      const Ms failed_at = now_ms();
+      {
+        Lock lock;
+        g_policy.link_failed(failed_at);
+      }
+      // A batch due when the link would not come up has nothing to run; try
+      // again after the backoff. Holds are retried after a short pause —
+      // but never past the next policy wake: a fixed pause slept through
+      // a hold lapse and made a setup expiry ~30 s late.
+      ESP_LOGW(kTag, "link did not come up; backing off");
+      g_driver.down();
+      const Ms pause_ms =
+          retry_pause_ms(d, failed_at, d.batch_due ? 1000 : 30'000);
+      return pdMS_TO_TICKS(static_cast<uint32_t>(pause_ms)) + 1;
+    }
     {
       Lock lock;
-      d = g_policy.decide(now);
-      describe_reasons(now, reasons, sizeof(reasons));
+      g_policy.link_ok();
     }
-
-    if (!d.link_up) {
-      // Always asked, whatever this task believes: down() is idempotent, and a
-      // link that was left half-up by a failed attempt has to be put away too.
-      const bool was_up = online || g_driver.connected();
-      g_driver.down();
-      xEventGroupClearBits(g_events, kOnlineBit);
-      online = false;
-      g_streaming_applied = false;
-      if (was_up) ESP_LOGI(kTag, "radio off");
-      ulTaskNotifyTake(pdTRUE, wait_ticks(d.wake_ms, now));
-      continue;
-    }
-
     if (!g_driver.connected()) {
-      online = false;
-      xEventGroupClearBits(g_events, kOnlineBit);
-      ESP_LOGI(kTag, "radio on (%s)", reasons);
-      if (!g_driver.up(kLinkUpTimeoutMs)) {
-        const Ms failed_at = now_ms();
-        {
-          Lock lock;
-          g_policy.link_failed(failed_at);
-        }
-        // A batch due when the link would not come up has nothing to run; try
-        // again after the backoff. Holds are retried after a short pause —
-        // but never past the next policy wake: a fixed pause slept through
-        // a hold lapse and made a setup expiry ~30 s late.
-        ESP_LOGW(kTag, "link did not come up; backing off");
-        g_driver.down();
-        const Ms pause_ms =
-            retry_pause_ms(d, failed_at, d.batch_due ? 1000 : 30'000);
-        ulTaskNotifyTake(pdTRUE,
-                         pdMS_TO_TICKS(static_cast<uint32_t>(pause_ms)) + 1);
-        continue;
-      }
-      {
-        Lock lock;
-        g_policy.link_ok();
-      }
-      if (!g_driver.connected()) {
-        // The demanded mode is serving but the station holds no address
-        // (AP-only setup): up() cleared the failure accounting, yet
-        // "online" for wait_online callers and source batches means
-        // station-reachable. Stay off the online bit and off batches
-        // until a policy wake (hold lapse/renewal) re-decides.
-        ulTaskNotifyTake(pdTRUE, wait_ticks(d.wake_ms, now_ms()));
-        continue;
-      }
+      // The demanded mode is serving but the station holds no address
+      // (AP-only setup): up() cleared the failure accounting, yet
+      // "online" for wait_online callers and source batches means
+      // station-reachable. Stay off the online bit and off batches
+      // until a policy wake (hold lapse/renewal) re-decides.
+      return wait_ticks(d.wake_ms, now);
     }
-    online = true;
-    xEventGroupSetBits(g_events, kOnlineBit);
-
-    if (d.streaming != g_streaming_applied && g_driver.set_streaming != nullptr) {
-      g_driver.set_streaming(d.streaming);
-      g_streaming_applied = d.streaming;
-      ESP_LOGI(kTag, "modem sleep %s", d.streaming ? "off (streaming)" : "on");
-    }
-
-    if (d.batch_due) {
-      run_batch(now);
-      {
-        Lock lock;
-        g_policy.hold(g_linger_hold, now_ms() + kLingerMs);
-      }
-      continue;
-    }
-    ulTaskNotifyTake(pdTRUE, wait_ticks(d.wake_ms, now));
   }
+  state.online = true;
+  xEventGroupSetBits(g_events, kOnlineBit);
+
+  if (d.streaming != g_streaming_applied && g_driver.set_streaming != nullptr) {
+    g_driver.set_streaming(d.streaming);
+    g_streaming_applied = d.streaming;
+    ESP_LOGI(kTag, "modem sleep %s", d.streaming ? "off (streaming)" : "on");
+  }
+
+  if (d.batch_due) {
+    run_batch(now);
+    {
+      Lock lock;
+      g_policy.hold(g_linger_hold, now_ms() + kLingerMs);
+    }
+    return 0;  // re-decide immediately after a batch, as before
+  }
+  return wait_ticks(d.wake_ms, now);
 }
 
-}  // namespace
+void connectivity_task(void*) {
+  ShellState state;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, shell_step(state, now_ms()));
+  }
+}
 
 int add_source(const char* name, SourceFn fn) {
   Lock lock;
@@ -289,6 +297,14 @@ void hold_for(HoldId id, uint32_t ms) {
   wake_task();
 }
 
+void hold_until(HoldId id, uint64_t until_ms) {
+  {
+    Lock lock;
+    g_policy.hold(id, until_ms);
+  }
+  wake_task();
+}
+
 void release(HoldId id) {
   {
     Lock lock;
@@ -309,9 +325,27 @@ bool any_other_hold_active(HoldId except) {
 
 bool wait_online(uint32_t timeout_ms) {
   if (g_events == nullptr) return false;
-  return (xEventGroupWaitBits(g_events, kOnlineBit, pdFALSE, pdTRUE,
-                              pdMS_TO_TICKS(timeout_ms)) &
-          kOnlineBit) != 0;
+  // The online bit is the shell's belief; the driver's connected() fact is
+  // the truth. A bit set for an address the station has since lost (the
+  // shell has not stepped since) must never answer true: clear the stale
+  // bit on sight and keep waiting - bounded by the one absolute deadline -
+  // for the shell to set it again from a live address.
+  const Ms deadline = now_ms() + static_cast<Ms>(timeout_ms);
+  for (;;) {
+    const Ms now = now_ms();
+    const uint32_t remaining =
+        now < deadline ? static_cast<uint32_t>(deadline - now) : 0;
+    const EventBits_t bits =
+        xEventGroupWaitBits(g_events, kOnlineBit, pdFALSE, pdTRUE,
+                            pdMS_TO_TICKS(remaining));
+    const bool live =
+        g_driver.connected != nullptr && g_driver.connected();
+    if ((bits & kOnlineBit) != 0 && live) return true;
+    if ((bits & kOnlineBit) != 0) {
+      xEventGroupClearBits(g_events, kOnlineBit);  // stale: no live address
+    }
+    if (now_ms() >= deadline) return false;
+  }
 }
 
 }  // namespace connectivity

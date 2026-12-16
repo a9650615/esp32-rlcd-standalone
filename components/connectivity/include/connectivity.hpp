@@ -79,6 +79,11 @@ esp_err_t start(const LinkDriver& driver);
 // said, so that a missed release costs a lapse and not a dead battery.
 void hold(HoldId id);
 void hold_for(HoldId id, uint32_t ms);
+// Holds until an absolute monotonic deadline (the caller's own, already
+// sampled): the expiry is stored as given, never recomputed as
+// now + TTL, so one deadline has exactly one expiry everywhere it is
+// mirrored. Policy semantics still apply: renewing never shortens.
+void hold_until(HoldId id, uint64_t until_ms);
 void release(HoldId id);
 // Whether a hold is currently in force (taken and not yet lapsed/released).
 bool hold_active(HoldId id);

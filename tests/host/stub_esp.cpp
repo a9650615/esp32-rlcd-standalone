@@ -856,6 +856,10 @@ extern "C" SemaphoreHandle_t xSemaphoreCreateMutex(void) {
   return handle;
 }
 
+extern "C" SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t*) {
+  return xSemaphoreCreateMutex();
+}
+
 extern "C" SemaphoreHandle_t xSemaphoreCreateBinary(void) {
   auto* sem = new FakeSemaphore{false, true, -1, 0};
   SemaphoreHandle_t handle = reinterpret_cast<SemaphoreHandle_t>(sem);
@@ -996,6 +1000,28 @@ extern "C" void vTaskDelay(TickType_t ticks) {
   log_event("task_delay");
 }
 
+// Single-step fakes: a notify wait lets the requested ticks pass on the
+// fake clock and returns nothing-notified; a give is recorded, no-op.
+extern "C" uint32_t ulTaskNotifyTakeImpl(TaskHandle_t, BaseType_t,
+                                         TickType_t ticks_to_wait) {
+  if (ticks_to_wait < 0x40000000U) {
+    g_now_us += static_cast<int64_t>(ticks_to_wait) * 1000;
+  }
+  log_event("task_notify_take");
+  return 0;
+}
+
+extern "C" BaseType_t xTaskNotifyGive(TaskHandle_t) {
+  log_event("task_notify_give");
+  return pdPASS;
+}
+
+extern "C" void vTaskDeleteWithCaps(TaskHandle_t handle) {
+  if (handle == nullptr && g_task_exit_armed) {
+    siglongjmp(g_task_exit_jump, 1);
+  }
+}
+
 // ------------------------------------------------------------ event groups
 namespace {
 struct FakeEventGroupImpl {
@@ -1031,13 +1057,18 @@ extern "C" EventBits_t xEventGroupWaitBits(EventGroupHandle_t group,
                                            BaseType_t clear_on_exit,
                                            BaseType_t wait_for_all,
                                            TickType_t ticks_to_wait) {
-  (void)ticks_to_wait;  // waits never block on the fake clock
   auto* impl = reinterpret_cast<FakeEventGroupImpl*>(group);
   const EventBits_t before = impl->bits;
   const bool satisfied = wait_for_all
                              ? ((before & bits_to_wait) == bits_to_wait)
                              : ((before & bits_to_wait) != 0);
   if (satisfied && clear_on_exit) impl->bits &= ~bits_to_wait;
+  if (!satisfied && ticks_to_wait < 0x40000000U) {
+    // An unsatisfied wait blocks for the full slice on device: let that
+    // time pass on the fake clock (timers still fire only via advance_ms,
+    // as before - tests drive interleavings explicitly).
+    g_now_us += static_cast<int64_t>(ticks_to_wait) * 1000;
+  }
   return before;
 }
 
@@ -1274,6 +1305,10 @@ bool hold_active_at(int hold_id, uint64_t now_ms) {
 }  // namespace fake
 
 // ------------------------------------------------------------ connectivity
+// The provision/OTA harnesses stub the connectivity API over the real
+// Policy; the shell harness links the real connectivity.cpp instead and
+// defines HOST_NO_STUB_CONNECTIVITY to drop these definitions.
+#ifndef HOST_NO_STUB_CONNECTIVITY
 namespace connectivity {
 namespace {
 Ms stub_now_ms() { return static_cast<Ms>(g_now_us / 1000); }
@@ -1294,6 +1329,11 @@ esp_err_t start(const LinkDriver&) { return ESP_OK; }
 
 void hold_for(HoldId id, uint32_t ms) {
   g_stub_policy.hold(id, stub_now_ms() + ms);
+  log_event("link_hold");
+}
+
+void hold_until(HoldId id, uint64_t until_ms) {
+  g_stub_policy.hold(id, until_ms);
   log_event("link_hold");
 }
 
@@ -1324,3 +1364,4 @@ bool wait_online(uint32_t timeout_ms) {
 }
 
 }  // namespace connectivity
+#endif  // HOST_NO_STUB_CONNECTIVITY
