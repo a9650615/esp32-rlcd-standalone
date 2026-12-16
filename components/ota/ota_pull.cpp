@@ -1,13 +1,14 @@
 #include "ota_pull.hpp"
 #include "connectivity.hpp"
 
+#include <esp_app_desc.h>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <mbedtls/sha256.h>
 
@@ -15,6 +16,7 @@
 
 #include "ota_release_trust.hpp"
 #include "ota_session.hpp"
+#include "ota_version.hpp"
 
 namespace ota {
 namespace {
@@ -32,48 +34,96 @@ void report_failure(const char* reason) {
   publish_progress(data);
 }
 
-// Opens the URL, following redirects, and leaves the client positioned to read
-// the body. Returns the final status code, or a negative value if the request
-// could not be made at all.
+// Redirect capture, filled by the HTTP_EVENT_ON_HEADER handler below.
+// Reset before every hop; a redirect response must contribute exactly
+// one Location or the hop is refused.
+struct RedirectCapture {
+  std::string location;
+  int location_count = 0;
+};
+
+bool header_key_is(const char* key, const char* wanted) {
+  // ASCII case-insensitive equality, spelled out rather than relying on
+  // strcasecmp's header availability: header names are case-insensitive
+  // by RFC and a host may send "location".
+  while (*key != '\0' && *wanted != '\0') {
+    char a = *key;
+    char b = *wanted;
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+    if (a != b) return false;
+    ++key;
+    ++wanted;
+  }
+  return *key == '\0' && *wanted == '\0';
+}
+
+esp_err_t on_http_event(esp_http_client_event_t* event) {
+  if (event->event_id != HTTP_EVENT_ON_HEADER || event->header_key == nullptr ||
+      event->header_value == nullptr) {
+    return ESP_OK;
+  }
+  if (!header_key_is(event->header_key, "Location")) return ESP_OK;
+  auto* capture = static_cast<RedirectCapture*>(event->user_data);
+  if (capture == nullptr) return ESP_OK;
+  capture->location_count += 1;
+  if (capture->location_count == 1) {
+    // header_value is the complete value of this header line as the
+    // client reassembled it; copying it wholesale is what "unique and
+    // complete" means here. A second Location bumps the count and the
+    // hop is refused below, first value or not.
+    capture->location = event->header_value;
+  }
+  return ESP_OK;
+}
+
+// Opens the URL, following redirects by hand, and leaves the client
+// positioned to read the body. Returns the final status code, -1 when
+// the request could not be made, or -2 when a redirect was refused by
+// validation (the caller maps -2 distinctly so the panel can say so).
 //
-// esp_http_client only follows redirects inside esp_http_client_perform(); the
-// open/fetch_headers/read path this file needs in order to stream into flash
-// never reaches that code, so a 302 arrives as the response. Every GitHub
-// release download is a 302 to release-assets.githubusercontent.com, so
-// without this the one case the feature exists for is the one that fails -
-// reported, confusingly, as "the host returned an error".
+// esp_http_client only follows redirects inside esp_http_client_perform();
+// the open/fetch_headers/read path this file needs in order to stream
+// into flash never reaches that code, so a 302 arrives as the response.
+// Every GitHub release download is a 302 to
+// release-assets.githubusercontent.com, so without manual following the
+// one case the feature exists for is the one that fails.
 //
-// esp_http_client_set_redirection is IDF's own function for this, the same one
-// perform() calls, so the URL rewriting is not reimplemented here.
+// The Location is taken from the response-header event, not from a
+// request-header getter: esp_http_client_get_header() reads headers this
+// client sent, so on a redirect response it finds nothing and a healthy
+// GitHub CDN hop looks like an attack. Each hop's Location is validated
+// (present exactly once, https, and - for a verified pull - a GitHub
+// host) before esp_http_client_set_url() aims the client at the next
+// hop; at most kMaxRedirects hops are followed.
 int open_following_redirects(esp_http_client_handle_t client,
-                             bool restrict_to_github) {
+                             bool restrict_to_github,
+                             RedirectCapture& capture) {
   constexpr int kMaxRedirects = 5;
   for (int attempt = 0; attempt <= kMaxRedirects; ++attempt) {
+    capture = RedirectCapture{};
     if (esp_http_client_open(client, 0) != ESP_OK) return -1;
     esp_http_client_fetch_headers(client);
     const int status = esp_http_client_get_status_code(client);
     const bool redirect = status == 301 || status == 302 || status == 303 ||
                           status == 307 || status == 308;
     if (!redirect) return status;
-    if (restrict_to_github) {
-      // A verified pull only ever follows GitHub's own asset redirect
-      // (github.com -> release-assets.githubusercontent.com). Anything
-      // else means the download left the publisher's infrastructure, and
-      // its checksum would then be verified against bytes from a host
-      // the release never named. -2 marks this refusal distinctly from a
-      // transport failure so the log can say which gate fired.
-      char* location = nullptr;
-      const esp_err_t header_err =
-          esp_http_client_get_header(client, "Location", &location);
-      if (header_err != ESP_OK || location == nullptr ||
-          !is_trusted_redirect_target(location)) {
-        ESP_LOGE(kTag, "refusing redirect to an untrusted target");
-        return -2;
-      }
+    const bool location_ok =
+        capture.location_count == 1 && !capture.location.empty() &&
+        capture.location.rfind("https://", 0) == 0 &&
+        (!restrict_to_github ||
+         is_trusted_redirect_target(capture.location));
+    if (!location_ok) {
+      ESP_LOGE(kTag,
+               "refusing redirect (count=%d): target not validated",
+               capture.location_count);
+      return -2;
     }
-    if (esp_http_client_set_redirection(client) != ESP_OK) return status;
-    // The body of the redirect response has to be drained before the socket
-    // can carry the next request.
+    if (esp_http_client_set_url(client, capture.location.c_str()) != ESP_OK) {
+      return status;
+    }
+    // The body of the redirect response has to be drained before the
+    // socket can carry the next request.
     esp_http_client_close(client);
     ESP_LOGI(kTag, "following HTTP %d redirect", status);
   }
@@ -84,23 +134,52 @@ int open_following_redirects(esp_http_client_handle_t client,
 }  // namespace
 
 PullResult pull_from_url(const std::string& url) {
-  return pull_from_url(url, "", 0);
+  return pull_from_url(url, "", 0, "");
 }
 
 PullResult pull_from_url(const std::string& url,
                          const std::string& expected_sha256_hex,
-                         uint64_t expected_size) {
-  // Empty expectation is the manual form's marker (see the delegating
+                         uint64_t expected_size,
+                         const std::string& expected_tag) {
+  // Empty expectations are the manual form's marker (see the delegating
   // overload above); any expectation at all turns every gate below on.
-  const bool verified_pull = !expected_sha256_hex.empty() || expected_size != 0;
+  const bool verified_pull = !expected_sha256_hex.empty() || expected_size != 0 ||
+                             !expected_tag.empty();
+  std::string expected_descriptor_version;
   if (verified_pull) {
     // Refuse before any network traffic: a verified pull without a usable
-    // published checksum and size has nothing to verify against, and
-    // silently degrading to the manual form would arm a slot on the
-    // strength of headers alone.
-    if (!valid_sha256_hex(expected_sha256_hex) || expected_size == 0) {
-      ESP_LOGE(kTag, "refusing verified pull without a valid checksum/size");
+    // published checksum, size, and strict tag has nothing to verify
+    // against, and silently degrading to the manual form would arm a
+    // slot on the strength of headers alone.
+    expected_descriptor_version = strict_tag_version(expected_tag);
+    if (!valid_sha256_hex(expected_sha256_hex) ||
+        !size_fits_slot(expected_size, UINT64_MAX) ||
+        expected_descriptor_version.empty()) {
+      ESP_LOGE(kTag,
+               "refusing verified pull without a valid checksum/size/tag");
       report_failure("Release was not verified; refused");
+      return PullResult::ChecksumMismatch;
+    }
+    // Bound to this device before connecting: strictly newer than what
+    // is running (no downgrade through a stale offer), and the published
+    // size must fit the slot this update would actually land in.
+    const esp_app_desc_t* running_desc = esp_app_get_description();
+    const std::string running =
+        running_desc != nullptr ? running_desc->version : "";
+    const esp_partition_t* next_slot =
+        esp_ota_get_next_update_partition(nullptr);
+    const uint64_t slot_size =
+        next_slot != nullptr ? static_cast<uint64_t>(next_slot->size) : 0;
+    if (!is_newer(expected_tag, running) ||
+        !size_fits_slot(expected_size, slot_size)) {
+      ESP_LOGE(kTag,
+               "refusing verified pull: tag=%s running=%s newer=%d "
+               "size=%llu slot=%llu",
+               expected_tag.c_str(), running.c_str(),
+               is_newer(expected_tag, running) ? 1 : 0,
+               static_cast<unsigned long long>(expected_size),
+               static_cast<unsigned long long>(slot_size));
+      report_failure("Release is not newer or does not fit; refused");
       return PullResult::ChecksumMismatch;
     }
     if (!is_trusted_redirect_target(url)) {
@@ -119,10 +198,13 @@ PullResult pull_from_url(const std::string& url,
     return PullResult::InsecureUrl;
   }
 
+  RedirectCapture capture;
   esp_http_client_config_t config = {};
   config.url = url.c_str();
   config.timeout_ms = kTimeoutMs;
   config.crt_bundle_attach = esp_crt_bundle_attach;
+  config.event_handler = on_http_event;
+  config.user_data = &capture;
   // Release builds of a firmware host commonly redirect to a CDN or to a
   // versioned object; without this the body would be the redirect page and
   // the validator would (correctly, but confusingly) call it not-firmware.
@@ -142,7 +224,7 @@ PullResult pull_from_url(const std::string& url,
     }
   } closer{client};
 
-  const int status = open_following_redirects(client, verified_pull);
+  const int status = open_following_redirects(client, verified_pull, capture);
   if (status == -2) {
     report_failure("Firmware redirect was not trusted");
     return PullResult::ChecksumMismatch;
@@ -183,12 +265,43 @@ PullResult pull_from_url(const std::string& url,
            total > 0 ? "size known" : "size unknown (chunked)");
 
   Session session(total);
+  if (verified_pull) {
+    // Pre-erase identity gate: the descriptor version inside the bytes
+    // must be the offered release's strict version. Set before the first
+    // byte is fed, judged inside Session before any erase.
+    session.expect_descriptor_version(expected_descriptor_version);
+  }
   auto buffer = std::make_unique<uint8_t[]>(kChunkBytes);
   // Streaming SHA-256 over exactly the bytes that arrive, fed in the same
   // loop that writes them. The context lives on this task's stack (the
-  // pull task has 16 KiB of internal RAM) and costs no heap.
-  mbedtls_sha256_context sha;
-  if (verified_pull) mbedtls_sha256_init(&sha);
+  // pull task has 16 KiB of internal RAM) and costs no heap. The guard
+  // frees it on every exit path - there are several returns below and
+  // each one used to be a chance to leak or, worse, to skip starts().
+  struct ShaGuard {
+    mbedtls_sha256_context ctx;
+    bool live = false;
+    ~ShaGuard() {
+      if (live) mbedtls_sha256_free(&ctx);
+    }
+  } sha;
+  if (verified_pull) {
+    mbedtls_sha256_init(&sha.ctx);
+    sha.live = true;
+    // starts() is not optional on this target: init alone leaves the
+    // context's mode at whatever the hardware accelerator defaults to,
+    // and only starts(ctx, 0) selects SHA-256 proper. Every return is
+    // checked - a failed step means the digest cannot be trusted, and
+    // an untrusted digest must fail the pull, not pass unverified.
+    if (mbedtls_sha256_starts(&sha.ctx, 0) != 0) {
+      ESP_LOGE(kTag, "SHA-256 start failed; refusing verified pull");
+      report_failure("Firmware verification unavailable; refused");
+      return PullResult::ChecksumMismatch;
+    }
+  }
+  // Bytes off the wire, counted here and nowhere else. Session's written
+  // count lags during the prefix hold-back and counts flash acceptance,
+  // not arrival; the size gate belongs on arrival.
+  uint64_t received = 0;
   for (;;) {
     const int read = esp_http_client_read(
         client, reinterpret_cast<char*>(buffer.get()), kChunkBytes);
@@ -211,19 +324,22 @@ PullResult pull_from_url(const std::string& url,
       }
       break;
     }
+    received += static_cast<uint64_t>(read);
     if (verified_pull) {
-      mbedtls_sha256_update(&sha, buffer.get(),
-                            static_cast<size_t>(read));
-      if (static_cast<uint64_t>(session.written()) +
-              static_cast<uint64_t>(read) >
-          expected_size) {
+      if (mbedtls_sha256_update(&sha.ctx, buffer.get(),
+                                static_cast<size_t>(read)) != 0) {
+        ESP_LOGE(kTag, "SHA-256 update failed after %llu bytes",
+                 static_cast<unsigned long long>(received));
+        report_failure("Firmware verification failed; refused");
+        return PullResult::ChecksumMismatch;
+      }
+      if (received > expected_size) {
         // More bytes than the release published: stop before writing past
         // the described image. (esp_ota_write would refuse at the slot
         // boundary eventually, but "eventually" is after a full wrong
         // download.)
         ESP_LOGE(kTag, "firmware larger than release size %llu",
                  static_cast<unsigned long long>(expected_size));
-        mbedtls_sha256_free(&sha);
         report_failure("Firmware size mismatch; nothing installed");
         return PullResult::ChecksumMismatch;
       }
@@ -231,6 +347,17 @@ PullResult pull_from_url(const std::string& url,
     const esp_err_t written =
         session.write(buffer.get(), static_cast<std::size_t>(read));
     if (written == ESP_ERR_INVALID_VERSION) {
+      if (session.verdict() == ImageVerdict::Ok) {
+        // Valid ESP32-S3 application, wrong release identity: the one
+        // rejection that is not about the file's shape.
+        ESP_LOGE(kTag,
+                 "downloaded image version %s is not the offered "
+                 "release %s",
+                 session.image().version.c_str(),
+                 expected_descriptor_version.c_str());
+        report_failure("Firmware is not the offered release");
+        return PullResult::ImageRejected;
+      }
       ESP_LOGE(kTag, "downloaded file rejected: %s",
                image_verdict_message(session.verdict()));
       report_failure(image_verdict_message(session.verdict()));
@@ -247,15 +374,19 @@ PullResult pull_from_url(const std::string& url,
     // what actually arrived, against what the release published. Only
     // past this point may the slot be armed; on mismatch the Session's
     // destructor aborts the handle and the running image is untouched.
-    if (static_cast<uint64_t>(session.written()) != expected_size) {
-      ESP_LOGE(kTag, "firmware byte count %u does not match release size %llu",
-               static_cast<unsigned>(session.written()),
+    if (received != expected_size) {
+      ESP_LOGE(kTag, "firmware byte count %llu does not match release size %llu",
+               static_cast<unsigned long long>(received),
                static_cast<unsigned long long>(expected_size));
       report_failure("Firmware size mismatch; nothing installed");
       return PullResult::ChecksumMismatch;
     }
     uint8_t digest[32];
-    mbedtls_sha256_finish(&sha, digest);
+    if (mbedtls_sha256_finish(&sha.ctx, digest) != 0) {
+      ESP_LOGE(kTag, "SHA-256 finish failed");
+      report_failure("Firmware verification failed; refused");
+      return PullResult::ChecksumMismatch;
+    }
     static constexpr char kHex[] = "0123456789abcdef";
     std::string actual;
     actual.reserve(64);
@@ -311,37 +442,26 @@ namespace {
 // (see freertos/Kconfig's FREERTOS_TASK_CREATE_ALLOW_EXT_MEM help text).
 // Nothing here moves to PSRAM.
 //
-// One at a time, refused rather than allowed to race: without this, the
-// settings row's install action and a POST /ota-url arriving over the LAN
-// at the same moment could each start a pull_task, and two ota::Session
-// instances would then call esp_ota_begin()/esp_ota_write() against the
-// same partition concurrently - a genuine latent defect, found while this
-// module was being changed for an unrelated reason, not something the two
-// concurrent-pull case had ever been exercised against. Same non-blocking
-// try-lock shape as modules/audio's g_playback_busy, for the same reason:
-// refuse cleanly and immediately rather than block the caller (the LVGL
-// thread, or an HTTP handler) until a slot frees up.
-SemaphoreHandle_t g_pull_busy = nullptr;
-
-// Lazily created on first use, same reasoning as modules/audio's
-// claim_playback_slot(): nothing needs this before the first pull request.
-bool claim_pull_slot() {
-  if (g_pull_busy == nullptr) {
-    g_pull_busy = xSemaphoreCreateBinary();
-    if (g_pull_busy == nullptr) return false;
-    xSemaphoreGive(g_pull_busy);  // seed with one token: "available"
-  }
-  return xSemaphoreTake(g_pull_busy, 0) == pdTRUE;
-}
+// One at a time, refused rather than allowed to race - and not just
+// against another pull. The write lock is the shared ota::claim_write_lock()
+// (ota_session.hpp): the settings row, a POST /ota-url, a verified
+// /update-install, and a browser POST /ota upload all claim the same
+// mutex, held from operation start until failure cleanup or reboot.
+// (This file used to keep a private binary semaphore whose lazy creation
+// was itself racy, and the browser upload had no lock at all - two
+// writers could erase the same slot concurrently. Both defects are gone
+// by construction now: one lock, created under the runtime's static-init
+// guard, claimed synchronously in start_pull below.)
 
 // Everything one pull needs, handed over by value: the URL plus, for a
-// verified pull, the size and SHA-256 to hold it to. An empty checksum and
-// zero size are the manual form and turn verified_pull off inside
+// verified pull, the size, SHA-256, and tag to hold it to. All-empty
+// expectations are the manual form and turn verified_pull off inside
 // pull_from_url.
 struct PullRequest {
   std::string url;
   std::string sha256_hex;
   uint64_t size = 0;
+  std::string tag;
 };
 
 void pull_task(void* argument) {
@@ -355,35 +475,42 @@ void pull_task(void* argument) {
   if (!connectivity::wait_online(30'000)) {
     ESP_LOGW(kTag, "no network for the pull");
   }
-  const PullResult result =
-      pull_from_url(request->url, request->sha256_hex, request->size);
+  const PullResult result = pull_from_url(request->url, request->sha256_hex,
+                                          request->size, request->tag);
   if (result == PullResult::Armed) {
     ESP_LOGW(kTag, "pulled firmware armed; restarting");
-    esp_restart();  // Does not return; nothing left to release.
+    esp_restart();  // Does not return; the write lock stays held to reset.
   }
-  // pull_from_url already put the reason on the panel. Nothing to reboot for;
-  // the running image is untouched and the carousel simply carries on.
+  // pull_from_url already put the reason on the panel, and its Session
+  // has been destroyed by now - the erase/write handle is cleaned up, so
+  // releasing the write lock here is the "failure cleanup, then release"
+  // ordering the lock contract requires. Nothing to reboot for; the
+  // running image is untouched and the carousel simply carries on.
   ESP_LOGE(kTag, "firmware pull failed: %s", pull_result_message(result));
   release_link();
-  xSemaphoreGive(g_pull_busy);
+  release_write_lock();
   vTaskDelete(nullptr);
 }
 
 }  // namespace
 
 bool start_pull(const std::string& url) {
-  return start_pull(url, "", 0);
+  return start_pull(url, "", 0, "");
 }
 
 bool start_pull(const std::string& url,
                 const std::string& expected_sha256_hex,
-                uint64_t expected_size) {
-  if (!claim_pull_slot()) {
-    ESP_LOGW(kTag, "firmware pull refused: a pull is already in progress");
+                uint64_t expected_size,
+                const std::string& expected_tag) {
+  // Claimed synchronously, before any task exists: a busy device refuses
+  // the caller (LVGL thread or HTTP handler) immediately instead of
+  // queueing a second writer behind the first.
+  if (!claim_write_lock()) {
+    ESP_LOGW(kTag, "firmware pull refused: a write is already in progress");
     return false;
   }
   auto owned = std::make_unique<PullRequest>(
-      PullRequest{url, expected_sha256_hex, expected_size});
+      PullRequest{url, expected_sha256_hex, expected_size, expected_tag});
   // 16384 B: 4096 would not survive the TLS handshake. weather_monitor_task
   // needed this much for the handshake alone, and this additionally holds a
   // 4 KiB read buffer. Internal RAM - see pull_task's own comment for why
@@ -397,7 +524,7 @@ bool start_pull(const std::string& url,
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(
                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-    xSemaphoreGive(g_pull_busy);
+    release_write_lock();
     return false;
   }
   // The task owns it now.

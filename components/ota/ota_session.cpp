@@ -5,6 +5,8 @@
 
 #include <esp_log.h>
 #include <esp_partition.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 namespace ota {
 namespace {
@@ -33,6 +35,32 @@ connectivity::HoldId ota_hold_id() {
 
 void hold_link() { connectivity::hold_for(ota_hold_id(), kOtaHoldMs); }
 void release_link() { connectivity::release(ota_hold_id()); }
+
+namespace {
+SemaphoreHandle_t write_lock_mutex() {
+  // See claim_write_lock()'s contract in the header: function-local
+  // static creation is what makes the first claim race-free without an
+  // init call every entry point would have to remember.
+  static SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+  return mutex;
+}
+}  // namespace
+
+bool claim_write_lock() {
+  const SemaphoreHandle_t mutex = write_lock_mutex();
+  if (mutex == nullptr) return false;
+  return xSemaphoreTake(mutex, 0) == pdTRUE;
+}
+
+void release_write_lock() {
+  const SemaphoreHandle_t mutex = write_lock_mutex();
+  if (mutex == nullptr) return;
+  // Give unconditionally: releasing on a path where the claim failed is
+  // a caller bug, but xSemaphoreGive on an unheld mutex is harmless,
+  // whereas silently keeping the lock would wedge every later update
+  // until reboot with no trace of why.
+  xSemaphoreGive(mutex);
+}
 
 Session::Session(std::size_t total_bytes) : total_(total_bytes) { hold_link(); }
 
@@ -141,6 +169,18 @@ esp_err_t Session::write(const uint8_t* data, std::size_t length) {
                image_verdict_message(prefix_.verdict()),
                prefix_.info().project_name.c_str(),
                prefix_.info().version.c_str());
+      return ESP_ERR_INVALID_VERSION;
+    }
+    if (!expected_version_.empty() &&
+        prefix_.info().version != expected_version_) {
+      // The right project, the right chip - asserting in the descriptor
+      // that it is not the release that was offered. Same-project wrong
+      // versions are exactly what a re-attached old asset looks like, so
+      // this refuses before open_slot() erases the spare slot.
+      ESP_LOGE(kTag,
+               "rejecting upload: descriptor version %s is not the "
+               "offered release version %s",
+               prefix_.info().version.c_str(), expected_version_.c_str());
       return ESP_ERR_INVALID_VERSION;
     }
 

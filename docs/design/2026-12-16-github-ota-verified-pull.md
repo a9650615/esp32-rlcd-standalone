@@ -77,6 +77,64 @@ always takes a second, separate press of the same row / button.
      A matching pull restarts into the new image as `PENDING_VERIFY`,
      and the existing guard/rollback decides whether it stays.
 
+### Hardening (independent review, ESP-IDF 5.5.2 APIs)
+
+A line-by-line review of the first verified-pull implementation found
+defects this revision removes:
+
+- **Redirects are taken from the response, per hop.**
+  `esp_http_client_get_header()` reads *request* headers, so it found
+  no `Location` on a 302 and refused GitHub's own asset redirect. The
+  pull now captures `Location` from `HTTP_EVENT_ON_HEADER`, requires
+  exactly one complete value per response, validates it (https; GitHub
+  hosts for a verified pull) *before* `esp_http_client_set_url()` aims
+  at the next hop, and caps hops at five. Manual pulls follow the same
+  https-only per-hop rule without the host restriction.
+- **SHA-256 is started and checked.** `mbedtls_sha256_starts(ctx, 0)`
+  is called explicitly (init alone does not select SHA-256 mode on this
+  target) and every starts/update/finish return is checked; an RAII
+  guard frees the context on every path. The received byte count is
+  tracked independently of flash acceptance and capped mid-transfer.
+- **One write lock for every route.** `ota::claim_write_lock()` (created
+  under the function-local-static guard, no lazy-init race) is claimed
+  at operation start by the pull tasks and by `POST /ota`, refused
+  immediately when busy, released only after failure cleanup
+  (Session aborted first), and held to reboot on success. The pull's
+  old private semaphore and the upload's missing lock are gone.
+- **The offer is board-side.** `ota::Offer` (`ota_offer.hpp`) binds
+  tag, exact asset name, URL, size, and digest from the device's own
+  check; it is one-time, expires after ten minutes, and is superseded
+  by any newer check. The portal install is its own route
+  (`POST /update-install`) carrying only the generation; `/ota-url`
+  is manual-only again and refuses stale `sha256`/`size` fields rather
+  than honouring or ignoring them. Settings-row checks are
+  generation-numbered so a superseded answer publishes neither offer
+  nor panel text.
+- **Identity before erase.** A verified pull refuses pre-network
+  unless the tag is strict `X.Y.Z`, strictly newer than the running
+  image, and the published size fits the actual next slot (and is at
+  least the 112-byte judgeable prefix; JSON sizes must be integral).
+  Inside the Session, the descriptor version must equal the tag's
+  strict version before the slot is erased — chip id, project name,
+  and the app descriptor remain the board/flash identification
+  available pre-erase.
+- **Strict release shape.** `draft`/`prerelease` must be present
+  booleans reading false; absent or mistyped is refusal, not stability.
+
+### Residual limit, stated plainly
+
+A failed attempt can already have erased the **spare** slot by the time
+a late mismatch is caught (bandwidth-end digest, mid-transfer break
+after the slot opened). What is guaranteed: the running slot is never
+modified, otadata is switched only by a verified `finish()`, and the
+board keeps booting the current firmware. What is *not* retained is a
+second spare copy — after a failed attempt the spare holds a partial
+image until the next attempt re-erases it. Preserving a spare would
+require a staging partition this layout does not have; that change is
+deliberately not made here. Pre-erase gates (headers, chip, project,
+descriptor version, declared size) keep the common wrong-file cases
+from costing the spare at all.
+
 ## Preserved boundaries
 
 - **KEY into Setup unchanged.** Long-pressing KEY still opens Wi-Fi
@@ -123,12 +181,17 @@ debug route; the two patches apply cleanly together (checked with
 ## Verification performed
 
 - Host tests: `cmake -S tests/host -B build-host && cmake --build
-  build-host && ctest --test-dir build-host` — **391 cases, 0 failures**
-  (383 before, +8 `ota_trust_*` cases covering digest parsing/eq,
-  size-vs-slot, exact asset name, release-URL and redirect-host trust,
-  and the real v0.1.2-vs-0.1.56 downgrade refusal).
-- Firmware: `./scripts/idf.sh build` — clean; `layout_carousel.bin`
-  1,648,800 bytes (< 0x300000 slot).
+  build-host && ctest --test-dir build-host` — **395 cases, 0 failures**
+  (383 before the verified pull, +12 `ota_trust_*` cases covering digest
+  parsing/eq, size-vs-slot incl. the 112-byte floor, integral JSON
+  sizes, strict tag parsing, descriptor==tag, offer liveness windows,
+  exact asset name, release-URL and redirect-host trust, and the real
+  v0.1.2-vs-0.1.56 downgrade refusal).
+- Firmware: clean MinSizeRel build from tracked defaults
+  (`./scripts/idf.sh -B build-public -DCMAKE_BUILD_TYPE=MinSizeRel
+  build`, the same invocation CI now uses) — clean;
+  `layout_carousel.bin` 1,573,232 bytes (< 0x300000 slot), dev switches
+  off in the generated config.
 - Synthetic metadata replay (`/tmp/ota_gate_check.py`, mirrors the C++
   gates): real `releases/latest` payload for v0.1.2 → verified but not
   newer (no downgrade offer); prerelease/draft flag, missing/truncated
@@ -141,15 +204,23 @@ debug route; the two patches apply cleanly together (checked with
 ## Isolated-backend hardware test plan
 
 To exercise the release path on a real board **without** publishing a
-test version to the current public release:
+test version to the current public release. The backend must be
+**anonymously readable**: the board holds no GitHub credentials by
+design, so a private repository — whose API and asset downloads demand
+a token — cannot work and must never be made to work by putting a key
+on the device.
 
-1. Create a throwaway private GitHub repository (the isolated backend).
-   The workflow is identical to a real release: tag a *higher* test
-   version than the board runs (e.g. board on 0.1.56 → test tag
-   `v0.1.57`), attach `layout_carousel-0.1.57.bin` built from a tree
-   whose `version.txt` says 0.1.57, and let GitHub publish its size and
-   `digest` for the asset. No test artifact ever touches
-   `a9650615/esp32-rlcd-standalone` releases.
+1. Create a throwaway **public** GitHub repository (the isolated
+   backend), readable without authentication. The workflow is
+   identical to a real release: tag a *higher* test version than the
+   board runs (e.g. board on 0.1.56 → test tag `v0.1.57`), attach
+   `layout_carousel-0.1.57.bin` built from a tree whose `version.txt`
+   says 0.1.57, and let GitHub publish its size and `digest` for the
+   asset. No test artifact ever touches
+   `a9650615/esp32-rlcd-standalone` releases. (A controlled local
+   response server is not a substitute: the client pins
+   `api.github.com` with the certificate bundle, so only a real
+   GitHub-shaped backend exercises the redirect and digest paths.)
 2. Build the board image from the candidate tree with the repository
    re-pointed in a **local, untracked** `sdkconfig` only:
    `CONFIG_OTA_RELEASE_REPO="<owner>/<isolated-repo>"`. Tracked defaults

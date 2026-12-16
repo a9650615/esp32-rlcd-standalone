@@ -8,6 +8,7 @@ idf_component_register(
         "ota_pull.cpp"
         "ota_version.cpp"
         "ota_release_trust.cpp"
+        "ota_offer.cpp"
         "ota_release.cpp"
         "ota_confirm.cpp"
     INCLUDE_DIRS
@@ -19,6 +20,7 @@ idf_component_register(
     PRIV_REQUIRES
         esp_partition
         esp_http_client
+        esp_timer
         esp-tls
         mbedtls
         json

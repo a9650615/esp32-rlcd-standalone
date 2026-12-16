@@ -68,8 +68,12 @@ FoundAsset find_asset(const cJSON* release, const std::string& tag) {
         cJSON_GetObjectItemCaseSensitive(asset, "browser_download_url");
     if (cJSON_IsString(url)) found.url = url->valuestring;
     const cJSON* size = cJSON_GetObjectItemCaseSensitive(asset, "size");
-    if (cJSON_IsNumber(size) && size->valuedouble > 0) {
-      found.size = static_cast<uint64_t>(size->valuedouble);
+    if (cJSON_IsNumber(size)) {
+      // Integral or nothing: a fractional or negative size is a malformed
+      // release, and truncating it would invent a size the publisher
+      // never stated. Failure leaves size 0, which the verified gate
+      // refuses.
+      json_number_to_uint64(size->valuedouble, found.size);
     }
     const cJSON* digest = cJSON_GetObjectItemCaseSensitive(asset, "digest");
     if (cJSON_IsString(digest)) {
@@ -201,16 +205,19 @@ ReleaseInfo check_latest_release() {
     }
   }
 
-  // Stable only. "/releases/latest" already excludes drafts and
-  // prereleases, so this should never fire - it is here so that if the
-  // endpoint's meaning ever changes, or the repository is reconfigured,
-  // an unstable build is refused by this code rather than by GitHub's
-  // current routing. A boolean field that is absent reads as false,
-  // which is the stable answer, matching how GitHub emits it.
+  // Stable only, stated strictly. "/releases/latest" already excludes
+  // drafts and prereleases, so this should never fire - it is here so
+  // that if the endpoint's meaning ever changes, or the repository is
+  // reconfigured, an unstable build is refused by this code rather than
+  // by GitHub's current routing. Both fields must be present booleans
+  // reading false: a missing or mistyped field is not evidence of
+  // stability, and "absent means false" is how a shaped response would
+  // smuggle a prerelease in.
   const cJSON* draft = cJSON_GetObjectItemCaseSensitive(root, "draft");
   const cJSON* prerelease =
       cJSON_GetObjectItemCaseSensitive(root, "prerelease");
-  if (cJSON_IsTrue(draft) || cJSON_IsTrue(prerelease)) {
+  if (!cJSON_IsBool(draft) || !cJSON_IsBool(prerelease) ||
+      cJSON_IsTrue(draft) || cJSON_IsTrue(prerelease)) {
     info.message = "Latest release is not a stable release";
     ESP_LOGW(kTag, "update check: %s is draft=%d prerelease=%d, refusing",
              info.version.c_str(), cJSON_IsTrue(draft) ? 1 : 0,
@@ -245,6 +252,7 @@ ReleaseInfo check_latest_release() {
   info.verified =
       valid_sha256_hex(info.firmware_sha256) &&
       size_fits_slot(info.firmware_size, slot_size) &&
+      !strict_tag_version(info.version).empty() &&
       is_trusted_release_url(info.firmware_url, CONFIG_OTA_RELEASE_REPO);
   if (!info.verified) {
     ESP_LOGW(kTag,

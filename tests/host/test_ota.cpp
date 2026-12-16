@@ -516,6 +516,58 @@ HOST_TEST(ota_trust_size_must_fit_the_slot_it_would_land_in) {
   EXPECT_TRUE(!ota::size_fits_slot(0, kSlot));
   EXPECT_TRUE(!ota::size_fits_slot(1568368, 0));
   EXPECT_TRUE(!ota::size_fits_slot(0, 0));
+  // Below the 112-byte judgeable prefix is malformed, not merely small.
+  EXPECT_TRUE(!ota::size_fits_slot(111, kSlot));
+  EXPECT_TRUE(ota::size_fits_slot(112, kSlot));
+}
+
+HOST_TEST(ota_trust_json_size_must_be_a_plain_unsigned_integer) {
+  uint64_t out = 777;
+  EXPECT_TRUE(ota::json_number_to_uint64(1568368.0, out));
+  EXPECT_TRUE(out == 1568368);
+  // Each of these used to truncate into a plausible-looking size.
+  EXPECT_TRUE(!ota::json_number_to_uint64(1568368.5, out));
+  EXPECT_TRUE(!ota::json_number_to_uint64(-1.0, out));
+  EXPECT_TRUE(!ota::json_number_to_uint64(0.0, out));
+  EXPECT_TRUE(!ota::json_number_to_uint64(0.5, out));
+  EXPECT_TRUE(!ota::json_number_to_uint64(1.8446744073709552e19, out));
+}
+
+HOST_TEST(ota_trust_strict_tag_parse_rejects_everything_but_x_y_z) {
+  EXPECT_TRUE(ota::strict_tag_version("v0.1.2") == "0.1.2");
+  EXPECT_TRUE(ota::strict_tag_version("0.1.2") == "0.1.2");
+  EXPECT_TRUE(ota::strict_tag_version("V10.20.30") == "10.20.30");
+  for (const char* bad :
+       {"", "v", "v1", "v1.2", "v1.2.3.4", "v1.2.3-rc1", "v1.2.x", "vv1.2.3",
+        "v1..3", "v1.2.3 ", "1.2.3\n", "v1.2.3-alpha+build"}) {
+    EXPECT_TRUE(ota::strict_tag_version(bad).empty());
+  }
+}
+
+HOST_TEST(ota_trust_descriptor_must_equal_the_offered_tag) {
+  // The re-attached-old-build case: same project, older descriptor.
+  EXPECT_TRUE(ota::descriptor_matches_tag("0.1.2", "v0.1.2"));
+  EXPECT_TRUE(!ota::descriptor_matches_tag("0.1.1", "v0.1.2"));
+  EXPECT_TRUE(!ota::descriptor_matches_tag("0.2.0", "v0.1.2"));
+  // Suffix forms never match a strict tag, in either direction.
+  EXPECT_TRUE(!ota::descriptor_matches_tag("0.1.2-rc1", "v0.1.2"));
+  EXPECT_TRUE(!ota::descriptor_matches_tag("0.1.2", "v0.1.2-rc1"));
+  EXPECT_TRUE(!ota::descriptor_matches_tag("0.1.2", ""));
+}
+
+HOST_TEST(ota_trust_offer_liveness_is_current_unexpired_and_forward) {
+  constexpr int64_t kTtl = 10 * 60 * 1000;
+  // Fresh, same generation: live, including exactly at the deadline.
+  EXPECT_TRUE(ota::offer_is_live(7, 7, 1000, 1000, kTtl));
+  EXPECT_TRUE(ota::offer_is_live(7, 7, 1000, 1000 + kTtl, kTtl));
+  // Past the deadline: dead.
+  EXPECT_TRUE(!ota::offer_is_live(7, 7, 1000, 1000 + kTtl + 1, kTtl));
+  // Superseded by a newer check, or never published.
+  EXPECT_TRUE(!ota::offer_is_live(8, 7, 1000, 2000, kTtl));
+  EXPECT_TRUE(!ota::offer_is_live(0, 0, 1000, 2000, kTtl));
+  // Clock before issuance, or a nonsensical TTL.
+  EXPECT_TRUE(!ota::offer_is_live(7, 7, 5000, 1000, kTtl));
+  EXPECT_TRUE(!ota::offer_is_live(7, 7, 1000, 2000, -1));
 }
 
 HOST_TEST(ota_trust_wants_one_exact_app_asset_name) {

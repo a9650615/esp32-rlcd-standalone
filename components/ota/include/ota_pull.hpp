@@ -40,27 +40,45 @@ enum class PullResult : uint8_t {
 PullResult pull_from_url(const std::string& url);
 
 // The release form: the same download, additionally bound to the size and
-// SHA-256 the release metadata published for this exact asset.
+// SHA-256 the release metadata published for this exact asset, and to the
+// release tag those values came from.
 //
-//   * An empty/invalid checksum or a zero size is refused before any
-//     network traffic - "not verified" must never degrade into "verified
-//     against nothing".
-//   * The URL itself and every redirect hop must stay on github.com or a
-//     *.githubusercontent.com host (ota_release_trust.hpp). A release
-//     download that wanders to an arbitrary host is not the asset the
-//     metadata describes, whatever its checksum later says.
-//   * Content-Length, when present, must equal the expected size, and the
-//     downloaded byte count must too.
-//   * SHA-256 is computed streaming, alongside the flash write, and the
-//     slot is armed (Session::finish) only after it matches. A mismatch
-//     abandons the Session with the running slot untouched.
+//   * An empty/invalid checksum, a zero size, or a tag that is not a
+//     strict X.Y.Z version is refused before any network traffic -
+//     "not verified" must never degrade into "verified against nothing".
+//     A tag that is not strictly newer than the running image is refused
+//     here too: the offer check already required it, and this is the
+//     backstop that keeps a stale or forged call from downgrading.
+//   * The tag and the size are also bound to the device: the size must
+//     fit the actual next update slot, checked before connecting.
+//   * Redirects are followed by hand: each response's Location is
+//     captured from the HTTP header event, must appear exactly once,
+//     and must be validated (https, and for a verified pull a GitHub
+//     host) before the next hop is connected. Hops are capped.
+//   * Content-Length, when present, must equal the expected size. The
+//     received byte count is tracked independently of how much reached
+//     flash, capped at the expected size during the transfer and
+//     required to equal it at the end - a complete chunked body with no
+//     Content-Length is fine, a short or over-long one is not.
+//   * SHA-256 is explicitly started (mbedtls_sha256_starts) and every
+//     return value checked, computed streaming alongside the flash
+//     write; the context is freed on every path. The slot is armed
+//     (Session::finish) only after size and digest match. A mismatch
+//     abandons the Session with the running slot untouched (the spare
+//     slot may already have been erased by the attempt - see
+//     docs/design/2026-12-16-github-ota-verified-pull.md).
+//   * Before the slot is erased, the image descriptor's version must
+//     equal the tag's strict version (Session's expected-version gate):
+//     a same-project older build re-attached under a newer tag fails
+//     here even with a recomputed checksum.
 //
-// Callers must only pass values that came out of a verified
-// ota::ReleaseInfo (see ota_release.hpp); this function's own refusal of
-// malformed expectations is a backstop, not the gate.
+// Callers must only pass values from a consumed ota::Offer (see
+// ota_offer.hpp), which in turn came from a verified ReleaseInfo; this
+// function's own refusals are backstops, not the gate.
 PullResult pull_from_url(const std::string& url,
                          const std::string& expected_sha256_hex,
-                         uint64_t expected_size);
+                         uint64_t expected_size,
+                         const std::string& expected_tag);
 
 // ASCII, for the panel and any HTTP response.
 const char* pull_result_message(PullResult result);
@@ -82,12 +100,15 @@ const char* pull_result_message(PullResult result);
 // ota::Session, not through this return value.
 bool start_pull(const std::string& url);
 
-// The verified form of start_pull, for a release the user chose to install
-// from an offer check_latest_release() verified. Same one-at-a-time rule,
-// same task; the expected size and SHA-256 ride along to pull_from_url's
-// gate above.
+// The verified form of start_pull, for a release the user chose to
+// install from a consumed ota::Offer. Same shared write lock as every
+// other route (ota_session.hpp): claimed here synchronously so a busy
+// device refuses immediately, released by the pull task only after a
+// failure and its cleanup, held to reboot on success; the expected
+// size, SHA-256, and tag ride along to pull_from_url's gates above.
 bool start_pull(const std::string& url,
                 const std::string& expected_sha256_hex,
-                uint64_t expected_size);
+                uint64_t expected_size,
+                const std::string& expected_tag);
 
 }  // namespace ota

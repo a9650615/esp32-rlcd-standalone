@@ -156,7 +156,12 @@ stable (drafts and prereleases never are), it attaches the expected app
 asset named `layout_carousel-<version>.bin`, and the size and SHA-256
 published in the release metadata are present and fit the update slot;
 the download is then held to that published size and checksum and the
-slot is armed only on an exact match. This is transport trust, not a
+slot is armed only on an exact match. The offer itself is held on the
+board — bound to that tag, asset, URL, size and digest by the device's
+own check, one-time, and expired after ten minutes — and the downloaded
+image's descriptor version must equal the offered tag before anything
+is erased, so an older build's file re-attached under a newer tag is
+refused even with a matching recomputed checksum. This is transport trust, not a
 signature scheme: TLS to GitHub plus the published size/checksum bind the
 bytes to what the release describes, but anyone who could publish a
 release to that repository could publish a matching pair — the image
@@ -185,6 +190,13 @@ loop is actually turning and the network is reachable; if it does not, the
 board rolls itself back and says `UPDATE ROLLED BACK` on the panel. It
 cannot rely on the watchdog to do this — see
 [the rollback note](#why-the-rollback-guard-watches-the-render-loop) below.
+
+One limit to know, stated plainly: a failed attempt may already have
+erased the *spare* (inactive) slot before the mismatch was caught. The
+running firmware is never touched, the boot slot is never switched, and
+the next attempt simply re-erases — but until an update succeeds there
+is no second spare copy to fall back on. Keeping one would take a
+staging slot this partition layout does not have.
 
 ### If an update goes wrong
 

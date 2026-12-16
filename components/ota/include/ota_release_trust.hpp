@@ -35,9 +35,40 @@ bool valid_sha256_hex(const std::string& hex);
 bool sha256_hex_equal(const std::string& a, const std::string& b);
 
 // True when an asset of `asset_size` bytes can fit the OTA slot it would be
-// written into. Zero is refused: a release advertising a zero-byte firmware
-// asset is malformed, not a free update.
+// written into. Below 112 bytes (kImagePrefixBytes in ota_image.hpp) there
+// is not even a judgeable header, and zero is refused outright: a release
+// advertising a zero-byte firmware asset is malformed, not a free update.
 bool size_fits_slot(uint64_t asset_size, uint64_t slot_size);
+
+// True when a JSON number is a whole, positive, unsigned value that fits a
+// uint64_t - the only shape an asset "size" may take. 123.5, -1, 0 and an
+// infinity produced by an overflowing literal are all refused, because
+// silently truncating any of them invents a size the publisher did not
+// state.
+bool json_number_to_uint64(double value, uint64_t& out);
+
+// Strictly parses a release tag of the form "vX.Y.Z" or "X.Y.Z" (missing
+// components and suffixes such as "-rc1" are NOT accepted) into its bare
+// "X.Y.Z" form. Empty return means the tag is not a strict version at all.
+// Strictness is the point: the descriptor-version equality gate compares
+// against this string exactly, so a fuzzy parse would let "0.2.0-rc1"
+// tags slip a different image past a check written for "0.2.0".
+std::string strict_tag_version(const std::string& tag);
+
+// True when an image descriptor's version string is exactly the strict
+// version of `tag`. This is the pre-erase binding between the published
+// release identity and the bytes actually downloaded: a same-project older
+// build re-attached to a newer tag fails here even if its size and
+// published digest were recomputed for it.
+bool descriptor_matches_tag(const std::string& descriptor_version,
+                            const std::string& tag);
+
+// Offer currency, pure: an offer published at `issued_ms` under
+// `generation` is live only while it is still the published generation
+// (a newer check supersedes it), not expired (`now_ms - issued_ms` within
+// `ttl_ms`), and time has not run backwards past issuance.
+bool offer_is_live(uint64_t published_generation, uint64_t wanted_generation,
+                   int64_t issued_ms, int64_t now_ms, int64_t ttl_ms);
 
 // The one asset name a release must carry to be installable:
 // "layout_carousel-<version>.bin", where <version> is the tag without its

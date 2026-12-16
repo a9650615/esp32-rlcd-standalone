@@ -19,5 +19,9 @@ jobs:
           cmake -S tests/host -B build-host
           cmake --build build-host
           ctest --test-dir build-host --output-on-failure
-      - name: Build firmware
-        run: scripts/idf.sh build
+      - name: Build firmware (clean MinSizeRel from tracked defaults)
+        # The shipped image is MinSizeRel/NDEBUG from tracked
+        # sdkconfig.defaults (fresh checkout: no local sdkconfig). A
+        # default-type build here would let the public image drift from
+        # what CI proved - debug routes compiled out, dev switches off.
+        run: scripts/idf.sh -B build-public -DCMAKE_BUILD_TYPE=MinSizeRel build

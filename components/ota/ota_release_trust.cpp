@@ -1,6 +1,7 @@
 #include "ota_release_trust.hpp"
 
 #include <cctype>
+#include <cmath>
 
 namespace ota {
 namespace {
@@ -72,7 +73,63 @@ bool sha256_hex_equal(const std::string& a, const std::string& b) {
 }
 
 bool size_fits_slot(uint64_t asset_size, uint64_t slot_size) {
-  return asset_size > 0 && slot_size > 0 && asset_size <= slot_size;
+  // 112 mirrors kImagePrefixBytes (ota_image.hpp): below that the first
+  // chunk cannot even be judged, so such an asset is malformed, not small.
+  return asset_size >= 112 && slot_size > 0 && asset_size <= slot_size;
+}
+
+bool json_number_to_uint64(double value, uint64_t& out) {
+  if (!std::isfinite(value) || value < 1.0 || std::floor(value) != value) {
+    return false;
+  }
+  // 2^64 as a double; anything at or above cannot be represented exactly.
+  if (value >= 18446744073709551616.0) return false;
+  out = static_cast<uint64_t>(value);
+  return out > 0;
+}
+
+std::string strict_tag_version(const std::string& tag) {
+  std::size_t i = 0;
+  if (i < tag.size() && (tag[i] == 'v' || tag[i] == 'V')) ++i;
+  std::string version;
+  for (int component = 0; component < 3; ++component) {
+    const std::size_t begin = i;
+    long value = 0;
+    while (i < tag.size() &&
+           std::isdigit(static_cast<unsigned char>(tag[i]))) {
+      // A component that overflows the compare clamp is malformed for
+      // this project's purposes, not a very large version.
+      if (value >= 1'000'000) return {};
+      value = value * 10 + (tag[i] - '0');
+      ++i;
+    }
+    if (i == begin) return {};
+    version.append(tag, begin, i - begin);
+    if (component < 2) {
+      if (i >= tag.size() || tag[i] != '.') return {};
+      version.push_back('.');
+      ++i;
+    }
+  }
+  // Anything left over - a suffix, a fourth component, trailing space -
+  // means this is not the strict X.Y.Z shape the equality gate requires.
+  if (i != tag.size()) return {};
+  return version;
+}
+
+bool descriptor_matches_tag(const std::string& descriptor_version,
+                            const std::string& tag) {
+  const std::string strict = strict_tag_version(tag);
+  return !strict.empty() && descriptor_version == strict;
+}
+
+bool offer_is_live(uint64_t published_generation, uint64_t wanted_generation,
+                   int64_t issued_ms, int64_t now_ms, int64_t ttl_ms) {
+  if (published_generation == 0 || published_generation != wanted_generation) {
+    return false;
+  }
+  if (ttl_ms < 0 || now_ms < issued_ms) return false;
+  return (now_ms - issued_ms) <= ttl_ms;
 }
 
 std::string expected_asset_name(const std::string& tag) {

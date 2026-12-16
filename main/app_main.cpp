@@ -19,8 +19,10 @@
 
 #include "history.hpp"
 #include "history_store.hpp"
+#include "ota_offer.hpp"
 #include "ota_pull.hpp"
 #include "ota_release.hpp"
+#include "ota_release_trust.hpp"
 #include "ota_session.hpp"
 #include "shtc3.hpp"
 #include "ui_app.hpp"
@@ -43,6 +45,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/idf_additions.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 namespace {
@@ -337,41 +340,36 @@ void apply_volume_preset_change() {
 // Where the last check left its download URL. Written by the check task and
 // read by the LVGL thread when the install row is selected, so it is guarded
 // rather than merely assumed to be quiescent between the two.
-portMUX_TYPE g_found_lock = portMUX_INITIALIZER_UNLOCKED;
+// Check generations. Every press of the update row starts a check task,
+// and a double press starts two; without a generation, the slower first
+// answer could publish over the newer second one - panel saying "up to
+// date" (or the reverse) for a check nobody currently believes, with a
+// matching stale offer behind it. Only the latest generation may publish
+// anything: the offer (ota_offer.hpp) and the status line are published
+// together, under g_publish_mutex, after re-checking currency. The
+// counter itself moves under the portMUX because the bump happens at
+// task start on whatever task spawned it; the mutex serializes the
+// slower publish path, where a blocking take is fine.
+portMUX_TYPE g_check_gen_lock = portMUX_INITIALIZER_UNLOCKED;
+uint64_t g_check_generation = 0;
 
-// One verified offer: where the firmware is, and the size + SHA-256 the
-// release metadata published for it. The checksum and size ride along
-// because the install half of the settings row runs later, possibly after
-// other checks, and pull_from_url's gate is only as good as the values it
-// is handed - a URL alone would silently demote a verified release to a
-// manual pull.
-struct FoundUpdate {
-  std::string url;
-  std::string sha256_hex;
-  uint64_t size = 0;
-};
-FoundUpdate g_found_update;
-
-void set_found_update(const FoundUpdate& update) {
-  // Copy before the lock and let the old value die after it: a portMUX section
-  // runs with interrupts off, and neither malloc nor free belongs in one.
-  FoundUpdate copy = update;
-  taskENTER_CRITICAL(&g_found_lock);
-  copy.url.swap(g_found_update.url);
-  copy.sha256_hex.swap(g_found_update.sha256_hex);
-  g_found_update.size = copy.size;
-  taskEXIT_CRITICAL(&g_found_lock);
+uint64_t next_check_generation() {
+  taskENTER_CRITICAL(&g_check_gen_lock);
+  const uint64_t generation = ++g_check_generation;
+  taskEXIT_CRITICAL(&g_check_gen_lock);
+  return generation;
 }
 
-FoundUpdate take_found_update() {
-  taskENTER_CRITICAL(&g_found_lock);
-  FoundUpdate update;
-  update.url.swap(g_found_update.url);
-  update.sha256_hex.swap(g_found_update.sha256_hex);
-  update.size = g_found_update.size;
-  g_found_update.size = 0;
-  taskEXIT_CRITICAL(&g_found_lock);
-  return update;
+uint64_t current_check_generation() {
+  taskENTER_CRITICAL(&g_check_gen_lock);
+  const uint64_t generation = g_check_generation;
+  taskEXIT_CRITICAL(&g_check_gen_lock);
+  return generation;
+}
+
+SemaphoreHandle_t publish_mutex() {
+  static SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+  return mutex;
 }
 
 // HTTPS plus a JSON parse - never touches flash, so its stack lives in
@@ -384,6 +382,9 @@ FoundUpdate take_found_update() {
 // and self-deletion through it is explicitly supported (idf_additions.c's
 // prvTaskDeleteWithCapsTask()).
 void update_check_task(void*) {
+  // Claimed before anything else: a later press claims the next
+  // generation and silently retires this task's eventual answer.
+  const uint64_t generation = next_check_generation();
   // Pressing this row is the way a person brings a board that is offline onto
   // the network on purpose, so the check is also an online window: the link
   // comes up for the check and stays for kOperatorWindowMs, long enough to push
@@ -406,25 +407,54 @@ void update_check_task(void*) {
   // there an update?" without getting one. What changes is only that the
   // answer is now reachable from the board: the row that asked the question
   // becomes the row that acts on it.
-  if (installable) {
-    set_found_update(FoundUpdate{release.firmware_url,
-                                 release.firmware_sha256,
-                                 release.firmware_size});
-    ESP_LOGW(kTag, "update %s available at %s", release.version.c_str(),
-             release.firmware_url.c_str());
-  }
-  // Notes ride along only when there is an actual decision to help with -
-  // showing them next to "up to date" or an error answers a question nobody
-  // is being asked. release.notes is already ASCII-safe and pre-truncated
-  // (see ota_notes.hpp); this is the one and only place they reach the
-  // panel, through the same ui::set_update_status() the plain message
-  // always used, not through OtaData - see that struct's own comment on why
-  // it stays that way.
+  //
+  // Publishing is generation-guarded and paired: the offer goes into the
+  // board-side store (ota_offer.hpp) and the status line reaches the
+  // panel together, only if no newer check has started since this one
+  // did. A superseded answer publishes neither - a slow first check must
+  // not resurrect an offer the second check already replaced.
   std::string status = release.message;
   if (installable && !release.notes.empty()) {
     status += " - " + release.notes;
   }
-  ui::set_update_status(status, installable);
+  bool published = false;
+  if (SemaphoreHandle_t mutex = publish_mutex()) {
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    if (generation == current_check_generation()) {
+      if (installable) {
+        ota::Offer offer;
+        offer.tag = release.version;
+        offer.asset_name = ota::expected_asset_name(release.version);
+        offer.url = release.firmware_url;
+        offer.size = release.firmware_size;
+        offer.sha256_hex = release.firmware_sha256;
+        ota::publish_offer(std::move(offer));
+        ESP_LOGW(kTag, "update %s available at %s", release.version.c_str(),
+                 release.firmware_url.c_str());
+      } else {
+        // A fresh non-offer answer supersedes any older offer: the panel
+        // is about to say there is nothing to install, so nothing may
+        // remain installable behind it.
+        ota::invalidate_offer();
+      }
+      // Notes ride along only when there is an actual decision to help
+      // with - showing them next to "up to date" or an error answers a
+      // question nobody is being asked. release.notes is already
+      // ASCII-safe and pre-truncated (see ota_notes.hpp); this is the one
+      // and only place they reach the panel, through the same
+      // ui::set_update_status() the plain message always used, not
+      // through OtaData - see that struct's own comment on why it stays
+      // that way.
+      ui::set_update_status(status, installable);
+      published = true;
+    }
+    xSemaphoreGive(mutex);
+  }
+  if (!published) {
+    ESP_LOGW(kTag,
+             "update check gen=%llu superseded; answer dropped",
+             static_cast<unsigned long long>(generation));
+  }
   vTaskDeleteWithCaps(nullptr);
 }
 
@@ -446,19 +476,24 @@ void show_update_prompt(bool showing, const std::string& peer,
 // neither branch may block: each hands off to a task and returns.
 void run_update_action(bool install) {
   if (install) {
-    const FoundUpdate update = take_found_update();
-    if (update.url.empty()) {
-      // The offer outlived the URL - a reboot, or a second install after the
-      // first consumed it. Re-check rather than reflash something stale.
+    // Consume the board-side offer (ota_offer.hpp): one-time, expiring,
+    // superseded by any newer check. Generation 0 means "whatever is
+    // current" - currentness was established by this row's own check
+    // publishing it, and expiry bounds how long that can stand.
+    const ota::Offer offer = ota::consume_offer(0);
+    if (offer.generation == 0) {
+      // The offer expired, was superseded, or was already spent - a
+      // reboot, or a second install after the first consumed it.
+      // Re-check rather than reflash something stale.
       ui::set_update_status("Check again before installing");
       return;
     }
     // The same downloader POST /ota-url runs, feeding the same ota::Session as
-    // a push, so all three routes share one set of header checks, one progress
-    // screen and one rollback path. Verified form: the offer was verified
-    // at check time, so the install is held to the published size+SHA-256
-    // rather than to headers alone.
-    if (!ota::start_pull(update.url, update.sha256_hex, update.size)) {
+    // a push, so all routes share one set of header checks, one progress
+    // screen and one rollback path. Verified form: the offer bound the
+    // tag, asset, URL, size and SHA-256 at check time, so the install is
+    // held to all of them rather than to headers alone.
+    if (!ota::start_pull(offer.url, offer.sha256_hex, offer.size, offer.tag)) {
       ui::set_update_status("Device busy");
     }
     return;

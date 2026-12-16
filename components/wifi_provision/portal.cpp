@@ -23,9 +23,10 @@
 #include "ui_app.hpp"
 #include "ota_confirm.hpp"
 #include "ota_image.hpp"
+#include "ota_offer.hpp"
 #include "ota_pull.hpp"
-#include "ota_release.hpp"
 #include "ota_release_trust.hpp"
+#include "ota_release.hpp"
 #include "ota_session.hpp"
 #include "wifi_provision.hpp"
 
@@ -205,8 +206,7 @@ std::string render_form_page(const std::string& error, const std::string& pw) {
 std::string render_update_page(const std::string& pw,
                                const std::string& release_message,
                                const std::string& release_url,
-                               const std::string& release_sha256,
-                               uint64_t release_size,
+                               uint64_t offer_generation,
                                const std::string& error) {
   std::string html =
       "<!DOCTYPE html><html><head><title>RLCD Firmware</title>"
@@ -227,19 +227,19 @@ std::string render_update_page(const std::string& pw,
   // Only offered once a check actually found a newer build with an asset, so
   // the install button cannot be pressed on a guess.
   if (!release_url.empty()) {
-    // The published checksum and size ride along as hidden fields, so the
-    // install POST can hold the download to exactly what check_latest_release
-    // verified. (They gate the pull; they are not the authorisation - the
-    // page password above is. Anyone holding it could omit them and use the
-    // manual form below, which needs the same password.)
+    // The install form carries only the offer's generation. Everything
+    // worth trusting - tag, asset, URL, size, SHA-256 - lives in the
+    // board-side offer store (ota_offer.hpp), deposited there by this
+    // device's own check. A browser echoing URL/size/digest back would
+    // prove nothing (old pages, edited forms), and an empty echo must
+    // never silently become a manual pull; so the form proves only
+    // "I am answering the current offer", and the device decides the
+    // rest. The password above remains the authorisation to be here.
     html +=
-        "<form method=\"POST\" action=\"/ota-url\">"
+        "<form method=\"POST\" action=\"/update-install\">"
         "<input type=\"hidden\" name=\"pw\" value=\"" + pw + "\">"
-        "<input type=\"hidden\" name=\"url\" value=\"" + release_url + "\">"
-        "<input type=\"hidden\" name=\"sha256\" value=\"" + release_sha256 +
-        "\">"
-        "<input type=\"hidden\" name=\"size\" value=\"" +
-        std::to_string(release_size) + "\">"
+        "<input type=\"hidden\" name=\"gen\" value=\"" +
+        std::to_string(offer_generation) + "\">"
         "<input type=\"submit\" value=\"Install this release\"></form>";
   }
 
@@ -473,6 +473,18 @@ esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
 // is ota::Session's problem - it refuses to erase anything until the header
 // proves the upload is this project's firmware.
 esp_err_t ota_post_handler(httpd_req_t* req) {
+  // The shared firmware-write lock (ota_session.hpp), claimed at entry -
+  // before the confirmation wait - so this upload can never run against
+  // a pull (or a second upload) writing the same slot. Every failure
+  // return below releases it only after its Session is aborted; the
+  // success return deliberately does not, because schedule_restart()
+  // reboots within moments and the lock is held to the reset.
+  if (!ota::claim_write_lock()) {
+    ESP_LOGW(kTag, "POST /ota -> refused: a firmware write is in progress");
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                        "Device busy; a firmware write is in progress");
+    return ESP_OK;
+  }
   // Held across the confirmation so the bytes already off the wire are fed to
   // the Session once it exists. They must reach flash exactly once - the same
   // rule PrefixInspector follows internally.
@@ -520,6 +532,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
           ota::kImagePrefixBytes - preamble_len);
       if (received <= 0) {
         ESP_LOGE(kTag, "POST /ota -> transfer died before the header arrived");
+        ota::release_write_lock();
         return ESP_FAIL;
       }
       preamble_len += static_cast<std::size_t>(received);
@@ -529,6 +542,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     if (info.verdict != ota::ImageVerdict::Ok) {
       const char* reason = ota::image_verdict_message(info.verdict);
       ESP_LOGE(kTag, "POST /ota -> refused before prompting: %s", reason);
+      ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
     }
@@ -558,6 +572,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
 #endif
     if (answer != ota::ConfirmResult::Accepted) {
       ESP_LOGW(kTag, "POST /ota -> not confirmed at the board");
+      ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
                           "Not confirmed on the device");
       return ESP_OK;
@@ -586,6 +601,8 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                                : esp_err_to_name(written);
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
+      session.abort();
+      ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
     }
@@ -598,8 +615,12 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     if (received <= 0) {
       ESP_LOGE(kTag, "POST /ota -> transfer died with %u bytes left",
                static_cast<unsigned>(remaining));
-      // Session's destructor aborts, so the half-written slot is released.
+      // Abort explicitly before releasing the write lock: the lock's
+      // contract is cleanup first, then release, and the destructor
+      // would only run after this return.
+      session.abort();
       report_ota_failure("Upload interrupted");
+      ota::release_write_lock();
       return ESP_FAIL;
     }
     const esp_err_t written =
@@ -610,6 +631,8 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                                : esp_err_to_name(written);
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
+      session.abort();
+      ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
     }
@@ -635,6 +658,8 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                              : "Image failed its own integrity check";
     ESP_LOGE(kTag, "POST /ota -> %s (%s)", reason, esp_err_to_name(finished));
     report_ota_failure(reason);
+    session.abort();
+    ota::release_write_lock();
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
     return ESP_OK;
   }
@@ -681,37 +706,29 @@ esp_err_t ota_url_post_handler(httpd_req_t* req) {
     return ESP_OK;
   }
 
-  // A release install carries the size+SHA-256 check_latest_release
-  // verified, as hidden fields on the install form. Either field present
-  // means verified intent: both must then be well-formed, or the pull is
-  // refused here rather than silently demoted to a manual fetch of the
-  // same URL. Neither present is the manual "Fetch a URL" form below,
-  // unchanged.
+  // This route is the manual path only, and it stays independent of the
+  // release path on purpose. A release install must never be assembled
+  // from browser-sent fields (see render_update_page), so the old
+  // sha256/size fields are refused outright here rather than honoured or
+  // ignored: presence means a stale or edited page is trying to drive a
+  // verified install through the manual door, and the correct response
+  // is "check again from the update page", not a silent demotion to an
+  // ungated pull of the same URL.
   std::string sha256;
   std::string size_text;
   wifi_config::find_form_value(body, "sha256", sha256);
   wifi_config::find_form_value(body, "size", size_text);
-  const bool verified_intent = !sha256.empty() || !size_text.empty();
-  uint64_t expected_size = 0;
-  if (verified_intent) {
-    char* end = nullptr;
-    expected_size =
-        size_text.empty()
-            ? 0
-            : static_cast<uint64_t>(std::strtoull(size_text.c_str(), &end, 10));
-    const bool size_ok = end != nullptr && *end == '\0' && expected_size > 0;
-    if (!ota::valid_sha256_hex(sha256) || !size_ok) {
-      ESP_LOGW(kTag, "POST /ota-url -> malformed verified-release fields");
-      send_html(req, render_form_page(
-                         "Release checksum fields are malformed; refused.", pw));
-      return ESP_OK;
-    }
+  if (!sha256.empty() || !size_text.empty()) {
+    ESP_LOGW(kTag, "POST /ota-url -> verified fields on the manual route");
+    send_html(req, render_form_page(
+                       "Release installs go through Check now on the "
+                       "Firmware page. This form is for a manual URL only.",
+                       pw));
+    return ESP_OK;
   }
 
   // Same downloader the settings row runs, so the two cannot drift.
-  const bool started =
-      verified_intent ? ota::start_pull(url, sha256, expected_size)
-                      : ota::start_pull(url);
+  const bool started = ota::start_pull(url);
   if (!started) {
     ESP_LOGE(kTag, "POST /ota-url -> could not start the download task");
     send_html(req, render_form_page("Device busy; try again.", pw));
@@ -735,7 +752,78 @@ esp_err_t update_get_handler(httpd_req_t* req) {
   // No check is run on load: opening the page should not reach out to the
   // network, and a rate-limited API answer would be a confusing thing to greet
   // someone with.
-  send_html(req, render_update_page(pw, {}, {}, {}, 0, {}));
+  send_html(req, render_update_page(pw, {}, {}, 0, {}));
+  return ESP_OK;
+}
+
+// The release install, as its own route: password-gated like the check,
+// then it consumes the board-side offer by generation and installs
+// exactly what that offer bound - tag, asset, URL, size, SHA-256 - all
+// deposited by this device's own check_latest_release(). Nothing else in
+// the request body is consulted, so a stale tab, a replayed form, or an
+// edited hidden field can at worst spend the offer (one-time, expiring);
+// it cannot aim the download anywhere the check did not verify.
+esp_err_t update_install_post_handler(httpd_req_t* req) {
+  if (req->content_len == 0 || req->content_len >= kMaxFormBody) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+    return ESP_OK;
+  }
+  char buffer[kMaxFormBody];
+  size_t received = 0;
+  while (received < req->content_len) {
+    const int chunk = recv_with_bounded_retry(req, buffer + received,
+                                              req->content_len - received);
+    if (chunk <= 0) return ESP_FAIL;
+    received += static_cast<size_t>(chunk);
+  }
+  const std::string_view body(buffer, received);
+
+  std::string body_pw;
+  wifi_config::find_form_value(body, "pw", body_pw);
+  const std::string query_password = query_pw(req);
+  const std::string& pw = !query_password.empty() ? query_password : body_pw;
+  if (!portal_password_ok(pw)) {
+    ESP_LOGW(kTag, "POST /update-install -> wrong page password");
+    send_html(req, render_password_page(true));
+    return ESP_OK;
+  }
+
+  std::string gen_text;
+  wifi_config::find_form_value(body, "gen", gen_text);
+  char* end = nullptr;
+  const uint64_t generation =
+      gen_text.empty()
+          ? 0
+          : static_cast<uint64_t>(std::strtoull(gen_text.c_str(), &end, 10));
+  if (generation == 0 || end == nullptr || *end != '\0') {
+    ESP_LOGW(kTag, "POST /update-install -> malformed offer generation");
+    send_html(req, render_update_page(pw, "Offer expired; check again.", {}, 0,
+                                      {}));
+    return ESP_OK;
+  }
+
+  const ota::Offer offer = ota::consume_offer(generation);
+  if (offer.generation == 0) {
+    ESP_LOGW(kTag, "POST /update-install -> no live offer for generation");
+    send_html(req, render_update_page(pw, "Offer expired; check again.", {}, 0,
+                                      {}));
+    return ESP_OK;
+  }
+
+  if (!ota::start_pull(offer.url, offer.sha256_hex, offer.size, offer.tag)) {
+    ESP_LOGW(kTag, "POST /update-install -> could not start the download");
+    send_html(req, render_update_page(pw, "Device busy; try again.", {}, 0,
+                                      {}));
+    return ESP_OK;
+  }
+
+  ESP_LOGW(kTag, "POST /update-install -> verified download of %s started",
+           offer.tag.c_str());
+  httpd_resp_sendstr(req,
+                     "Downloading the verified release. Watch the display "
+                     "for progress. The device restarts on its own if the "
+                     "image is good, and stays on the current firmware if "
+                     "it is not.");
   return ESP_OK;
 }
 
@@ -771,13 +859,23 @@ esp_err_t update_post_handler(httpd_req_t* req) {
   // The install button is offered only for a release that is newer AND
   // verified (stable, exact app asset, trusted URL, published size+SHA-256
   // that fit the slot); check_latest_release decides that, and this does
-  // not second-guess it.
+  // not second-guess it. Offering deposits the board-side offer first,
+  // then renders from its generation - the page never carries the values
+  // worth trusting, only the number that claims them (ota_offer.hpp).
   const bool offered = release.update_available && release.verified;
-  const std::string url = offered ? release.firmware_url : std::string();
-  send_html(req, render_update_page(pw, release.message, url,
-                                    offered ? release.firmware_sha256
-                                            : std::string(),
-                                    offered ? release.firmware_size : 0, {}));
+  uint64_t generation = 0;
+  std::string url;
+  if (offered) {
+    ota::Offer offer;
+    offer.tag = release.version;
+    offer.asset_name = ota::expected_asset_name(release.version);
+    offer.url = release.firmware_url;
+    offer.size = release.firmware_size;
+    offer.sha256_hex = release.firmware_sha256;
+    generation = ota::publish_offer(std::move(offer));
+    url = generation != 0 ? release.firmware_url : std::string();
+  }
+  send_html(req, render_update_page(pw, release.message, url, generation, {}));
   return ESP_OK;
 }
 
@@ -788,6 +886,8 @@ const httpd_uri_t kUpdatePost = {"/update", HTTP_POST, update_post_handler,
 const httpd_uri_t kOtaPost = {"/ota", HTTP_POST, ota_post_handler, nullptr};
 const httpd_uri_t kOtaUrlPost = {"/ota-url", HTTP_POST, ota_url_post_handler,
                                  nullptr};
+const httpd_uri_t kUpdateInstallPost = {"/update-install", HTTP_POST,
+                                        update_install_post_handler, nullptr};
 #ifndef NDEBUG
 // 400x300, 1 bit per pixel. Static rather than stack: this runs on the HTTP
 // task, and 15 KiB is more than it has.
@@ -1147,6 +1247,7 @@ void portal_start() {
 
   const httpd_uri_t* routes[] = {&kRootGet,    &kRootPost,  &kOtaPost,
                                  &kOtaUrlPost, &kUpdateGet, &kUpdatePost,
+                                 &kUpdateInstallPost,
 #ifndef NDEBUG
                                  &kShotGet,    &kRestartPost, &kBeepPost,
                                  &kBeepSweepPost, &kDitherCardGet,
