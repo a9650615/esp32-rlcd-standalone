@@ -10,6 +10,9 @@
     .cap { font-size: 13.5px; fill: #24344d; }
   </style>
 
+  <!-- fixed light canvas so the dark text stays readable on any host theme -->
+  <rect x="0" y="0" width="760" height="480" fill="#ffffff"/>
+
   <text class="t h" x="380" y="34" text-anchor="middle">ESP32-S3-RLCD-4.2 — buttons &amp; USB-C</text>
   <text class="t sub" x="380" y="56" text-anchor="middle">Hardware Overview viewpoint · not to scale · original simplified diagram</text>
 
