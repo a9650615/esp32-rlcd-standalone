@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "board_buttons.hpp"
 #include "ui_strings.hpp"
 
 namespace ui {
@@ -179,7 +180,7 @@ class SettingsMenu {
   // Applies the item's own behaviour where that behaviour is purely local
   // (language cycling) and reports everything else for the caller to carry
   // out.
-  SettingsAction activate(int64_t button_us);
+  SettingsAction activate(const board::QueuedButtonEvent& press);
 
   // Reset on every entry, so the menu always opens on the first row instead of
   // wherever it was left days ago. The offer is cleared too: an update found
@@ -197,11 +198,11 @@ class SettingsMenu {
   uint64_t update_offer_generation() const { return update_offer_generation_; }
 
   // draw returns the time of the completed panel transfer, or zero on
-  // failure. A key sampled mid-transfer cannot answer this frame.
+  // failure. A press started during the transfer cannot answer this frame.
   template <typename Draw>
   bool render_update_frame(uint64_t generation, Draw draw) {
     const int64_t presented_us = draw();
-    if (presented_us == 0) {
+    if (presented_us <= 0) {
       hide_update_frame();
       return false;
     }

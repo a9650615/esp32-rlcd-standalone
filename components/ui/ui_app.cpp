@@ -305,8 +305,8 @@ void leave_settings(Runtime& runtime) {
   runtime.update_epoch = 0;
 }
 
-bool select_settings_item(Runtime& runtime, int64_t button_us) {
-  switch (runtime.settings.activate(button_us)) {
+bool select_settings_item(Runtime& runtime, const board::QueuedButtonEvent& press) {
+  switch (runtime.settings.activate(press)) {
     case SettingsAction::StartUpdateCheck:
       if (g_update_check_handler == nullptr) return false;
       runtime.update_epoch = ota::begin_check();
@@ -504,7 +504,7 @@ void timer_callback(lv_timer_t* timer) {
           runtime->context.settings_focus = runtime->settings.focused_index();
           settings_dirty = true;
         } else if (event == board::ButtonEvent::Next) {
-          if (select_settings_item(*runtime, queued.sampled_us)) {
+          if (select_settings_item(*runtime, queued)) {
             settings_dirty = true;
           }
         }

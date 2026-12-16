@@ -58,9 +58,9 @@ void button_poll_task(void*) {
     do {
       const int64_t sampled_us = esp_timer_get_time();
       const ButtonFilter::Events events = g_filter.sample(
-          gpio_get_level(kKey) == 0, gpio_get_level(kBoot) == 0);
+          gpio_get_level(kKey) == 0, gpio_get_level(kBoot) == 0, sampled_us);
       for (std::size_t index = 0; index < events.count; ++index) {
-        const QueuedButtonEvent event{events.events[index], sampled_us};
+        const QueuedButtonEvent& event = events.events[index];
         if (xQueueSend(g_queue, &event, 0) != pdTRUE) {
           ESP_LOGW(kTag, "button event queue full; dropping newest event");
         }
