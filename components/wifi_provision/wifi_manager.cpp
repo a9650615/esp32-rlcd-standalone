@@ -29,6 +29,10 @@ bool sta_associated_ = false;
 // mistaken for a failed connection attempt - it doesn't reach
 // handle_wifi_disconnected()/the retry counter, unlike a real disconnect.
 bool pending_reconfig_disconnect_ = false;
+// Set right before a deliberate esp_wifi_disconnect() whose resulting event
+// must be swallowed whole (failed-bring-up cleanup in SetupAp, where the AP
+// stays up): unlike pending_reconfig_disconnect_ it does not reconnect.
+bool swallow_next_disconnect_ = false;
 // The idle power-save policy, and the only place it is named. MIN_MODEM: the
 // radio sleeps between beacons and wakes for each DTIM, which keeps the
 // downlink latency of a log stream or an upload short. MAX_MODEM would sleep
@@ -118,6 +122,11 @@ void wifi_event_handler(void*, esp_event_base_t, int32_t event_id,
       if (err != ESP_OK) {
         ESP_LOGW(kTag, "esp_wifi_connect after reconfig failed: %s", esp_err_to_name(err));
       }
+      return;
+    }
+    if (swallow_next_disconnect_) {
+      swallow_next_disconnect_ = false;
+      ESP_LOGI(kTag, "sta disconnected (deliberate cleanup), swallowed");
       return;
     }
     const auto* event =
@@ -230,11 +239,22 @@ void wifi_manager_reconnect_sta() {
   connect_or_defer_until_disconnected();
 }
 
+void wifi_manager_disconnect_sta() {
+  if (!wifi_started_ || !sta_associated_) return;
+  swallow_next_disconnect_ = true;
+  const esp_err_t err = esp_wifi_disconnect();
+  if (err != ESP_OK) {
+    ESP_LOGW(kTag, "esp_wifi_disconnect (cleanup) failed: %s",
+             esp_err_to_name(err));
+  }
+}
+
 void wifi_manager_radio_off() {
   if (!wifi_started_) return;
   // Before the stop, so the events it raises are recognised as deliberate.
   wifi_started_ = false;
   pending_reconfig_disconnect_ = false;
+  swallow_next_disconnect_ = false;
   const esp_err_t err = esp_wifi_stop();
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_stop failed: %s", esp_err_to_name(err));

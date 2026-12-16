@@ -61,6 +61,10 @@ void wifi_manager_reconnect_sta();
 // swallowed here rather than reaching the retry counter, which would otherwise
 // answer a deliberate stop by reconnecting.
 void wifi_manager_radio_off();
+// Drops only the station association (AP stays up), swallowing the
+// resulting disconnect event. For the shell's failed-bring-up cleanup
+// while a demanded AP mode is active. No-op when no station is associated.
+void wifi_manager_disconnect_sta();
 // Modem sleep off while a stream needs the radio awake, on (the idle policy,
 // kIdlePowerSave in wifi_manager.cpp) otherwise. The only place power save is
 // decided: remembering "what it was" somewhere else and restoring it is how a
@@ -80,6 +84,15 @@ std::string current_status_text();
 std::string current_portal_password();
 // Called from the POST handler on a valid submission.
 void handle_credentials_saved(const wifi_config::Credentials& creds);
+// Renews the bounded setup radio demand while SetupAp: called on portal
+// activity so only genuine idleness (no candidate between the phone and
+// the board) lets the demand lapse and the radio go back to sleep.
+void renew_setup_demand();
+// Blocks until the station holds an address (the background APSTA connect
+// in SetupAp included) or the timeout passes. For portal operations that
+// need the LAN/internet from inside setup, where connectivity's
+// wait_online() alone cannot distinguish "AP serving" from "station up".
+bool wait_for_sta_ip(uint32_t timeout_ms);
 
 // --- portal.cpp ---
 // HTTP server + wildcard DNS responder; only while SetupAp is active.

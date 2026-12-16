@@ -246,6 +246,11 @@ esp_err_t Session::write(const uint8_t* data, std::size_t length) {
   if (finished_) return ESP_ERR_INVALID_STATE;
   if (data == nullptr || length == 0) return ESP_OK;
 
+  // Bytes arriving are activity: renew the bounded link hold on every
+  // chunk, so the lapse that bounds a stalled transfer can never cut one
+  // that is still moving, however long the whole transfer takes.
+  hold_link();
+
   if (!prefix_.ready()) {
     prefix_.feed(data, length);
     if (!prefix_.ready()) {

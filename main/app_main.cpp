@@ -169,8 +169,50 @@ void ota_guard_task(void*) {
   vTaskDelete(nullptr);
 }
 
-// How long the settings update row keeps the radio up.
+// How long one settings update check may keep the radio up while it runs.
+// This is the lapse bound, not a linger: the check releases its demand
+// when it finishes (online, offline, or superseded), so the bound only has
+// to cover a hung check, never the minutes after a completed one. Five
+// minutes matches the other operator windows on this board (boot window,
+// setup demand).
 constexpr uint32_t kOperatorWindowMs = 5 * 60 * 1000;
+
+// The operator demand is reference-counted at this owner: the policy hold
+// slot is a single state (idempotent by design), so two overlapping checks
+// sharing one slot would let the first finisher's release drop the link
+// under the second. Each check acquires on start and releases on every
+// exit path; only the last release drops the slot.
+connectivity::HoldId operator_hold_id() {
+  static const connectivity::HoldId id =
+      connectivity::add_hold("operator", connectivity::Need::Online);
+  return id;
+}
+
+SemaphoreHandle_t operator_mutex() {
+  static StaticSemaphore_t storage;
+  static SemaphoreHandle_t mutex =
+      xSemaphoreCreateMutexStatic(&storage);
+  return mutex;
+}
+
+int g_operator_refs = 0;
+
+void acquire_operator_window() {
+  xSemaphoreTake(operator_mutex(), portMAX_DELAY);
+  ++g_operator_refs;
+  xSemaphoreGive(operator_mutex());
+  // Every acquire (re)asserts the bound; the policy keeps the later
+  // deadline, so overlapping checks extend rather than shorten it.
+  connectivity::hold_for(operator_hold_id(), kOperatorWindowMs);
+}
+
+void release_operator_window() {
+  bool last = false;
+  xSemaphoreTake(operator_mutex(), portMAX_DELAY);
+  if (g_operator_refs > 0 && --g_operator_refs == 0) last = true;
+  xSemaphoreGive(operator_mutex());
+  if (last) connectivity::release(operator_hold_id());
+}
 
 // Runs one release check and reports the outcome to the settings page. Its own
 // task because the check is a blocking HTTPS round trip and the caller is the
@@ -350,18 +392,24 @@ void update_check_task(void* argument) {
   const uint64_t epoch = *requested_epoch;
   delete requested_epoch;
   // Pressing this row is the way a person brings a board that is offline onto
-  // the network on purpose, so the check is also an online window: the link
-  // comes up for the check and stays for kOperatorWindowMs, long enough to push
-  // firmware, read the log or install what the check found. The only buttons
-  // involved are the ones that already open the settings menu (BOOT held) and
-  // choose its update row (BOOT).
-  static const connectivity::HoldId window =
-      connectivity::add_hold("operator", connectivity::Need::Online);
-  connectivity::hold_for(window, kOperatorWindowMs);
+  // the network on purpose: the check takes the operator demand at start,
+  // waits (bounded) for the link it just asked for, and releases the demand
+  // on every exit below - completed, no network, or superseded by leaving
+  // the settings menu. Installing what the check found takes its own
+  // demand in the pull task, so nothing needs to linger after the check.
+  acquire_operator_window();
   if (!connectivity::wait_online(30'000)) {
     ESP_LOGW(kTag, "update check: the network did not come up");
-  }
-  {
+    if (!ota::complete_check(epoch, "No network - check Wi-Fi setup")) {
+      ESP_LOGI(kTag, "update check epoch=%llu superseded",
+               static_cast<unsigned long long>(epoch));
+    }
+  } else if (!ota::read_check(epoch)) {
+    // Cancelled (settings left) or superseded while waiting: release the
+    // demand below without spending a request nobody is waiting for.
+    ESP_LOGI(kTag, "update check epoch=%llu superseded before request",
+             static_cast<unsigned long long>(epoch));
+  } else {
     const ota::ReleaseInfo release = ota::check_latest_release();
     ESP_LOGI(kTag, "update check: ok=%d newer=%d version=%s", release.ok,
              release.update_available, release.version.c_str());
@@ -372,6 +420,7 @@ void update_check_task(void* argument) {
                static_cast<unsigned long long>(epoch));
     }
   }
+  release_operator_window();
   vTaskDeleteWithCaps(nullptr);
 }
 

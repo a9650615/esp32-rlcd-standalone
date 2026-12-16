@@ -159,6 +159,7 @@ struct FakeClient {
   bool closed = false;
 };
 
+bool g_wait_online = true;
 bool g_timer_create_fails = false;
 bool g_timer_start_fails = false;
 bool g_restart_requested = false;
@@ -219,6 +220,7 @@ void reset() {
   g_override_after_reads = 0;
   g_next_slot_reads = 0;
   g_restart_requested = false;
+  g_wait_online = true;
   g_delayed_restart_tasks = 0;
   g_task_fails_remaining = 0;
   reset_semaphores();
@@ -263,6 +265,7 @@ void script_hops(std::vector<Hop> hops) {
 int hops_consumed() { return g_hops_consumed; }
 std::string last_client_url() { return g_last_url; }
 
+void set_wait_online(bool online) { g_wait_online = online; }
 void set_timer_create_fails(bool fails) { g_timer_create_fails = fails; }
 void set_timer_start_fails(bool fails) { g_timer_start_fails = fails; }
 bool restart_requested() { return g_restart_requested; }
@@ -929,6 +932,11 @@ void release(HoldId id) {
   log_event("link_release");
 }
 
+bool hold_active(HoldId id) {
+  (void)id;
+  return true;  // stub holds never lapse
+}
+
 void hold(HoldId id) {
   (void)id;
   log_event("link_hold");
@@ -937,7 +945,7 @@ void hold(HoldId id) {
 bool wait_online(uint32_t timeout_ms) {
   (void)timeout_ms;
   log_event("wait_online");
-  return true;
+  return g_wait_online;
 }
 
 }  // namespace connectivity

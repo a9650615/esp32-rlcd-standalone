@@ -201,6 +201,59 @@ HOST_TEST(the_backoff_doubles_up_to_its_cap_and_a_success_clears_it) {
   EXPECT_TRUE(p.decide(0).batch_due);
 }
 
+// The Setup demand lifecycle, at the policy level with a fake clock: from
+// sleep (nothing due, nothing held) entering setup takes a timed hold that
+// brings the radio up and wakes the shell at its lapse; at the lapse the
+// radio goes back to sleep and the next wake is the next scheduled source.
+HOST_TEST(setup_demand_wakes_radio_from_sleep_and_lapses_back_to_sleep) {
+  Policy p;
+  const int weather = p.add_source("weather");
+  p.set_due(weather, 60 * kMin);
+  const int setup = p.add_hold("setup", Need::Online);
+  // Sleeping: radio off, next wake is the scheduled batch.
+  auto d = p.decide(10 * kMin);
+  EXPECT_TRUE(!d.link_up);
+  // KEY long-press enters setup: the demand comes up at once.
+  const connectivity::Ms entered = 10 * kMin;
+  const connectivity::Ms lapse = entered + 5 * kMin;
+  p.hold(setup, lapse);
+  d = p.decide(entered);
+  EXPECT_TRUE(d.link_up);
+  EXPECT_EQ(d.wake_ms, lapse);
+  EXPECT_TRUE(p.decide(lapse - 1).link_up);
+  // Idle past the lapse with no renewal: back to the original schedule.
+  d = p.decide(lapse);
+  EXPECT_TRUE(!d.link_up);
+  EXPECT_EQ(d.wake_ms, 60 * kMin);
+}
+
+// Portal activity and transfer progress renew the same demand; a renewal
+// extends the lapse instead of moving it earlier, so active work is never
+// cut by a timer set when the operation merely started.
+HOST_TEST(demand_renewal_extends_past_the_original_lapse) {
+  Policy p;
+  const int setup = p.add_hold("setup", Need::Online);
+  p.hold(setup, 100 * 1000);
+  // Activity at t=90s renews for another 100s.
+  p.hold(setup, 90 * 1000 + 100 * 1000);
+  EXPECT_TRUE(p.decide(150 * 1000).link_up);
+  EXPECT_TRUE(!p.decide(190 * 1000).link_up);
+}
+
+// Two explicit operations at once: leaving one (releasing its demand) must
+// not drop the link under the other.
+HOST_TEST(releasing_one_operations_demand_keeps_the_other) {
+  Policy p;
+  const int setup = p.add_hold("setup", Need::Online);
+  const int ota = p.add_hold("ota", Need::Online);
+  p.hold(setup, kForever);
+  p.hold(ota, kForever);
+  p.release(setup);
+  EXPECT_TRUE(p.decide(1000).link_up);
+  p.release(ota);
+  EXPECT_TRUE(!p.decide(1000).link_up);
+}
+
 HOST_TEST(tables_refuse_a_ninth_source_rather_than_overrun) {
   Policy p;
   for (int i = 0; i < Policy::kMaxSources; ++i) EXPECT_TRUE(p.add_source("s") >= 0);

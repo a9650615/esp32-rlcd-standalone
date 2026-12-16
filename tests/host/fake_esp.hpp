@@ -51,6 +51,7 @@ int delayed_restart_tasks();  // fallback tasks created via xTaskCreate
 // --- SHA-256 fault injection --------------------------------------------------
 void set_sha_fails_at(int stage);  // 0 none, 1 starts, 2 update, 3 finish
 
+void set_wait_online(bool online);  // connectivity::wait_online() result (default true)
 void set_task_create_fails(bool fails);
 bool has_last_task();
 void run_last_task(int task_id);  // Runs the last xTaskCreate'd fn as `task_id`; catches fake esp_restart.

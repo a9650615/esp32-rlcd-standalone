@@ -486,11 +486,18 @@ void pull_task(void* argument) {
   // bring the link up before the download needs it, and let go of it when it
   // is over - a Session takes the same hold once the image starts arriving.
   hold_link();
+  // Waiting is bounded and its failure is the operation's outcome: firing
+  // the download at a stack with no route only converts "no network"
+  // into a misleading transport error seconds later. The failure cleanup
+  // below (demand + permit release, in order) handles this path too.
+  PullResult result = PullResult::TransportFailed;
   if (!connectivity::wait_online(30'000)) {
     ESP_LOGW(kTag, "no network for the pull");
+    report_failure("No network; firmware not downloaded");
+  } else {
+    result = pull_from_url(request->url, request->sha256_hex, request->size,
+                           request->tag);
   }
-  const PullResult result = pull_from_url(request->url, request->sha256_hex,
-                                          request->size, request->tag);
   if (result == PullResult::Armed) {
     ESP_LOGW(kTag, "pulled firmware armed; restarting");
     esp_restart();  // Does not return; the write lock stays held to reset.

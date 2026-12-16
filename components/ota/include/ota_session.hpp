@@ -36,8 +36,10 @@ void publish_progress(const app_core::OtaData& data);
 // A firmware transfer keeps the radio up for exactly as long as a Session
 // exists, and for a pull, the task that feeds one. Both routes share this one
 // hold, so "the link stays up while firmware is moving" is a statement made in
-// a single place. Bounded: a transfer that never ends lets the radio go after
-// kOtaHoldMs rather than holding it for good.
+// a single place. Bounded idle, not bounded total: Session::write() renews
+// the hold on every chunk, so a transfer still moving is never cut, while
+// one that stalls lets the radio go kOtaHoldMs after its last byte rather
+// than holding it for good.
 inline constexpr unsigned kOtaHoldMs = 15 * 60 * 1000;
 void hold_link();
 void release_link();

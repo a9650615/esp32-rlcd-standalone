@@ -187,7 +187,13 @@ void StateMachine::on_setup_gesture() {
 }
 
 void StateMachine::on_radio_down() {
-  if (state_ == State::Connecting || state_ == State::Connected) {
+  // Setup ends too: the shell only calls this when the policy says the link
+  // should be off (the setup demand lapsed idle or was released), and an AP
+  // exempted from that would keep the radio up forever after an abandoned
+  // setup. While setup is demanded the policy keeps the link up, so this
+  // never arrives mid-setup.
+  if (state_ == State::Connecting || state_ == State::Connected ||
+      state_ == State::SetupAp) {
     state_ = State::Offline;
     retries_ = 0;
   }

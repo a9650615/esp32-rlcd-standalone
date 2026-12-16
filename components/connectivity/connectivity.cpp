@@ -283,6 +283,11 @@ void release(HoldId id) {
   wake_task();
 }
 
+bool hold_active(HoldId id) {
+  Lock lock;
+  return g_policy.held(id, now_ms());
+}
+
 bool wait_online(uint32_t timeout_ms) {
   if (g_events == nullptr) return false;
   return (xEventGroupWaitBits(g_events, kOnlineBit, pdFALSE, pdTRUE,

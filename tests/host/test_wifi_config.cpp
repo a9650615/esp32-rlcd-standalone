@@ -328,13 +328,19 @@ HOST_TEST(state_machine_radio_down_and_up_round_trip_through_offline) {
   EXPECT_EQ(machine.retries(), 0);
 }
 
-HOST_TEST(state_machine_radio_down_never_ends_setup) {
+// Radio-down ends setup: connectivity only calls down() when the policy
+// says the link should be off (the setup demand lapsed idle, or every
+// demand was released), and the AP must go away with the radio instead of
+// being exempted from arbitration forever. While the setup demand is held
+// the policy keeps the link up, so down() never arrives mid-setup.
+HOST_TEST(state_machine_radio_down_ends_setup_when_the_radio_goes_off) {
   StateMachine machine(true);
   machine.on_setup_gesture();
+  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
   machine.on_radio_down();
-  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
+  EXPECT_TRUE(machine.state() == StateMachine::State::Offline);
   machine.on_radio_up();
-  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
+  EXPECT_TRUE(machine.state() == StateMachine::State::Connecting);
 }
 
 HOST_TEST(state_machine_gesture_from_offline_enters_setup) {

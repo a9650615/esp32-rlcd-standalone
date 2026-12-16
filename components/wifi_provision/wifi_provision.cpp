@@ -43,9 +43,44 @@ DisconnectReason last_disconnect_reason_ = DisconnectReason::None;
 bool portal_active_ = false;
 SemaphoreHandle_t mutex_ = nullptr;
 esp_timer_handle_t connect_timeout_timer_ = nullptr;
+// The setup radio demand, registered in start() and taken/released by
+// apply_state_and_publish() as the state machine enters/leaves SetupAp (and
+// for the reconnect that follows leaving setup). Bounded by kSetupDemandMs
+// so an abandoned setup lapses back to the scheduled-sleep behaviour
+// instead of holding the AP open forever.
+connectivity::HoldId setup_hold_ = -1;
+// How long one setup demand lasts without renewal. Reuses the existing
+// 5-minute windows (connectivity::kBootWindowMs, the operator window in
+// app_main) rather than a new number: entering setup, joining the AP and
+// submitting the portal form are the same "a person at the board" minute
+// scale those windows already sanction. Portal activity renews it (see
+// renew_setup_demand()), so only genuine idleness lapses it.
+constexpr uint32_t kSetupDemandMs = connectivity::kBootWindowMs;
+bool has_credentials_ = false;
+// STA has an address, tracked separately from the state machine because in
+// SetupAp the station connects in the background (APSTA) without leaving
+// setup: the AP is what the phone is joined to, the LAN address is what
+// makes the board reachable at its home-network address while it is up.
+bool sta_has_ip_ = false;
+// Background STA attempts while in SetupAp, bounded by the same retry
+// budget the Connecting state uses.
+int setup_sta_retries_ = 0;
+// The state the last apply_state_and_publish() acted on, so entering and
+// leaving SetupAp are recognised as transitions (AP start, password
+// regeneration, demand take/release) rather than re-detected from flags
+// that were never reset. Seeded Offline: a boot that starts in SetupAp
+// (no saved credentials) reads as entering it on the first apply.
+wifi_config::StateMachine::State last_applied_state_ =
+    wifi_config::StateMachine::State::Offline;
+// True between wifi_manager_start_ap() and the AP going away (Connected
+// transition via stop_ap, or radio_off via link_down). Distinct from
+// portal_active_ (the HTTP server, started once and left running): the AP
+// must be restartable on every setup entry, including after an idle lapse
+// stopped the radio.
+bool ap_started_ = false;
 // What link_up() waits on, set by apply_state_and_publish() so that the state
-// machine stays the one source of truth: kLinkUp while Connected, kLinkGaveUp
-// while the board has stopped trying (Offline, or SetupAp).
+// machine stays the one source of truth: kLinkUp while the station holds an
+// address, kLinkGaveUp while the board has stopped trying (Offline).
 EventGroupHandle_t link_events_ = nullptr;
 constexpr EventBits_t kLinkUp = 1U << 0;
 constexpr EventBits_t kLinkGaveUp = 1U << 1;
@@ -89,6 +124,7 @@ std::string status_for_state() {
     case State::Offline:
       return "Offline";
     case State::SetupAp:
+      if (sta_has_ip_) return "Connected";
       switch (last_disconnect_reason_) {
         case DisconnectReason::AuthFailure:
           return "Wrong password - try again";
@@ -122,11 +158,30 @@ void connect_timeout_cb(void*) {
   handle_wifi_disconnected(DisconnectReason::Timeout);
 }
 
-// Starts/stops the AP + portal to match the current state and republishes
-// the snapshot. Mutex must be held by the caller.
+// Starts/stops the AP + portal to match the current state, takes/releases
+// the setup radio demand on the transitions that bracket setup, and
+// republishes the snapshot. Mutex must be held by the caller.
+//
+// This is the single funnel every state change passes through (gestures,
+// wifi/ip events, credentials saved, radio up/down), which is what makes
+// it the right place for the demand: entering SetupAp from sleep wakes the
+// radio through connectivity like every other explicit operation, instead
+// of relying on esp_wifi_start() side effects that the connectivity shell
+// then races or exempts.
 void apply_state_and_publish() {
   using State = wifi_config::StateMachine::State;
+  // A station address obtained while in SetupAp (background APSTA connect)
+  // completes a Connecting state reached by leaving setup: the gesture
+  // toggled out administratively, but the link the toggle asked for is
+  // already up, so Connecting would otherwise wait for an event that
+  // already fired.
+  if (state_machine_->state() == State::Connecting && sta_has_ip_) {
+    const State before_promotion = state_machine_->state();
+    state_machine_->on_connected();
+    log_transition("sta_ip_already_held", before_promotion);
+  }
   const State state = state_machine_->state();
+  const State prev = last_applied_state_;
 
   if (state == State::Connecting) {
     // (Re-)arm the bound on this attempt; stop first since starting an
@@ -143,7 +198,12 @@ void apply_state_and_publish() {
   }
 
   if (state == State::SetupAp) {
-    if (!portal_active_) {
+    if (prev != State::SetupAp) {
+      // Entering setup (gesture, boot without credentials, or the
+      // retry-budget fallback): fresh page password every entry, AP
+      // (re)started even if an earlier idle lapse stopped the radio, and
+      // the bounded setup demand taken so the connectivity shell holds
+      // the radio up for exactly as long as setup is active.
       if (ap_ssid_.empty()) {
         ap_ssid_ = wifi_config::setup_ap_ssid(wifi_manager_ap_mac());
       }
@@ -152,11 +212,29 @@ void apply_state_and_publish() {
       portal_password_ =
           wifi_config::format_passphrase(random_bytes, sizeof(random_bytes));
       wifi_manager_start_ap(ap_ssid_);
-      portal_start();
-      portal_active_ = true;
+      ap_started_ = true;
+      if (!portal_active_) {
+        portal_start();
+        portal_active_ = true;
+      }
+      setup_sta_retries_ = 0;
+      if (setup_hold_ >= 0) {
+        connectivity::hold_for(setup_hold_, kSetupDemandMs);
+      }
+      // With saved credentials the station connects in the background
+      // (APSTA): the board stays the AP the phone joined, and also
+      // reachable at its LAN address. Without credentials there is no
+      // station to bring up and the AP alone is the useful radio mode.
+      if (has_credentials_ && !sta_has_ip_) {
+        wifi_manager_reconnect_sta();
+      }
+    } else if (setup_hold_ >= 0) {
+      // Progress inside setup (station connected/lost) is activity: renew
+      // the idle bound rather than letting it fire mid-provisioning.
+      connectivity::hold_for(setup_hold_, kSetupDemandMs);
     }
   } else if (state == State::Connected) {
-    if (portal_active_) {
+    if (ap_started_) {
       // The AP goes away; the HTTP server stays. It is what a firmware push
       // from a machine on the same network arrives at, and leaving it up is
       // what makes that need no button to enable.
@@ -165,23 +243,46 @@ void apply_state_and_publish() {
       // set, portal_password_ok() refuses everything, so the only route that
       // still answers is the upload - and that one asks the board.
       wifi_manager_stop_ap();
-    } else {
+      ap_started_ = false;
+    }
+    if (!portal_active_) {
       portal_start();
       portal_active_ = true;
     }
     portal_password_.clear();
+    sta_has_ip_ = true;
+    if (setup_hold_ >= 0) connectivity::release(setup_hold_);
+  } else if (state == State::Offline) {
+    // Radio is off (link_down stopped it before this apply, or it never
+    // started): no AP can be serving and no station holds an address.
+    ap_started_ = false;
+    sta_has_ip_ = false;
+    if (setup_hold_ >= 0) connectivity::release(setup_hold_);
+  } else if (state == State::Connecting && prev == State::SetupAp) {
+    // Leaving setup (gesture toggle-out or credentials just saved) asks
+    // for the station link now: take the same bounded demand for the
+    // reconnect. Connected/Offline transitions above release it; the
+    // lapse is the backstop if neither arrives. The shell drives the
+    // association from here (link_up), never a direct kick racing it.
+    if (setup_hold_ >= 0) {
+      connectivity::hold_for(setup_hold_, kSetupDemandMs);
+    }
   }
+  last_applied_state_ = state;
 
   if (link_events_ != nullptr) {
     xEventGroupClearBits(link_events_, kLinkUp | kLinkGaveUp);
-    if (state == State::Connected) {
+    if (sta_has_ip_ || state == State::Connected) {
       xEventGroupSetBits(link_events_, kLinkUp);
-    } else if (state == State::Offline || state == State::SetupAp) {
+    } else if (state == State::Offline) {
       xEventGroupSetBits(link_events_, kLinkGaveUp);
     }
+    // Connecting and SetupAp-without-station-IP set neither: an attempt is
+    // in flight (or, with no credentials, no station attempt exists) and
+    // link_up()'s wait is bounded by its own timeout.
   }
   snapshot_.setup.active = (state == State::SetupAp);
-  snapshot_.setup.connected = (state == State::Connected);
+  snapshot_.setup.connected = sta_has_ip_ || state == State::Connected;
   snapshot_.setup.ap_ssid = ap_ssid_;
   snapshot_.setup.portal_password = portal_password_;
   snapshot_.setup.portal_url = ap_ssid_.empty() ? std::string{} : kPortalUrl;
@@ -221,6 +322,16 @@ esp_err_t start(const app_core::AppSnapshot& snapshot) {
 
   wifi_config::Credentials creds;
   const bool has_creds = nvs_load(creds);
+  has_credentials_ = has_creds;
+  // Registered before the first apply_state_and_publish() below, which is
+  // what takes the demand when the board boots straight into SetupAp (no
+  // saved credentials). Registration only records the slot in the policy;
+  // the connectivity task started after this component picks it up.
+  setup_hold_ = connectivity::add_hold("setup", connectivity::Need::Online);
+  if (setup_hold_ < 0) {
+    ESP_LOGE(kTag, "setup radio demand registration failed; setup will "
+                   "rely on direct AP start without arbitration");
+  }
   state_machine_.emplace(has_creds);
   ESP_LOGI(kTag, "start: has_creds=%d initial_state=%s", has_creds,
           state_name(state_machine_->state()));
@@ -241,10 +352,11 @@ void toggle_setup() {
   last_disconnect_reason_ = DisconnectReason::None;
   state_machine_->on_setup_gesture();
   log_transition("setup_gesture", old_state);
-  if (state_machine_->state() == wifi_config::StateMachine::State::Connecting) {
-    // Toggled out of setup with saved credentials: reconnect.
-    wifi_manager_reconnect_sta();
-  }
+  // No direct radio kick in either direction: entering SetupAp takes the
+  // setup demand in apply_state_and_publish() and leaving it takes the
+  // bounded reconnect demand, so the connectivity shell owns every
+  // association. Kicking reconnect_sta() here raced the shell, which
+  // could radio_off() a Connecting state it saw no demand for.
   apply_state_and_publish();
   unlock();
 }
@@ -253,6 +365,17 @@ void handle_wifi_connected() {
   lock();
   const auto old_state = state_machine_->state();
   last_disconnect_reason_ = DisconnectReason::None;
+  if (old_state == wifi_config::StateMachine::State::SetupAp) {
+    // Background station address in APSTA: record it (the LAN address is
+    // live) but stay in setup - the AP and its page are what the phone is
+    // using, and leaving setup here would tear the AP down mid-provision.
+    sta_has_ip_ = true;
+    setup_sta_retries_ = 0;
+    ESP_LOGI(kTag, "sta got ip in setup (APSTA); staying in SetupAp");
+    apply_state_and_publish();
+    unlock();
+    return;
+  }
   state_machine_->on_connected();
   log_transition("connected", old_state);
   apply_state_and_publish();
@@ -262,6 +385,22 @@ void handle_wifi_connected() {
 void handle_wifi_disconnected(DisconnectReason reason) {
   lock();
   const auto old_state = state_machine_->state();
+  if (old_state == wifi_config::StateMachine::State::SetupAp) {
+    // The background station dropped: forget the address and re-attempt
+    // within the setup retry budget. The AP, portal and setup state are
+    // untouched - a station failure while provisioning is not a reason to
+    // leave setup, and the retry cap plus the setup demand lapse bound
+    // how long background attempts can drain the battery.
+    sta_has_ip_ = false;
+    if (has_credentials_ &&
+        setup_sta_retries_ < wifi_config::StateMachine::kMaxRetries) {
+      ++setup_sta_retries_;
+      wifi_manager_reconnect_sta();
+    }
+    apply_state_and_publish();
+    unlock();
+    return;
+  }
   // Only a refused password is cured by setup. Anything else - out of range,
   // router off - ends the attempt Offline, and the next scheduled window tries
   // again; see StateMachine::on_disconnected().
@@ -407,8 +546,12 @@ void handle_credentials_saved(const wifi_config::Credentials& creds) {
   }
   const auto old_state = state_machine_->state();
   last_disconnect_reason_ = DisconnectReason::None;
+  has_credentials_ = true;
   state_machine_->on_credentials_saved();
   log_transition("credentials_saved", old_state);
+  // Applies the new station configuration (the driver's job); the
+  // association itself is then owned by the shell via the reconnect
+  // demand apply_state_and_publish() takes for Connecting-from-SetupAp.
   wifi_manager_connect_sta(creds);
   apply_state_and_publish();
   unlock();
@@ -420,19 +563,39 @@ bool link_up(uint32_t timeout_ms) {
   using State = wifi_config::StateMachine::State;
   lock();
   const State before = state_machine_->state();
-  if (before == State::Offline) {
-    state_machine_->on_radio_up();
-    log_transition("radio_up", before);
-    wifi_manager_reconnect_sta();
-    apply_state_and_publish();
+  switch (before) {
+    case State::Connected:
+      unlock();
+      return true;
+    case State::SetupAp:
+      if (!has_credentials_) {
+        // The AP is serving (started on setup entry) and no station
+        // exists to wait for: report not-up so wait_online() correctly
+        // never fires, and let the shell pace its retries. The setup
+        // demand, not this return value, is what keeps the AP's radio on.
+        unlock();
+        return false;
+      }
+      if (!sta_has_ip_) wifi_manager_reconnect_sta();
+      break;
+    case State::Connecting:
+      // Kick the attempt only while no address is held: after a radio
+      // stop nothing else re-associates (the event-driven kicks assume a
+      // running radio), and an associated-but-DHCP-pending station is
+      // re-kicked at most once per shell timeout, which connect_or_defer
+      // turns into one clean re-association.
+      if (!sta_has_ip_) wifi_manager_reconnect_sta();
+      break;
+    case State::Offline:
+      state_machine_->on_radio_up();
+      log_transition("radio_up", before);
+      wifi_manager_reconnect_sta();
+      apply_state_and_publish();
+      break;
   }
   unlock();
-  // SetupAp is its own radio mode and has nothing to wait for; Connecting waits
-  // here for the address or for the retry budget to run out.
-  if (before != State::SetupAp) {
-    xEventGroupWaitBits(link_events_, kLinkUp | kLinkGaveUp, pdFALSE, pdFALSE,
-                        pdMS_TO_TICKS(timeout_ms));
-  }
+  xEventGroupWaitBits(link_events_, kLinkUp | kLinkGaveUp, pdFALSE, pdFALSE,
+                      pdMS_TO_TICKS(timeout_ms));
   return station_has_ip();
 }
 
@@ -440,14 +603,42 @@ void link_down() {
   using State = wifi_config::StateMachine::State;
   lock();
   const State before = state_machine_->state();
-  // Setup keeps its radio: the access point is what the screen is offering.
-  if (before != State::SetupAp) {
-    state_machine_->on_radio_down();
-    wifi_manager_radio_off();
-    if (before != State::Offline) log_transition("radio_down", before);
-    apply_state_and_publish();
+  if (before == State::SetupAp && setup_hold_ >= 0 &&
+      connectivity::hold_active(setup_hold_)) {
+    // The shell abandons a failed bring-up by calling down() while the
+    // setup demand is still in force (e.g. no station address to wait
+    // for). That is cleanup, not a radio-off decision: drop only the
+    // station attempt and keep the demanded AP. A policy-decided off
+    // arrives here only after the demand lapsed/was released, and takes
+    // the full path below.
+    wifi_manager_disconnect_sta();
+    unlock();
+    return;
+  }
+  // No SetupAp exemption: a policy-decided off ends setup with the radio,
+  // which is what returns an abandoned setup to the scheduled-sleep
+  // behaviour instead of exempting its AP from arbitration forever.
+  state_machine_->on_radio_down();
+  wifi_manager_radio_off();
+  if (before != State::Offline) log_transition("radio_down", before);
+  apply_state_and_publish();
+  unlock();
+}
+
+void renew_setup_demand() {
+  lock();
+  if (state_machine_->state() == wifi_config::StateMachine::State::SetupAp &&
+      setup_hold_ >= 0) {
+    connectivity::hold_for(setup_hold_, kSetupDemandMs);
   }
   unlock();
+}
+
+bool wait_for_sta_ip(uint32_t timeout_ms) {
+  if (link_events_ == nullptr) return false;
+  return (xEventGroupWaitBits(link_events_, kLinkUp, pdFALSE, pdTRUE,
+                              pdMS_TO_TICKS(timeout_ms)) &
+          kLinkUp) != 0;
 }
 
 void link_set_streaming(bool streaming) { wifi_manager_set_streaming(streaming); }

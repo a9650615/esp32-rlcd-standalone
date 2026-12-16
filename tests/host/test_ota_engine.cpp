@@ -825,6 +825,53 @@ void test_release_json_field_gates() {
         "URL not exact for the tag: not verified");
 }
 
+// An explicit pull from sleep whose wait for the link times out must not
+// fire a request at a dead stack: no connection attempt, nothing armed,
+// the link demand and the write permit both released for the next attempt.
+void test_pull_without_network_releases_and_never_connects() {
+  fake::reset();
+  fake::set_current_task(1);
+  fake::set_wait_online(false);
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  fake::script_hops({ok_hop(image)});
+  CHECK(ota::start_pull("https://example.com/fw.bin"), "manual pull starts");
+  fake::run_last_task(2);  // pull task
+  CHECK(fake::log_contains("wait_online"), "pull waited for the link first");
+  CHECK(!fake::log_contains("http_init"),
+        "no network: the download is never attempted");
+  CHECK(fake::armed_slot().empty(), "no network: nothing armed");
+  CHECK(fake::log_count("link_release") >= 1,
+        "no network: the link demand is released");
+  CHECK(fake::semaphore_violations() == 0, "no semaphore violations");
+  fake::set_current_task(1);
+  CHECK(ota::claim_write_lock(),
+        "no network: write permit free for the next attempt");
+  ota::release_write_lock();
+}
+
+// An active transfer renews its link demand as bytes arrive, so the idle
+// lapse bound a stalled transfer dies by can never cut a transfer that is
+// still moving: every accepted chunk re-asserts the hold.
+void test_session_write_renews_link_hold() {
+  fake::reset();
+  fake::set_current_task(1);
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  {
+    ota::Session session(0);
+    const int after_ctor = fake::log_count("link_hold");
+    CHECK(after_ctor >= 1, "session takes the link hold at construction");
+    CHECK(session.write(image.data(), 100) == ESP_OK, "first chunk accepted");
+    CHECK(fake::log_count("link_hold") == after_ctor + 1,
+          "first chunk renews the link hold");
+    CHECK(session.write(image.data() + 100, image.size() - 100) == ESP_OK,
+          "remaining image accepted");
+    CHECK(fake::log_count("link_hold") == after_ctor + 2,
+          "second chunk renews the link hold again");
+  }
+  CHECK(fake::log_contains("link_release"),
+        "session destruction releases the link hold");
+}
+
 // Restart scheduling: timer first, dedicated one-shot task as fallback,
 // never a synchronous restart in the caller's context. Only when neither
 // can be created does it report false (the caller then tells the user to
@@ -892,6 +939,8 @@ int main() {
   test_flash_class_mismatch_refused_before_erase();
   test_psramless_device_refused_before_connect();
   test_release_json_field_gates();
+  test_pull_without_network_releases_and_never_connects();
+  test_session_write_renews_link_hold();
   test_schedule_restart_fallbacks();
   std::printf("ota_engine: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

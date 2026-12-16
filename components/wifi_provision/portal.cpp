@@ -367,6 +367,7 @@ int recv_with_bounded_retry(httpd_req_t* req, char* buffer, size_t max_len) {
 }
 
 esp_err_t root_get_handler(httpd_req_t* req) {
+  renew_setup_demand();
   const std::string pw = query_pw(req);
   if (portal_password_ok(pw)) {
     ESP_LOGI(kTag, "GET / -> setup form shown");
@@ -379,6 +380,7 @@ esp_err_t root_get_handler(httpd_req_t* req) {
 }
 
 esp_err_t root_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
   // The spec allows the password as a ?pw= query parameter too, not just
   // the hidden form field, so check that first.
   const std::string query_password = query_pw(req);
@@ -444,6 +446,9 @@ esp_err_t root_post_handler(httpd_req_t* req) {
 // iOS's captive-portal webview requires response content to recognize a
 // redirect; an empty 30x is not sufficient.
 esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
+  // A candidate joined the AP: that is exactly the activity between the
+  // phone and the board the idle bound measures, captive probes included.
+  renew_setup_demand();
   // Captive-portal probing hits this constantly (every associated client,
   // repeatedly); debug level keeps it out of the way while still available.
   // This handler fires for paths other than "/", so unlike the root routes
@@ -469,6 +474,7 @@ esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
 // is ota::Session's problem - it refuses to erase anything until the header
 // proves the upload is this project's firmware.
 esp_err_t ota_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
   // The shared firmware-write lock (ota_session.hpp), claimed at entry -
   // before the confirmation wait - so this upload can never run against
   // a pull (or a second upload) writing the same slot. Every failure
@@ -482,6 +488,13 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                         "Device busy; a firmware write is in progress");
     return ESP_OK;
   }
+  // The link must survive the confirmation wait below (up to
+  // kOtaConfirmTimeoutMs) before any Session exists to hold it: without
+  // this, a linger/operator lapse during the wait radios off under a
+  // prompt the user is about to answer. Released on every failure exit
+  // below, after Session cleanup where one exists - the same slot the
+  // Session itself holds, so the releases compose idempotently.
+  ota::hold_link();
   // Held across the confirmation so the bytes already off the wire are fed to
   // the Session once it exists. They must reach flash exactly once - the same
   // rule PrefixInspector follows internally.
@@ -529,6 +542,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
           ota::kImagePrefixBytes - preamble_len);
       if (received <= 0) {
         ESP_LOGE(kTag, "POST /ota -> transfer died before the header arrived");
+        ota::release_link();
         ota::release_write_lock();
         return ESP_FAIL;
       }
@@ -539,6 +553,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     if (info.verdict != ota::ImageVerdict::Ok) {
       const char* reason = ota::image_verdict_message(info.verdict);
       ESP_LOGE(kTag, "POST /ota -> refused before prompting: %s", reason);
+      ota::release_link();
       ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
@@ -569,6 +584,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
 #endif
     if (answer != ota::ConfirmResult::Accepted) {
       ESP_LOGW(kTag, "POST /ota -> not confirmed at the board");
+      ota::release_link();
       ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
                           "Not confirmed on the device");
@@ -599,6 +615,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
+      ota::release_link();
       ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
@@ -618,6 +635,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       // after the permit is already back.
       session.destroy();
       report_ota_failure("Upload interrupted");
+      ota::release_link();
       ota::release_write_lock();
       return ESP_FAIL;
     }
@@ -630,6 +648,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
+      ota::release_link();
       ota::release_write_lock();
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
@@ -657,6 +676,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     ESP_LOGE(kTag, "POST /ota -> %s (%s)", reason, esp_err_to_name(finished));
     report_ota_failure(reason);
     session.destroy();
+    ota::release_link();
     ota::release_write_lock();
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
     return ESP_OK;
@@ -685,6 +705,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
 }
 
 esp_err_t ota_url_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
   if (req->content_len == 0 || req->content_len >= kMaxFormBody) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
     return ESP_OK;
@@ -753,6 +774,7 @@ esp_err_t ota_url_post_handler(httpd_req_t* req) {
 }
 
 esp_err_t update_get_handler(httpd_req_t* req) {
+  renew_setup_demand();
   const std::string pw = query_pw(req);
   if (!portal_password_ok(pw)) {
     send_html(req, render_password_page(false));
@@ -773,6 +795,7 @@ esp_err_t update_get_handler(httpd_req_t* req) {
 // edited hidden field can at worst spend the offer (one-time, expiring);
 // it cannot aim the download anywhere the check did not verify.
 esp_err_t update_install_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
   if (req->content_len == 0 || req->content_len >= kMaxFormBody) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
     return ESP_OK;
@@ -826,6 +849,7 @@ esp_err_t update_install_post_handler(httpd_req_t* req) {
 // download: this is one small HTTPS GET, and the answer is what the page is
 // being re-rendered to show.
 esp_err_t update_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
   if (req->content_len == 0 || req->content_len >= kMaxFormBody) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
     return ESP_OK;
@@ -847,6 +871,19 @@ esp_err_t update_post_handler(httpd_req_t* req) {
   if (!portal_password_ok(pw)) {
     ESP_LOGW(kTag, "POST /update -> wrong page password");
     send_html(req, render_password_page(true));
+    return ESP_OK;
+  }
+
+  // The check needs the station (internet), which from sleep is the part
+  // of setup that has to come up first: wait bounded for the background
+  // APSTA address instead of firing TLS at a stack with no route. The
+  // bound is connectivity's existing association+DHCP window.
+  if (!wait_for_sta_ip(connectivity::kLinkUpTimeoutMs)) {
+    ESP_LOGW(kTag, "POST /update -> no station address; check not run");
+    send_html(req, render_update_page(
+                       pw, "No network reachable yet. If Wi-Fi is not set "
+                           "up, finish setup first, then check again.",
+                       0, {}));
     return ESP_OK;
   }
 

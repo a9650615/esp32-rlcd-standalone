@@ -96,8 +96,9 @@ class StateMachine {
   void on_disconnected(bool setup_would_help = true);
   void on_setup_gesture();
   void on_credentials_saved();
-  // The radio was switched off on purpose / is being switched on. Setup is
-  // never ended by either: its radio is what the setup page is for.
+  // The radio was switched off on purpose / is being switched on. Either
+  // ends setup as well: setup's radio is held by a connectivity demand, and
+  // radio-down means that demand lapsed or was released.
   void on_radio_down();
   void on_radio_up();
 

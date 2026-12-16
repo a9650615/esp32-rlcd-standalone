@@ -76,6 +76,11 @@ esp_err_t start(const LinkDriver& driver);
 void hold(HoldId id);
 void hold_for(HoldId id, uint32_t ms);
 void release(HoldId id);
+// Whether a hold is currently in force (taken and not yet lapsed/released).
+// For the link driver: when the shell abandons a failed bring-up it calls
+// down(), and a driver whose radio mode is itself demanded (the setup AP)
+// must be able to tell that cleanup apart from a policy-decided radio-off.
+bool hold_active(HoldId id);
 
 // Blocks until the link has an address or the timeout passes. Does not bring
 // the link up itself: take a hold first.
