@@ -138,6 +138,37 @@ debug route; the two patches apply cleanly together (checked with
 - Not done, by design: no device was flashed, no tag/release published,
   no online service installed, no real secret used.
 
+## Isolated-backend hardware test plan
+
+To exercise the release path on a real board **without** publishing a
+test version to the current public release:
+
+1. Create a throwaway private GitHub repository (the isolated backend).
+   The workflow is identical to a real release: tag a *higher* test
+   version than the board runs (e.g. board on 0.1.56 → test tag
+   `v0.1.57`), attach `layout_carousel-0.1.57.bin` built from a tree
+   whose `version.txt` says 0.1.57, and let GitHub publish its size and
+   `digest` for the asset. No test artifact ever touches
+   `a9650615/esp32-rlcd-standalone` releases.
+2. Build the board image from the candidate tree with the repository
+   re-pointed in a **local, untracked** `sdkconfig` only:
+   `CONFIG_OTA_RELEASE_REPO="<owner>/<isolated-repo>"`. Tracked defaults
+   keep pointing at the official repository.
+3. USB-flash that image (first-flash combo), boot, join Wi-Fi.
+4. Settings update row → check: expect the v0.1.57 offer (verified).
+   Press again to install: expect the SHA-256-verified log line, a
+   restart into `PENDING_VERIFY`, then valid at 0.1.57.
+5. Failure injections, each by publishing a variant asset to the
+   isolated repo and re-checking: wrong digest (expect refusal before
+   arming, board still on the running version), asset truncated
+   mid-download (host stops the transfer; expect refusal, running
+   version unchanged), and an image that boots but does not render or
+   reach the network (expect guard rollback to the previous slot).
+6. Delete the isolated repository when done. Nothing about the test —
+   its version, digest, or existence — is recorded in the official
+   repository, and the official repository setting is never changed in
+   tracked files.
+
 ## Still to verify on hardware
 
 The first-USB-to-OTA path has **not** been exercised end to end. Pending,

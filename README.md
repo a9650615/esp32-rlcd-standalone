@@ -134,7 +134,9 @@ the same rollback path:
 - **Settings-menu update row** (candidate) — BOOT long press opens the
   settings menu; the update row checks for, then installs, an image. This
   was started by someone holding the board, so it does not raise the
-  confirmation prompt below.
+  confirmation prompt below. For a GitHub release offer (next paragraph)
+  the row is pressed twice on purpose: once to check, once to install
+  what the check verified.
 - **LAN push** — `POST /ota` with the raw app `.bin` while the board is
   online. In a release build the board shows the offered version (read from
   the image itself, never claimed by the sender) and waits up to five
@@ -144,10 +146,32 @@ the same rollback path:
   by Kconfig default and compiled out under `NDEBUG`; never enable it on a
   network you do not control.
 
-**GitHub-release updates are not live yet.** The candidate tree contains a
-check-latest-release path, but it is still in development and has **not**
-been verified end-to-end against a published release asset. Until a release
-announces otherwise, do not rely on it; update by upload or URL pull above.
+**GitHub-release updates (candidate).** The board can check the official
+repository (`a9650615/esp32-rlcd-standalone`) for its latest stable
+release and install from it — via the settings-menu update row above, or
+the setup page's Firmware update page. Nothing happens unattended: no
+polling, no stored credentials, and installing always takes a second,
+explicit press after the check. A release is only offered when it is
+stable (drafts and prereleases never are), it attaches the expected app
+asset named `layout_carousel-<version>.bin`, and the size and SHA-256
+published in the release metadata are present and fit the update slot;
+the download is then held to that published size and checksum and the
+slot is armed only on an exact match. This is transport trust, not a
+signature scheme: TLS to GitHub plus the published size/checksum bind the
+bytes to what the release describes, but anyone who could publish a
+release to that repository could publish a matching pair — the image
+header checks above and the rollback guard remain the backstops. A
+newer-but-unverified offer is reported and refused, never silently
+installed. Downgrades are refused too (strictly-newer only), so e.g.
+candidate `0.1.56` will not accept the older published `v0.1.2`.
+
+Honest status: this path is implemented and covered by host tests and
+synthetic release metadata, but the candidate has **not** yet been
+verified end to end on hardware — first USB flash, then a GitHub check,
+install, and rollback are still to be exercised on a real board (see
+the release-notes draft's pending list). Until that passes, treat
+GitHub-release update as available-but-unproven and keep the upload
+routes above as your fallback.
 
 Every route refuses a wrong file before erasing anything. The first 112
 bytes decide: a JPEG dies on byte one, an image for another chip dies at
@@ -428,7 +452,13 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before sending a pull request.
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
-`firmware/upstream/` holds a copy of Waveshare's own factory image, fetched
-from their public repository and recorded with its source URL and SHA-256 in
-the accompanying `.json`. It is their work, not covered by this project's
-licence, and is kept only so the board can be restored to how it shipped.
+`firmware/upstream/` does **not** redistribute Waveshare's factory image:
+only its provenance manifest is tracked there (source URL, pinned commit,
+size, and SHA-256 in the accompanying `.json`). The image is Waveshare's
+work under terms this project has not confirmed a right to redistribute,
+so it is fetched from the upstream URL in that manifest — never from this
+repository — when a factory restore is needed. This project's own code
+and build artifacts are GPL-3.0-or-later (see [LICENSE](LICENSE)); the
+optional AirPlay support under `modules/` additionally depends on a
+private key that is not in this repository and is not part of the public
+build.
