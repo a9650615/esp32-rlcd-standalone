@@ -247,16 +247,77 @@ HOST_TEST(state_machine_gesture_from_setup_ap_returns_to_connecting_with_credent
   EXPECT_TRUE(machine.state() == StateMachine::State::Connecting);
 }
 
-HOST_TEST(state_machine_gesture_from_setup_ap_stays_without_credentials) {
+HOST_TEST(state_machine_gesture_from_setup_ap_goes_offline_without_credentials) {
+  // The KEY gesture exits setup either way; without credentials there is
+  // no station lifecycle to resume, so the board rests Offline until the
+  // next setup entry or scheduled window. (Staying in SetupAp left KEY
+  // with no way out of first setup.)
   StateMachine machine(false);
   machine.on_setup_gesture();
-  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
+  EXPECT_TRUE(machine.state() == StateMachine::State::Offline);
+}
+
+HOST_TEST(state_machine_setup_exit_targets_connecting_or_offline) {
+  StateMachine with_creds(true);
+  with_creds.on_setup_gesture();
+  EXPECT_TRUE(with_creds.state() == StateMachine::State::SetupAp);
+  with_creds.on_setup_exit();
+  EXPECT_TRUE(with_creds.state() == StateMachine::State::Connecting);
+
+  StateMachine without_creds(false);
+  without_creds.on_setup_exit();
+  EXPECT_TRUE(without_creds.state() == StateMachine::State::Offline);
+  // Outside SetupAp a setup exit is not a transition.
+  without_creds.on_connected();
+  without_creds.on_setup_exit();
+  EXPECT_TRUE(without_creds.state() == StateMachine::State::Connected);
+}
+
+HOST_TEST(setup_session_deadline_renew_and_due_boundary) {
+  wifi_config::SetupSession session;
+  EXPECT_TRUE(session.phase() == wifi_config::SetupSession::Phase::Idle);
+  EXPECT_TRUE(!session.due(0));
+  session.enter(1000, 300000);
+  EXPECT_TRUE(session.active());
+  EXPECT_EQ(session.deadline_ms(), 301000u);
+  EXPECT_TRUE(!session.due(300999));
+  EXPECT_TRUE(session.due(301000));
+  // User activity moves the deadline; idleness before it does not.
+  session.renew(200000, 300000);
+  EXPECT_EQ(session.deadline_ms(), 500000u);
+  EXPECT_TRUE(!session.due(301000));
+  EXPECT_TRUE(session.due(500000));
+  session.end();
+  EXPECT_TRUE(session.phase() == wifi_config::SetupSession::Phase::Idle);
+  EXPECT_TRUE(!session.due(999999999));
+  // Renewal after the end cannot resurrect a deadline.
+  session.renew(600000, 300000);
+  EXPECT_TRUE(!session.active());
+  EXPECT_TRUE(!session.due(600000));
+}
+
+HOST_TEST(setup_session_failure_is_terminal_until_reentry) {
+  wifi_config::SetupSession session;
+  session.enter(0, 300000);
+  session.fail();
+  EXPECT_TRUE(session.phase() == wifi_config::SetupSession::Phase::Failed);
+  EXPECT_TRUE(!session.active());
+  EXPECT_TRUE(!session.due(999999999));
+  session.renew(1000, 300000);  // no-op while Failed
+  EXPECT_TRUE(!session.active());
+  // The normal entrance again: enter() re-arms from Failed.
+  session.enter(2000, 300000);
+  EXPECT_TRUE(session.active());
+  EXPECT_EQ(session.deadline_ms(), 302000u);
 }
 
 HOST_TEST(state_machine_credentials_saved_moves_to_connecting_with_fresh_retries) {
   StateMachine machine(false);
   machine.on_setup_gesture();
-  EXPECT_TRUE(machine.state() == StateMachine::State::SetupAp);
+  // Without credentials the gesture exits setup to Offline (see the
+  // gesture test above); saving credentials from there still lands in
+  // Connecting with a fresh retry budget.
+  EXPECT_TRUE(machine.state() == StateMachine::State::Offline);
   machine.on_credentials_saved();
   EXPECT_TRUE(machine.state() == StateMachine::State::Connecting);
   EXPECT_EQ(machine.retries(), 0);

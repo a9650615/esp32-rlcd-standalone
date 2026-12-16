@@ -95,6 +95,11 @@ class StateMachine {
   // board's own, and a scheduled window must not leave the radio running.
   void on_disconnected(bool setup_would_help = true);
   void on_setup_gesture();
+  // Setup ended without the radio going off (idle timeout, credentials just
+  // saved): with credentials the station lifecycle continues as Connecting,
+  // without any there is nothing to connect to and the board rests Offline.
+  // No-op outside SetupAp.
+  void on_setup_exit();
   void on_credentials_saved();
   // The radio was switched off on purpose / is being switched on. Either
   // ends setup as well: setup's radio is held by a connectivity demand, and
@@ -106,6 +111,45 @@ class StateMachine {
   State state_;
   bool has_credentials_;
   int retries_ = 0;
+};
+
+// The one owner of a setup session's deadline. Pure: callers pass the
+// monotonic clock and drive the consequences (AP start/stop, radio demand,
+// timers); this class only decides Active/Failed/Idle and when the deadline
+// has passed, so the deadline is testable without the radio.
+//
+// renew() is for genuine user activity only (the portal being used, the
+// entry gesture itself). Background radio events - a station connecting or
+// dropping in the background APSTA attempt - must never call it: they are
+// not a person at the board, and counting them as activity held an
+// abandoned setup open indefinitely.
+class SetupSession {
+ public:
+  enum class Phase { Idle, Active, Failed };
+
+  // Starts a session expiring at now + duration. Also the re-entry path out
+  // of Failed: the same entrance retries from scratch.
+  void enter(uint64_t now_ms, uint64_t duration_ms);
+  // User activity: extends the deadline to now + duration. No-op unless
+  // Active (an idle or failed session has no deadline to move).
+  void renew(uint64_t now_ms, uint64_t duration_ms);
+  // Session over (exit, timeout, first-frame failure replaced by a retry):
+  // back to Idle with no deadline.
+  void end();
+  // The AP could not be started. Terminal until enter() is called again
+  // through the normal entrance; there is no silent retry.
+  void fail();
+
+  Phase phase() const { return phase_; }
+  bool active() const { return phase_ == Phase::Active; }
+  uint64_t deadline_ms() const { return deadline_ms_; }
+  bool due(uint64_t now_ms) const {
+    return phase_ == Phase::Active && now_ms >= deadline_ms_;
+  }
+
+ private:
+  Phase phase_ = Phase::Idle;
+  uint64_t deadline_ms_ = 0;
 };
 
 }  // namespace wifi_config

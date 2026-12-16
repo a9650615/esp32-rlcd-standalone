@@ -6,6 +6,7 @@
 // "current task" the test sets, mirroring tasks.c's owner assert.
 #include "fake_esp.hpp"
 
+#include <algorithm>
 #include <csetjmp>
 #include <cstdlib>
 #include <cstring>
@@ -17,17 +18,24 @@
 #include <esp_app_desc.h>
 #include <esp_crt_bundle.h>
 #include <esp_err.h>
+#include <esp_event.h>
 #include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_netif.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_psram.h>
+#include <esp_random.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
 #include <mbedtls/sha256.h>
+#include <nvs.h>
+#include <nvs_flash.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
@@ -35,6 +43,9 @@
 
 extern "C" void reset_semaphores();
 extern "C" void fake_reset_task_flags();
+extern "C" void fake_reset_timers();
+extern "C" void fake_reset_wifi();
+extern "C" void fake_reset_event_groups();
 
 // Live-allocation counter for leak assertions (engine binary only): every
 // C++ allocation in this process routes through these replacements.
@@ -165,6 +176,12 @@ bool g_timer_start_fails = false;
 bool g_restart_requested = false;
 int g_delayed_restart_tasks = 0;
 int g_task_fails_remaining = 0;
+// The connectivity holds behind the stub shell below: the real Policy over
+// the fake monotonic clock, so a hold_for() lapses exactly where the device
+// Policy says it does. Reset by fake::reset().
+connectivity::Policy g_stub_policy;
+std::map<std::string, std::string> g_nvs_store;
+uint32_t g_random_state = 0x2545F491;
 
 }  // namespace
 
@@ -223,8 +240,14 @@ void reset() {
   g_wait_online = true;
   g_delayed_restart_tasks = 0;
   g_task_fails_remaining = 0;
+  g_stub_policy = connectivity::Policy{};
+  g_nvs_store.clear();
+  g_random_state = 0x2545F491;
   reset_semaphores();
   fake_reset_task_flags();
+  fake_reset_timers();
+  fake_reset_wifi();
+  fake_reset_event_groups();
 }
 
 const std::vector<std::string>& log() { return g_log; }
@@ -711,8 +734,16 @@ namespace {
 struct FakeTimer {
   esp_timer_cb_t callback = nullptr;
   void* arg = nullptr;
+  int64_t deadline_us = 0;
+  bool active = false;
 };
+std::vector<FakeTimer*> g_timers;
 }  // namespace
+
+extern "C" void fake_reset_timers() {
+  for (FakeTimer* timer : g_timers) delete timer;
+  g_timers.clear();
+}
 
 extern "C" esp_err_t esp_timer_create(const esp_timer_create_args_t* args,
                                       esp_timer_handle_t* out_handle) {
@@ -720,6 +751,7 @@ extern "C" esp_err_t esp_timer_create(const esp_timer_create_args_t* args,
   auto* timer = new FakeTimer();
   timer->callback = args->callback;
   timer->arg = args->arg;
+  g_timers.push_back(timer);
   *out_handle = timer;
   log_event("timer_create");
   return ESP_OK;
@@ -727,24 +759,50 @@ extern "C" esp_err_t esp_timer_create(const esp_timer_create_args_t* args,
 
 extern "C" esp_err_t esp_timer_start_once(esp_timer_handle_t handle,
                                           uint64_t timeout_us) {
-  (void)timeout_us;
   if (g_timer_start_fails) return ESP_FAIL;
+  auto* timer = reinterpret_cast<FakeTimer*>(handle);
+  timer->deadline_us = g_now_us + static_cast<int64_t>(timeout_us);
+  timer->active = true;
   log_event("timer_start_once");
-  (void)handle;
   return ESP_OK;
 }
 
 extern "C" esp_err_t esp_timer_stop(esp_timer_handle_t handle) {
-  (void)handle;
+  reinterpret_cast<FakeTimer*>(handle)->active = false;
   log_event("timer_stop");
   return ESP_OK;
 }
 
 extern "C" esp_err_t esp_timer_delete(esp_timer_handle_t handle) {
-  delete reinterpret_cast<FakeTimer*>(handle);
+  auto* timer = reinterpret_cast<FakeTimer*>(handle);
+  g_timers.erase(std::remove(g_timers.begin(), g_timers.end(), timer),
+                 g_timers.end());
+  delete timer;
   log_event("timer_delete");
   return ESP_OK;
 }
+
+namespace fake {
+
+void advance_ms(uint64_t ms) {
+  g_now_us += static_cast<int64_t>(ms) * 1000;
+  // Fire due one-shot timers earliest first. A callback may arm/stop other
+  // timers (provision's apply paths do), so re-scan from scratch each time.
+  for (int guard = 0; guard < 1000; ++guard) {
+    FakeTimer* due = nullptr;
+    for (FakeTimer* timer : g_timers) {
+      if (timer->active && timer->deadline_us <= g_now_us &&
+          (due == nullptr || timer->deadline_us < due->deadline_us)) {
+        due = timer;
+      }
+    }
+    if (due == nullptr) return;
+    due->active = false;
+    due->callback(due->arg);
+  }
+}
+
+}  // namespace fake
 
 // --------------------------------------------------------------- FreeRTOS
 struct FakeSemaphore {
@@ -913,32 +971,278 @@ extern "C" void vTaskDelay(TickType_t ticks) {
   log_event("task_delay");
 }
 
-// ------------------------------------------------------------ connectivity
-namespace connectivity {
+// ------------------------------------------------------------ event groups
+namespace {
+struct FakeEventGroupImpl {
+  EventBits_t bits = 0;
+};
+std::vector<std::unique_ptr<FakeEventGroupImpl>> g_event_groups;
+}  // namespace
 
-int add_hold(const char* name, Need need) {
-  (void)name; (void)need;
-  static int next_id = 1;
-  return next_id++;
+extern "C" void fake_reset_event_groups() { g_event_groups.clear(); }
+
+extern "C" EventGroupHandle_t xEventGroupCreate(void) {
+  auto group = std::unique_ptr<FakeEventGroupImpl>(new FakeEventGroupImpl());
+  EventGroupHandle_t handle = reinterpret_cast<EventGroupHandle_t>(group.get());
+  g_event_groups.push_back(std::move(group));
+  log_event("event_group_create");
+  return handle;
 }
 
+extern "C" EventBits_t xEventGroupSetBits(EventGroupHandle_t group, EventBits_t bits) {
+  auto* impl = reinterpret_cast<FakeEventGroupImpl*>(group);
+  impl->bits |= bits;
+  return impl->bits;
+}
+
+extern "C" EventBits_t xEventGroupClearBits(EventGroupHandle_t group, EventBits_t bits) {
+  auto* impl = reinterpret_cast<FakeEventGroupImpl*>(group);
+  impl->bits &= ~bits;
+  return impl->bits;
+}
+
+extern "C" EventBits_t xEventGroupWaitBits(EventGroupHandle_t group,
+                                           EventBits_t bits_to_wait,
+                                           BaseType_t clear_on_exit,
+                                           BaseType_t wait_for_all,
+                                           TickType_t ticks_to_wait) {
+  (void)ticks_to_wait;  // waits never block on the fake clock
+  auto* impl = reinterpret_cast<FakeEventGroupImpl*>(group);
+  const EventBits_t before = impl->bits;
+  const bool satisfied = wait_for_all
+                             ? ((before & bits_to_wait) == bits_to_wait)
+                             : ((before & bits_to_wait) != 0);
+  if (satisfied && clear_on_exit) impl->bits &= ~bits_to_wait;
+  return before;
+}
+
+// ------------------------------------------------------------------- random
+extern "C" void esp_fill_random(void* buf, size_t len) {
+  auto* bytes = static_cast<uint8_t*>(buf);
+  for (size_t i = 0; i < len; ++i) {
+    // xorshift32: deterministic across runs, varied enough for passphrases.
+    g_random_state ^= g_random_state << 13;
+    g_random_state ^= g_random_state >> 17;
+    g_random_state ^= g_random_state << 5;
+    bytes[i] = static_cast<uint8_t>(g_random_state & 0xFF);
+  }
+}
+
+// ---------------------------------------------------------------------- NVS
+extern "C" esp_err_t nvs_flash_init(void) { return ESP_OK; }
+extern "C" esp_err_t nvs_flash_erase(void) {
+  g_nvs_store.clear();
+  return ESP_OK;
+}
+
+extern "C" esp_err_t nvs_open(const char*, nvs_open_mode_t, nvs_handle_t* out_handle) {
+  *out_handle = 1;
+  return ESP_OK;
+}
+
+extern "C" void nvs_close(nvs_handle_t) {}
+
+extern "C" esp_err_t nvs_get_str(nvs_handle_t, const char* key, char* out, size_t* len) {
+  const auto it = g_nvs_store.find(key);
+  if (it == g_nvs_store.end()) return ESP_ERR_NVS_NOT_FOUND;
+  const size_t required = it->second.size() + 1;
+  if (*len < required) {
+    *len = required;
+    return ESP_ERR_INVALID_SIZE;
+  }
+  std::memcpy(out, it->second.c_str(), required);
+  *len = required;
+  return ESP_OK;
+}
+
+extern "C" esp_err_t nvs_set_str(nvs_handle_t, const char* key, const char* value) {
+  g_nvs_store[key] = value;
+  return ESP_OK;
+}
+
+extern "C" esp_err_t nvs_erase_key(nvs_handle_t, const char* key) {
+  return g_nvs_store.erase(key) > 0 ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
+}
+
+extern "C" esp_err_t nvs_commit(nvs_handle_t) { return ESP_OK; }
+
+// ------------------------------------------------------------- Wi-Fi / event
+namespace {
+int g_wifi_mode = WIFI_MODE_STA;
+bool g_wifi_started = false;
+bool g_wifi_set_mode_fails = false;
+bool g_wifi_start_fails = false;
+int g_wifi_connect_count = 0;
+struct FakeHandler {
+  std::string base;
+  int32_t id;
+  esp_event_handler_t fn;
+  void* arg;
+};
+std::vector<FakeHandler> g_handlers;
+
+void emit_event(const char* base, int32_t id, void* data) {
+  // Copy first: a handler may register (never in practice) or throw.
+  const std::vector<FakeHandler> handlers = g_handlers;
+  for (const auto& handler : handlers) {
+    if (handler.base == base && (handler.id == ESP_EVENT_ANY_ID || handler.id == id)) {
+      handler.fn(handler.arg, base, id, data);
+    }
+  }
+}
+}  // namespace
+
+extern "C" void fake_reset_wifi() {
+  g_wifi_mode = WIFI_MODE_STA;
+  g_wifi_started = false;
+  g_wifi_set_mode_fails = false;
+  g_wifi_start_fails = false;
+  g_wifi_connect_count = 0;
+  g_handlers.clear();
+}
+
+extern "C" esp_err_t esp_netif_init(void) { return ESP_OK; }
+extern "C" esp_netif_t* esp_netif_create_default_wifi_sta(void) {
+  static esp_netif_t dummy;
+  return &dummy;
+}
+extern "C" esp_netif_t* esp_netif_create_default_wifi_ap(void) {
+  static esp_netif_t dummy;
+  return &dummy;
+}
+extern "C" esp_err_t esp_event_loop_create_default(void) { return ESP_OK; }
+extern "C" esp_err_t esp_event_handler_register(esp_event_base_t base, int32_t id,
+                                                esp_event_handler_t handler, void* arg) {
+  g_handlers.push_back({base, id, handler, arg});
+  return ESP_OK;
+}
+extern "C" esp_err_t esp_wifi_init(const wifi_init_config_t*) { return ESP_OK; }
+extern "C" esp_err_t esp_wifi_set_mode(wifi_mode_t mode) {
+  log_event("wifi_set_mode");
+  if (g_wifi_set_mode_fails) return ESP_FAIL;
+  g_wifi_mode = mode;
+  return ESP_OK;
+}
+extern "C" esp_err_t esp_wifi_set_config(wifi_interface_t, const void*) {
+  log_event("wifi_set_config");
+  return ESP_OK;
+}
+extern "C" esp_err_t esp_wifi_start(void) {
+  log_event("wifi_start");
+  if (g_wifi_start_fails) return ESP_FAIL;
+  g_wifi_started = true;
+  return ESP_OK;
+}
+extern "C" esp_err_t esp_wifi_stop(void) {
+  log_event("wifi_stop");
+  g_wifi_started = false;
+  return ESP_OK;
+}
+extern "C" esp_err_t esp_wifi_connect(void) {
+  log_event("wifi_connect");
+  ++g_wifi_connect_count;
+  return ESP_OK;
+}
+extern "C" esp_err_t esp_wifi_disconnect(void) {
+  log_event("wifi_disconnect");
+  return ESP_OK;
+}
+extern "C" esp_err_t esp_wifi_set_ps(wifi_ps_type_t) { return ESP_OK; }
+extern "C" esp_err_t esp_wifi_get_mac(wifi_interface_t, uint8_t* mac) {
+  const uint8_t fake_mac[6] = {0xAA, 0xBB, 0xCC, 0xA1, 0xB2, 0xC3};
+  std::memcpy(mac, fake_mac, sizeof(fake_mac));
+  return ESP_OK;
+}
+
+namespace fake {
+
+int wifi_mode() { return g_wifi_mode; }
+bool wifi_started() { return g_wifi_started; }
+bool ap_up() {
+  return g_wifi_started &&
+         (g_wifi_mode == WIFI_MODE_AP || g_wifi_mode == WIFI_MODE_APSTA);
+}
+void set_wifi_set_mode_fails(bool fails) { g_wifi_set_mode_fails = fails; }
+void set_wifi_start_fails(bool fails) { g_wifi_start_fails = fails; }
+int wifi_connect_count() { return g_wifi_connect_count; }
+
+void emit_sta_connected() { emit_event(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, nullptr); }
+void emit_sta_disconnected(uint8_t reason) {
+  wifi_event_sta_disconnected_t event{reason};
+  emit_event(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &event);
+}
+void emit_got_ip() {
+  ip_event_got_ip_t event{};
+  emit_event(IP_EVENT, IP_EVENT_STA_GOT_IP, &event);
+}
+
+void set_saved_credentials(const std::string& ssid, const std::string& password) {
+  g_nvs_store["ssid"] = ssid;
+  if (!password.empty()) g_nvs_store["pass"] = password;
+}
+void clear_saved_credentials() { g_nvs_store.clear(); }
+std::string saved_ssid() {
+  const auto it = g_nvs_store.find("ssid");
+  return it == g_nvs_store.end() ? std::string{} : it->second;
+}
+std::string saved_password() {
+  const auto it = g_nvs_store.find("pass");
+  return it == g_nvs_store.end() ? std::string{} : it->second;
+}
+
+int find_hold(const char* name) {
+  for (int i = 0; i < g_stub_policy.hold_count(); ++i) {
+    if (std::string(g_stub_policy.hold_name(i)) == name) return i;
+  }
+  return -1;
+}
+bool hold_active_at(int hold_id, uint64_t now_ms) {
+  return g_stub_policy.held(hold_id, now_ms);
+}
+
+}  // namespace fake
+
+// ------------------------------------------------------------ connectivity
+namespace connectivity {
+namespace {
+Ms stub_now_ms() { return static_cast<Ms>(g_now_us / 1000); }
+}  // namespace
+
+int add_hold(const char* name, Need need) {
+  log_event("link_add_hold");
+  return g_stub_policy.add_hold(name, need);
+}
+
+int add_source(const char* name, SourceFn) {
+  return g_stub_policy.add_source(name);
+}
+
+void request_run(int source) { g_stub_policy.set_due(source, 0); }
+
+esp_err_t start(const LinkDriver&) { return ESP_OK; }
+
 void hold_for(HoldId id, uint32_t ms) {
-  (void)id; (void)ms;
+  g_stub_policy.hold(id, stub_now_ms() + ms);
   log_event("link_hold");
 }
 
 void release(HoldId id) {
-  (void)id;
+  g_stub_policy.release(id);
   log_event("link_release");
 }
 
-bool hold_active(HoldId id) {
-  (void)id;
-  return true;  // stub holds never lapse
+bool hold_active(HoldId id) { return g_stub_policy.held(id, stub_now_ms()); }
+
+bool any_other_hold_active(HoldId except) {
+  const Ms now = stub_now_ms();
+  for (int i = 0; i < g_stub_policy.hold_count(); ++i) {
+    if (i != except && g_stub_policy.held(i, now)) return true;
+  }
+  return false;
 }
 
 void hold(HoldId id) {
-  (void)id;
+  g_stub_policy.hold(id, kForever);
   log_event("link_hold");
 }
 

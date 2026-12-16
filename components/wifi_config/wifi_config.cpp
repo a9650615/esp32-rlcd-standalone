@@ -178,11 +178,19 @@ void StateMachine::on_setup_gesture() {
       state_ = State::SetupAp;
       break;
     case State::SetupAp:
-      if (has_credentials_) {
-        state_ = State::Connecting;
-        retries_ = 0;
-      }
+      // The gesture toggles out either way: with credentials the station
+      // lifecycle resumes, without any the board rests Offline (radio off
+      // under no demand) until the gesture enters setup again. Staying in
+      // SetupAp without credentials left the KEY with no way out.
+      on_setup_exit();
       break;
+  }
+}
+
+void StateMachine::on_setup_exit() {
+  if (state_ == State::SetupAp) {
+    state_ = has_credentials_ ? State::Connecting : State::Offline;
+    retries_ = 0;
   }
 }
 
@@ -210,6 +218,25 @@ void StateMachine::on_credentials_saved() {
   has_credentials_ = true;
   state_ = State::Connecting;
   retries_ = 0;
+}
+
+void SetupSession::enter(uint64_t now_ms, uint64_t duration_ms) {
+  phase_ = Phase::Active;
+  deadline_ms_ = now_ms + duration_ms;
+}
+
+void SetupSession::renew(uint64_t now_ms, uint64_t duration_ms) {
+  if (phase_ == Phase::Active) deadline_ms_ = now_ms + duration_ms;
+}
+
+void SetupSession::end() {
+  phase_ = Phase::Idle;
+  deadline_ms_ = 0;
+}
+
+void SetupSession::fail() {
+  phase_ = Phase::Failed;
+  deadline_ms_ = 0;
 }
 
 }  // namespace wifi_config

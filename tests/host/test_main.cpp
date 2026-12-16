@@ -13,6 +13,9 @@ Register::Register(const char* name, std::function<void()> test) {
 }
 }  // namespace host_tests
 
+// Host binaries with their own main (test_provision forks per case) define
+// HOST_TEST_LIBRARY_ONLY and link only the registry above.
+#ifndef HOST_TEST_LIBRARY_ONLY
 int main() {
   int failures = 0;
   for (const auto& [name, test] : host_tests::all_tests()) {
@@ -29,3 +32,4 @@ int main() {
             << " failures\n";
   return failures == 0 ? 0 : 1;
 }
+#endif

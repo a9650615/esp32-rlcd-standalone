@@ -182,10 +182,15 @@ void connectivity_task(void*) {
           g_policy.link_failed(failed_at);
         }
         // A batch due when the link would not come up has nothing to run; try
-        // again after the backoff. Holds are retried after a short pause.
+        // again after the backoff. Holds are retried after a short pause —
+        // but never past the next policy wake: a fixed pause slept through
+        // a hold lapse and made a setup expiry ~30 s late.
         ESP_LOGW(kTag, "link did not come up; backing off");
         g_driver.down();
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(d.batch_due ? 1000 : 30'000));
+        const Ms pause_ms =
+            retry_pause_ms(d, failed_at, d.batch_due ? 1000 : 30'000);
+        ulTaskNotifyTake(pdTRUE,
+                         pdMS_TO_TICKS(static_cast<uint32_t>(pause_ms)) + 1);
         continue;
       }
       {
@@ -286,6 +291,11 @@ void release(HoldId id) {
 bool hold_active(HoldId id) {
   Lock lock;
   return g_policy.held(id, now_ms());
+}
+
+bool any_other_hold_active(HoldId except) {
+  Lock lock;
+  return g_policy.any_held_except(except, now_ms());
 }
 
 bool wait_online(uint32_t timeout_ms) {

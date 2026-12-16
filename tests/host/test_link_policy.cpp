@@ -254,6 +254,41 @@ HOST_TEST(releasing_one_operations_demand_keeps_the_other) {
   EXPECT_TRUE(!p.decide(1000).link_up);
 }
 
+HOST_TEST(any_held_except_sees_other_demands_only) {
+  Policy p;
+  const int setup = p.add_hold("setup", Need::Online);
+  const int ota = p.add_hold("ota", Need::Online);
+  EXPECT_TRUE(!p.any_held_except(setup, 0));
+  p.hold(setup, 1000);
+  EXPECT_TRUE(!p.any_held_except(setup, 500));  // only itself
+  EXPECT_TRUE(p.any_held_except(ota, 500));
+  p.hold(ota, kForever);
+  EXPECT_TRUE(p.any_held_except(setup, 500));
+  // Setup's own lapse at 1000 does not affect the other hold's presence.
+  EXPECT_TRUE(p.any_held_except(setup, 2000));
+  p.release(ota);
+  EXPECT_TRUE(!p.any_held_except(setup, 500));
+}
+
+HOST_TEST(retry_pause_never_sleeps_through_the_next_policy_wake) {
+  Policy::Decision d;
+  // No future wake: the caller's default pause stands.
+  d.wake_ms = kForever;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 30000u);
+  // Wake sooner than the default: pause only until the wake (a hold lapse
+  // must be acted on at its deadline, not a fixed cooldown later).
+  d.wake_ms = 25000;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 15000u);
+  // Wake later than the default: the default stands.
+  d.wake_ms = 100000;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 30000u);
+  // Wake already passed: re-decide now.
+  d.wake_ms = 9000;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 0u);
+  d.wake_ms = 10000;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 0u);
+}
+
 HOST_TEST(tables_refuse_a_ninth_source_rather_than_overrun) {
   Policy p;
   for (int i = 0; i < Policy::kMaxSources; ++i) EXPECT_TRUE(p.add_source("s") >= 0);

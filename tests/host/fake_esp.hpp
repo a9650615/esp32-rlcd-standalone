@@ -21,6 +21,34 @@ int live_allocations();  // C++ allocations currently live (leak assertions)
 int semaphore_violations();  // cross-task mutex gives, double-gives, etc.
 
 void set_now_us(int64_t now_us);
+// Advances the monotonic clock and fires every timer whose deadline passed,
+// earliest first. Timer callbacks run on the calling (test) task.
+void advance_ms(uint64_t ms);
+
+// --- Fake Wi-Fi / provisioning --------------------------------------------
+// Mode and start outcomes are observable/scriptable; STA/IP events reach the
+// handlers wifi_manager.cpp registered, exactly as the IDF event loop would
+// deliver them. AP is "up" only while the mode is AP or APSTA and the radio
+// start succeeded.
+int wifi_mode();               // enum value from esp_wifi.h (STA=1, AP=2, APSTA=3)
+bool wifi_started();
+bool ap_up();                  // started && (AP or APSTA)
+void set_wifi_set_mode_fails(bool fails);
+void set_wifi_start_fails(bool fails);
+int wifi_connect_count();
+void emit_sta_connected();
+void emit_sta_disconnected(uint8_t reason);
+void emit_got_ip();
+
+// --- Fake NVS -------------------------------------------------------------
+void set_saved_credentials(const std::string& ssid, const std::string& password);
+void clear_saved_credentials();
+std::string saved_ssid();
+std::string saved_password();
+
+// --- Fake connectivity holds (real Policy over the fake clock) ------------
+int find_hold(const char* name);              // -1 when absent
+bool hold_active_at(int hold_id, uint64_t now_ms);
 
 // --- Fake OTA -------------------------------------------------------------
 void set_running_slot(const std::string& label);  // "factory" | "ota_0" | "ota_1"

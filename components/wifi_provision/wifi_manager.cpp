@@ -29,10 +29,7 @@ bool sta_associated_ = false;
 // mistaken for a failed connection attempt - it doesn't reach
 // handle_wifi_disconnected()/the retry counter, unlike a real disconnect.
 bool pending_reconfig_disconnect_ = false;
-// Set right before a deliberate esp_wifi_disconnect() whose resulting event
-// must be swallowed whole (failed-bring-up cleanup in SetupAp, where the AP
-// stays up): unlike pending_reconfig_disconnect_ it does not reconnect.
-bool swallow_next_disconnect_ = false;
+
 // The idle power-save policy, and the only place it is named. MIN_MODEM: the
 // radio sleeps between beacons and wakes for each DTIM, which keeps the
 // downlink latency of a log stream or an upload short. MAX_MODEM would sleep
@@ -63,16 +60,17 @@ DisconnectReason classify_reason(uint8_t reason) {
 
 // Wi-Fi must have its interface config set before the first esp_wifi_start()
 // or it can briefly come up with an empty/default SSID.
-void ensure_started() {
-  if (wifi_started_) return;
+esp_err_t ensure_started() {
+  if (wifi_started_) return ESP_OK;
   const esp_err_t err = esp_wifi_start();
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_start failed: %s", esp_err_to_name(err));
-    return;
+    return err;
   }
   wifi_started_ = true;
   // Stated, not assumed: a start is where the policy has to be re-asserted.
   esp_wifi_set_ps(kIdlePowerSave);
+  return ESP_OK;
 }
 
 // Connects using whatever STA config is currently set (wifi_manager_connect_sta()
@@ -124,11 +122,6 @@ void wifi_event_handler(void*, esp_event_base_t, int32_t event_id,
       }
       return;
     }
-    if (swallow_next_disconnect_) {
-      swallow_next_disconnect_ = false;
-      ESP_LOGI(kTag, "sta disconnected (deliberate cleanup), swallowed");
-      return;
-    }
     const auto* event =
         static_cast<wifi_event_sta_disconnected_t*>(event_data);
     const DisconnectReason reason = classify_reason(event->reason);
@@ -171,7 +164,7 @@ esp_err_t wifi_manager_init() {
                                     &ip_event_handler, nullptr);
 }
 
-void wifi_manager_start_ap(const std::string& ssid) {
+esp_err_t wifi_manager_start_ap(const std::string& ssid) {
   wifi_config_t ap_cfg{};
   const size_t len = std::min(ssid.size(), sizeof(ap_cfg.ap.ssid));
   std::memcpy(ap_cfg.ap.ssid, ssid.data(), len);
@@ -186,22 +179,29 @@ void wifi_manager_start_ap(const std::string& ssid) {
   // instead - see current_portal_password() in wifi_provision.cpp.
   ESP_LOGI(kTag, "setup AP starting (open): ssid=%s", ssid.c_str());
   ap_ssid_for_log_ = ssid;
-  ap_active_ = true;
   esp_err_t err = esp_wifi_set_mode(sta_configured_ ? WIFI_MODE_APSTA : WIFI_MODE_AP);
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_set_mode(AP) failed: %s", esp_err_to_name(err));
+    return err;
   }
   err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_set_config(AP) failed: %s", esp_err_to_name(err));
+    return err;
   }
-  ensure_started();
+  err = ensure_started();
+  if (err != ESP_OK) return err;
+  ap_active_ = true;
+  return ESP_OK;
 }
 
 void wifi_manager_stop_ap() {
-  ESP_LOGI(kTag, "setup AP stopping: ssid=%s", ap_ssid_for_log_.c_str());
+  if (!ap_active_) return;
   ap_active_ = false;
-  // Wi-Fi is already started by the time an AP is ever torn down.
+  ESP_LOGI(kTag, "setup AP stopping: ssid=%s", ap_ssid_for_log_.c_str());
+  // The radio may already be off (radio_off landed first): nothing is
+  // serving then, and a mode change on a stopped radio only logs noise.
+  if (!wifi_started_) return;
   const esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_set_mode(STA) failed: %s", esp_err_to_name(err));
@@ -235,18 +235,8 @@ void wifi_manager_connect_sta(const wifi_config::Credentials& creds) {
 }
 
 void wifi_manager_reconnect_sta() {
-  ensure_started();
+  if (ensure_started() != ESP_OK) return;
   connect_or_defer_until_disconnected();
-}
-
-void wifi_manager_disconnect_sta() {
-  if (!wifi_started_ || !sta_associated_) return;
-  swallow_next_disconnect_ = true;
-  const esp_err_t err = esp_wifi_disconnect();
-  if (err != ESP_OK) {
-    ESP_LOGW(kTag, "esp_wifi_disconnect (cleanup) failed: %s",
-             esp_err_to_name(err));
-  }
 }
 
 void wifi_manager_radio_off() {
@@ -254,7 +244,6 @@ void wifi_manager_radio_off() {
   // Before the stop, so the events it raises are recognised as deliberate.
   wifi_started_ = false;
   pending_reconfig_disconnect_ = false;
-  swallow_next_disconnect_ = false;
   const esp_err_t err = esp_wifi_stop();
   if (err != ESP_OK) {
     ESP_LOGW(kTag, "esp_wifi_stop failed: %s", esp_err_to_name(err));

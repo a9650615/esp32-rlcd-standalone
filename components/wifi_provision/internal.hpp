@@ -48,9 +48,12 @@ esp_err_t nvs_save(const wifi_config::Credentials& creds);
 esp_err_t wifi_manager_init();
 // Open (unauthenticated) AP named ssid; leaves STA alone if it is already
 // connecting. Joining is a single tap - the setup portal itself is what's
-// password-gated, see current_portal_password() below.
-void wifi_manager_start_ap(const std::string& ssid);
-// Drops the AP interface; STA (already connected) is unaffected.
+// password-gated, see current_portal_password() below. Returns the first
+// failure (mode/config/start): the caller must not publish a serving AP
+// the radio never brought up.
+esp_err_t wifi_manager_start_ap(const std::string& ssid);
+// Drops the AP interface; STA (already connected) is unaffected. No-op when
+// no AP is active, and when the radio is already off (nothing is serving).
 void wifi_manager_stop_ap();
 // Configures and (re)starts the STA connection attempt.
 void wifi_manager_connect_sta(const wifi_config::Credentials& creds);
@@ -61,10 +64,6 @@ void wifi_manager_reconnect_sta();
 // swallowed here rather than reaching the retry counter, which would otherwise
 // answer a deliberate stop by reconnecting.
 void wifi_manager_radio_off();
-// Drops only the station association (AP stays up), swallowing the
-// resulting disconnect event. For the shell's failed-bring-up cleanup
-// while a demanded AP mode is active. No-op when no station is associated.
-void wifi_manager_disconnect_sta();
 // Modem sleep off while a stream needs the radio awake, on (the idle policy,
 // kIdlePowerSave in wifi_manager.cpp) otherwise. The only place power save is
 // decided: remembering "what it was" somewhere else and restoring it is how a

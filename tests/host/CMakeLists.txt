@@ -131,9 +131,45 @@ add_test(NAME host_tests COMMAND host_tests)
 # ota_offer translation units against a fully fake ESP-IDF layer
 # (tests/host/stubs + stub_esp.cpp), so cross-task ownership, redirect and
 # offer sequencing can be tested on the host with synthetic responses.
+# Provision harness: drives the real wifi_provision / wifi_manager /
+# nvs_store entry points (toggle_setup, link_up/link_down, credentials
+# saved, Wi-Fi/IP events) against the fake ESP-IDF layer in stub_esp.cpp,
+# with the real connectivity Policy behind the hold stubs and a monotonic
+# fake clock whose timers fire on advance. Portal HTTP handlers are not
+# linked; their user-activity entry renew_setup_demand() is called directly,
+# and portal_start/stop are stubbed in the test file.
+add_executable(test_provision
+    test_main.cpp
+    test_provision.cpp
+    stub_esp.cpp
+    ../../components/wifi_provision/wifi_provision.cpp
+    ../../components/wifi_provision/wifi_manager.cpp
+    ../../components/wifi_provision/nvs_store.cpp
+    ../../components/wifi_config/wifi_config.cpp
+    ../../components/connectivity/link_policy.cpp
+)
+target_compile_definitions(test_provision PRIVATE
+    HOST_TEST_LIBRARY_ONLY
+    UI_THEME_GEOMETRY_ONLY
+    GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
+target_include_directories(test_provision PRIVATE
+    stubs
+    ../../components/app_core/include
+    ../../components/board_rlcd/include
+    ../../components/ui/include
+    ../../components/wifi_config/include
+    ../../components/wifi_provision/include
+    ../../components/wifi_provision
+    ../../components/connectivity/include
+    ../../components/ota/include
+    ${CJSON_DIR}
+)
+add_test(NAME provision COMMAND test_provision)
+
 add_executable(test_ota_engine
     test_ota_engine.cpp
     stub_esp.cpp
+    ../../components/connectivity/link_policy.cpp
     ../../components/ota/ota_session.cpp
     ../../components/ota/ota_pull.cpp
     ../../components/ota/ota_release.cpp

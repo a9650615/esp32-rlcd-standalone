@@ -74,6 +74,13 @@ bool Policy::held(int hold, Ms now) const {
   return h.active && h.until_ms > now;
 }
 
+bool Policy::any_held_except(int except, Ms now) const {
+  for (int i = 0; i < hold_count_; ++i) {
+    if (i != except && held(i, now)) return true;
+  }
+  return false;
+}
+
 Policy::Decision Policy::decide(Ms now) const {
   Decision d;
   Ms wake = kForever;
@@ -126,6 +133,14 @@ void Policy::link_failed(Ms now) {
 void Policy::link_ok() {
   consecutive_failures_ = 0;
   backoff_until_ms_ = 0;
+}
+
+Ms retry_pause_ms(const Policy::Decision& decision, Ms failed_at,
+                  Ms default_pause_ms) {
+  if (decision.wake_ms == kForever || decision.wake_ms <= failed_at) {
+    return decision.wake_ms == kForever ? default_pause_ms : 0;
+  }
+  return std::min(default_pause_ms, decision.wake_ms - failed_at);
 }
 
 }  // namespace connectivity
