@@ -716,3 +716,24 @@ HOST_TEST(dispatched_timeout_after_setup_entry_and_got_ip_is_ignored) {
   EXPECT_TRUE(g_last_snapshot.setup.connected);
   EXPECT_EQ(fake::wifi_connect_count(), kicks);
 }
+
+// Round 5: KEY returns to Connecting with 1 ms of the anchored attempt
+// left. Arming the 1 ms timer makes it dispatchable immediately; the
+// IDF timer task snapshots the armed attempt identity and waits for the
+// provision lock while the arming thread is still inside/start-adjacent
+// to esp_timer_start_once. That callback is this attempt's genuine
+// expiry: it must be counted exactly once (one retry kick), not dropped
+// for carrying the pre-arm identity, and not counted twice.
+HOST_TEST(genuine_timeout_dispatched_during_arm_is_counted_once) {
+  begin_case(true);  // Connecting, attempt deadline 15000 armed
+  fake::advance_clock_ms(14999);
+  wifi_provision::toggle_setup();  // KEY into SetupAp (timer stopped)
+  const int kicks = fake::wifi_connect_count();
+  fake::set_dispatch_callback_on_arm(true);
+  wifi_provision::toggle_setup();  // KEY back: Connecting, re-arm 1 ms
+  fake::join_dispatched_callback();
+  EXPECT_EQ(fake::wifi_connect_count(), kicks + 1);  // genuine expiry counted
+  EXPECT_TRUE(!g_last_snapshot.setup.connected);
+  fake::fire_timer_by_name("wifi_connect_timeout");  // late duplicate fire
+  EXPECT_EQ(fake::wifi_connect_count(), kicks + 1);  // still exactly once
+}

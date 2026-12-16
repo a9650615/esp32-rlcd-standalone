@@ -33,6 +33,15 @@ void fire_due_timers();
 // already dispatched by esp_timer but delayed until after its timer was
 // stopped/re-armed (a stale callback must settle by deadline, not by firing).
 void fire_timer_by_name(const char* name);
+// Round 5 dual-thread benchmark: the next esp_timer_start_once with a
+// timeout of at most 1 ms runs the timer callback on a real thread
+// inside the start call, rendezvousing until that thread has snapshot
+// its callback-local state and blocked on the handler lock - the exact
+// dispatch window between arming a 1 ms timer and the arming thread
+// publishing its post-start bookkeeping. One-shot; enables real-thread
+// blocking in the fake mutex until join_dispatched_callback().
+void set_dispatch_callback_on_arm(bool on);
+void join_dispatched_callback();
 
 // --- Fake Wi-Fi / provisioning --------------------------------------------
 // Mode and start outcomes are observable/scriptable; STA/IP events reach the

@@ -7,13 +7,17 @@
 #include "fake_esp.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <csetjmp>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <new>
 #include <memory>
 #include <set>
+#include <thread>
 
 #include <esp_app_desc.h>
 #include <esp_crt_bundle.h>
@@ -58,7 +62,7 @@ esp_flash_t* esp_flash_default_chip = &g_fake_default_chip;
 namespace {
 
 std::vector<std::string> g_log;
-int g_current_task = 0;
+thread_local int g_current_task = 0;
 int64_t g_now_us = 0;
 int g_sem_violations = 0;
 int64_t g_time_step_per_read_us = 0;
@@ -737,6 +741,16 @@ extern "C" int64_t esp_timer_get_time(void) {
 }
 
 namespace {
+// Round 5 dual-thread dispatch benchmark state (see fake_esp.hpp).
+std::mutex g_sem_cv_mutex;
+std::condition_variable g_sem_cv;
+bool g_take_blocked = false;
+bool g_real_thread_mode = false;
+bool g_dispatch_on_arm = false;
+std::thread g_arm_thread;
+}  // namespace
+
+namespace {
 struct FakeTimer {
   esp_timer_cb_t callback = nullptr;
   void* arg = nullptr;
@@ -772,6 +786,29 @@ extern "C" esp_err_t esp_timer_start_once(esp_timer_handle_t handle,
   timer->deadline_us = g_now_us + static_cast<int64_t>(timeout_us);
   timer->active = true;
   log_event("timer_start_once");
+  if (g_dispatch_on_arm && timeout_us <= 1000) {
+    // One-shot dual-thread benchmark: run the callback on a real thread
+    // now, inside the arming call, and rendezvous until it has taken its
+    // callback-local snapshot and blocked on the (writer-held) handler
+    // mutex. Only then does the arming thread proceed past start - any
+    // bookkeeping it publishes after start is invisible to the callback.
+    g_dispatch_on_arm = false;
+    const esp_timer_cb_t callback = timer->callback;
+    void* const arg = timer->arg;
+    g_arm_thread = std::thread([callback, arg]() {
+      g_current_task = 7;
+      callback(arg);
+    });
+    {
+      std::unique_lock<std::mutex> lock(g_sem_cv_mutex);
+      g_sem_cv.wait_for(lock, std::chrono::seconds(5),
+                        []() { return g_take_blocked; });
+      g_take_blocked = false;
+    }
+    // The arming thread was preempted across the firing point: when it
+    // resumes, the monotonic clock has reached the timer's deadline.
+    g_now_us = timer->deadline_us;
+  }
   return ESP_OK;
 }
 
@@ -825,6 +862,21 @@ void fire_timer_by_name(const char* name) {
       return;
     }
   }
+}
+
+void set_dispatch_callback_on_arm(bool on) {
+  g_dispatch_on_arm = on;
+  g_real_thread_mode = on;
+  {
+    std::lock_guard<std::mutex> lock(g_sem_cv_mutex);
+    g_take_blocked = false;
+  }
+}
+
+void join_dispatched_callback() {
+  if (g_arm_thread.joinable()) g_arm_thread.join();
+  g_real_thread_mode = false;
+  g_dispatch_on_arm = false;
 }
 
 }  // namespace fake
@@ -884,8 +936,19 @@ extern "C" BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks) {
     return pdFALSE;
   }
   if (state.taken) {
-    log_event("sem_take_blocked");
-    return pdFALSE;
+    if (g_real_thread_mode && state.is_mutex &&
+        state.owner != g_current_task) {
+      {
+        std::lock_guard<std::mutex> lock(g_sem_cv_mutex);
+        g_take_blocked = true;
+      }
+      g_sem_cv.notify_all();
+      std::unique_lock<std::mutex> lock(g_sem_cv_mutex);
+      while (state.taken) g_sem_cv.wait(lock);
+    } else {
+      log_event("sem_take_blocked");
+      return pdFALSE;
+    }
   }
   state.taken = true;
   state.owner = state.is_mutex ? g_current_task : -1;
@@ -914,6 +977,7 @@ extern "C" BaseType_t xSemaphoreGive(SemaphoreHandle_t sem) {
   state.taken = false;
   state.owner = -1;
   log_event("sem_give");
+  g_sem_cv.notify_all();
   return pdTRUE;
 }
 

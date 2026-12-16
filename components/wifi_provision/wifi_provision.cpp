@@ -57,8 +57,10 @@ bool connect_anchor_valid_ = false;
 // The deadline the timer is currently armed for (0 = not armed): repeated
 // applies in Connecting skip the stop/start when it already matches.
 uint64_t connect_timer_armed_deadline_ms_ = 0;
-// Attempt identity for the connect timer. Every arm, every address fact
-// (GOT_IP) and every apply outside Connecting mints a new token. The
+// Attempt identity for the connect timer. Every arm (minted before
+// esp_timer_start_once, so the identity is published before the timer
+// can dispatch), every address fact (GOT_IP) and every apply outside
+// Connecting mints a new token. The
 // timer callback snapshots the armed token when IDF dispatches it -
 // before it can take the handler lock - so a callback dispatched for an
 // attempt since superseded (KEY entered Setup, GOT_IP landed first)
@@ -372,6 +374,16 @@ void apply_state_and_publish(EndAttempt& attempt, uint64_t now) {
       connect_deadline_ms_ = now + kConnectTimeoutUs / 1000;
     }
     if (connect_timer_armed_deadline_ms_ != connect_deadline_ms_) {
+      // Mint and publish the attempt identity BEFORE the timer becomes
+      // dispatchable. esp_timer_start_once can hand a 1 ms timer to the
+      // esp_timer task (IDF dispatch is from that task, on another core)
+      // before it returns; that callback snapshots the armed token first
+      // thing. Minting after start let it snapshot the previous attempt's
+      // token and lose this attempt's genuine expiry - retry never
+      // counted, no timer left armed. If start is refused, the armed
+      // deadline stays unset and the next apply re-arms (minting again);
+      // the minted token simply matches no live timer meanwhile.
+      connect_armed_token_.store(++connect_attempt_token_);
       esp_timer_stop(connect_timeout_timer_);
       const uint64_t remaining_us =
           (connect_deadline_ms_ > now ? connect_deadline_ms_ - now : 0) *
@@ -383,7 +395,6 @@ void apply_state_and_publish(EndAttempt& attempt, uint64_t now) {
                  esp_err_to_name(err));
       } else {
         connect_timer_armed_deadline_ms_ = connect_deadline_ms_;
-        connect_armed_token_.store(++connect_attempt_token_);
       }
     }
   } else {
