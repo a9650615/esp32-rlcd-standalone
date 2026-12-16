@@ -72,14 +72,18 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # a failure in whichever subsystem happens to ask next.
 CONFIG_LWIP_MAX_SOCKETS=24
 
-CONFIG_NET_LOG_ENABLE=y
+# Left at the Kconfig default (n) here: the shipped defaults must not turn
+# on an unauthenticated LAN log stream. Enable in a local sdkconfig for
+# desk development (see above).
 # Pushes install without the button press. Same reasoning and the same risk
 # profile as the log mirror above: this is the developer's build, on a desk.
 # The Kconfig default stays n, and the code is compiled out under NDEBUG
 # regardless, so a release build cannot carry it. Turn it off for anything
 # left on a network you do not control:
 #   idf.py menuconfig -> CONFIG_OTA_ALLOW_UNCONFIRMED_PUSH=n
-CONFIG_OTA_ALLOW_UNCONFIRMED_PUSH=y
+# Left at the Kconfig default (n) here: the shipped defaults must not skip
+# the on-device confirmation. Enable in a local sdkconfig for desk
+# development (see above).
 # 32 KiB holds barely one 400x300 frame (~23 KiB once base64'd and prefixed),
 # so a second page would evict the first before anyone connected. PSRAM, and
 # there are 8 MB of it.
@@ -104,7 +108,8 @@ CONFIG_NET_LOG_RING_BYTES=131072
 #
 # Set per board. It matters most for the overvoltage warning - a reading 3% low
 # turns a real 4300 mV into 4170 and the threshold never fires.
-CONFIG_BATTERY_CALIBRATION_PERMILLE=1030
+# Left at the Kconfig default (1000, no trim) here: the value above was
+# measured on one specific board. Tune per board in a local sdkconfig.
 
 # AirPlay sends 125 audio packets a second, one every 8 ms. The default of 6
 # is 48 ms of slack before lwIP starts dropping them, and this board stalls

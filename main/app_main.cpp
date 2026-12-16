@@ -1468,8 +1468,13 @@ extern "C" void app_main() {
   ui::set_update_handler(&run_update_action);
   ui::set_volume_changed_handler(&apply_volume_preset_change);
   // Lets GET /shot answer with what is on the panel right now. No-op in a
-  // release build, where the route does not exist.
+  // release build, where the route does not exist - and there the snapshot
+  // function itself does not exist either (lvgl_port.hpp gates it on
+  // !NDEBUG), so the call has to be gated here too, not just inside
+  // set_screenshot_provider().
+#ifndef NDEBUG
   wifi_provision::set_screenshot_provider(&board::framebuffer_snapshot);
+#endif
   ota::set_confirm_prompt_handler(&show_update_prompt);
   // No wiring call here for audio's tray indicator (there used to be one):
   // audio_init() above already registered it directly with app_core's tray
