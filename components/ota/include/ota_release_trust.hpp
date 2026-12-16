@@ -97,6 +97,43 @@ bool is_trusted_release_url(const std::string& url, const std::string& repo);
 std::string expected_release_download_url(const std::string& repo,
                                           const std::string& tag);
 
+// One row of this repository's fixed partition table (partitions.csv),
+// and a device-side reading of the same-named partition. The verified
+// route compares factory / ota_0 / ota_1 / otadata field by field
+// (type, subtype, offset, size) against these expectations before it
+// connects, let alone erases: an image built for this layout booted on
+// a different layout is the failure the rollback guard would otherwise
+// have to catch after the fact. Configuration compatibility only -
+// there is no board model/serial readout on this hardware, and matching
+// a partition table proves the layout, not the physical board.
+struct PartitionExpectation {
+  const char* label;
+  uint8_t type;     // esp_partition_type_t value (0=app, 1=data)
+  uint8_t subtype;  // esp_partition_subtype_t value for that type
+  uint32_t offset;
+  uint32_t size;
+};
+struct PartitionReading {
+  bool found = false;
+  uint8_t type = 0;
+  uint8_t subtype = 0;
+  uint32_t offset = 0;
+  uint32_t size = 0;
+};
+bool partition_matches(const PartitionExpectation& expected,
+                       const PartitionReading& actual);
+
+// partitions.csv as shipped: otadata data/ota 0x10000/0x2000, factory
+// app/factory 0x20000/0x300000, ota_0 app/ota_0 0x320000/0x300000,
+// ota_1 app/ota_1 0x620000/0x300000. Subtype values are the IDF enums
+// (data ota = 0x00, app factory = 0x00, app ota_0 = 0x10, ota_1 = 0x11).
+inline constexpr PartitionExpectation kDevicePartitionExpectations[] = {
+    {"otadata", 1, 0x00, 0x10000, 0x2000},
+    {"factory", 0, 0x00, 0x20000, 0x300000},
+    {"ota_0", 0, 0x10, 0x320000, 0x300000},
+    {"ota_1", 0, 0x11, 0x620000, 0x300000},
+};
+
 // True when an application/x-www-form-urlencoded body carries field
 // `name` at any position, with any value - including empty or valueless
 // (`sha256`, `sha256=`). Field NAME is the signal for stale-page legacy

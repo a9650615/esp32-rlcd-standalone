@@ -205,6 +205,13 @@ bool parse_single_generation_field(std::string_view body, const char* name,
   return true;
 }
 
+bool partition_matches(const PartitionExpectation& expected,
+                       const PartitionReading& actual) {
+  return actual.found && actual.type == expected.type &&
+         actual.subtype == expected.subtype &&
+         actual.offset == expected.offset && actual.size == expected.size;
+}
+
 bool is_trusted_release_url(const std::string& url, const std::string& repo) {
   if (repo.empty()) return false;
   const std::string prefix =

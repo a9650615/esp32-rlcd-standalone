@@ -177,7 +177,7 @@ void reset() {
     out.type = (i == 0 || i == 1 || i == 5) ? ESP_PARTITION_TYPE_DATA
                                              : ESP_PARTITION_TYPE_APP;
     out.subtype = kPartitions[i].subtype;
-    out.offset = kPartitions[i].offset;
+    out.address = kPartitions[i].offset;
     out.size = kPartitions[i].size;
     std::strncpy(out.label, kPartitions[i].label, sizeof(out.label) - 1);
     out.encrypted = 0;
@@ -258,6 +258,30 @@ void set_running_version(const char* version) {
 }
 void set_flash_bytes(uint32_t bytes) { g_flash_bytes = bytes; }
 void set_psram_bytes(size_t bytes) { g_psram_bytes = bytes; }
+void corrupt_partition(const char* label, PartitionField field, uint32_t value) {
+  for (auto& p : g_partition_storage) {
+    if (std::string(label) != p.label) continue;
+    switch (field) {
+      case PartitionField::kOffset: p.address = value; break;
+      case PartitionField::kSize: p.size = value; break;
+      case PartitionField::kSubtype:
+        p.subtype = static_cast<esp_partition_subtype_t>(value);
+        break;
+      case PartitionField::kType:
+        p.type = static_cast<esp_partition_type_t>(value);
+        break;
+    }
+    return;
+  }
+}
+void remove_partition(const char* label) {
+  for (auto& p : g_partition_storage) {
+    if (std::string(label) == p.label) {
+      p.label[0] = '\0';
+      return;
+    }
+  }
+}
 
 }  // namespace fake
 
@@ -384,8 +408,8 @@ extern "C" const esp_partition_t* esp_partition_find_first(
     esp_partition_type_t type, esp_partition_subtype_t subtype,
     const char* label) {
   for (const auto& p : g_partition_storage) {
-    if (p.type != type) continue;
-    if (subtype != static_cast<esp_partition_subtype_t>(~0u) &&
+    if (type != ESP_PARTITION_TYPE_ANY && p.type != type) continue;
+    if (subtype != ESP_PARTITION_SUBTYPE_ANY &&
         p.subtype != subtype) {
       continue;
     }

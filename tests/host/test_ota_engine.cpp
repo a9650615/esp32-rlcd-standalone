@@ -91,6 +91,74 @@ ota::Offer make_offer(const char* tag) {
   return offer;
 }
 
+// ------------------------------------------------------- Stage C (review r3)
+// The verified route proves the supported configuration before erase:
+// flash capacity, PSRAM, and factory / ota_0 / ota_1 / otadata each
+// matching this repo's fixed partition table field by field. Any
+// single-field deviation refuses before connecting.
+void corrupt_case(const char* label, fake::PartitionField field,
+                  uint32_t value, const char* what) {
+  fake::reset();
+  fake::corrupt_partition(label, field, value);
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  fake::script_hops({ok_hop(image)});
+  const ota::PullResult result = ota::pull_from_url(
+      kReleaseUrl, sha256_hex(image), image.size(), "v0.1.57");
+  CHECK(result != ota::PullResult::Armed, what);
+  CHECK(!fake::log_contains("http_init"), "refused before connecting");
+  CHECK(!fake::log_contains("ota_begin:"), "nothing erased");
+}
+
+void test_partition_profile_exactness() {
+  using F = fake::PartitionField;
+  corrupt_case("otadata", F::kOffset, 0x11000, "otadata offset mismatch refused");
+  corrupt_case("otadata", F::kSize, 0x1000, "otadata size mismatch refused");
+  corrupt_case("otadata", F::kSubtype, 0x02, "otadata subtype mismatch refused");
+  corrupt_case("factory", F::kOffset, 0x21000, "factory offset mismatch refused");
+  corrupt_case("factory", F::kSize, 0x200000, "factory size mismatch refused");
+  corrupt_case("factory", F::kType, 1, "factory type mismatch refused");
+  corrupt_case("ota_0", F::kOffset, 0x330000, "ota_0 offset mismatch refused");
+  corrupt_case("ota_0", F::kSubtype, 0x11, "ota_0 subtype mismatch refused");
+  corrupt_case("ota_1", F::kSize, 0x200000, "ota_1 size mismatch refused");
+  corrupt_case("ota_1", F::kSubtype, 0x10, "ota_1 subtype mismatch refused");
+
+  fake::reset();
+  fake::remove_partition("ota_1");
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  const ota::PullResult missing = ota::pull_from_url(
+      kReleaseUrl, sha256_hex(image), image.size(), "v0.1.57");
+  CHECK(missing != ota::PullResult::Armed, "missing ota_1 refused");
+  CHECK(!fake::log_contains("http_init"), "missing partition: never connected");
+}
+
+void test_capacity_profile_exactness() {
+  fake::reset();
+  fake::set_flash_bytes(8u << 20);
+  const std::vector<uint8_t> image = make_image("0.1.57", 512);
+  ota::PullResult result = ota::pull_from_url(
+      kReleaseUrl, sha256_hex(image), image.size(), "v0.1.57");
+  CHECK(result != ota::PullResult::Armed, "8 MiB flash refused (target is 16)");
+  CHECK(!fake::log_contains("http_init"), "flash mismatch: never connected");
+
+  fake::reset();
+  fake::set_psram_bytes(4u << 20);
+  result = ota::pull_from_url(kReleaseUrl, sha256_hex(image), image.size(),
+                              "v0.1.57");
+  CHECK(result != ota::PullResult::Armed,
+        "4 MiB PSRAM refused (target class is 8 MiB)");
+  CHECK(!fake::log_contains("http_init"), "PSRAM mismatch: never connected");
+
+  // Manual rescue is unchanged by the profile: a manual pull on the same
+  // mismatched device still proceeds (operator explicitly chose the URL).
+  fake::reset();
+  fake::set_psram_bytes(0);
+  fake::script_hops({ok_hop(image)});
+  const ota::PullResult manual =
+      ota::pull_from_url("https://example.com/fw.bin");
+  CHECK(manual == ota::PullResult::Armed,
+        "manual rescue ignores the verified-route profile");
+}
+
 // ------------------------------------------------------- Stage B (review r3)
 // Form-field presence is by NAME: a stale/edited page carrying legacy
 // verified-install fields (sha256=, size=) must be refused at any value,
@@ -720,6 +788,8 @@ void test_schedule_restart_fallbacks() {
 }  // namespace
 
 int main() {
+  test_partition_profile_exactness();
+  test_capacity_profile_exactness();
   test_form_field_presence_by_name();
   test_generation_field_single_complete_decimal();
   test_portal_form_adapter_chain();
