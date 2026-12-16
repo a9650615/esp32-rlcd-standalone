@@ -295,23 +295,42 @@ local `sdkconfig`.
 ## First flash
 
 Resolve the port by MAC rather than trusting a port number — names like
-`/dev/cu.usbmodem1101` are handed out in enumeration order, so another USB
-serial device can take the one you meant. Replace the placeholder below
-with your own board's MAC (`esptool read_mac` prints it). If the board does
-not enumerate over USB at all, put it into ROM download mode first — see
-[ROM download mode](#rom-download-mode):
+`/dev/cu.usbmodem*` are handed out in enumeration order, so another USB
+serial device can take the one you meant. There is no default board: name
+your board's MAC and each candidate port you own explicitly. Only the
+named ports are read (each is put back with a hard reset afterwards, as
+reading the MAC enters the ROM downloader), and the lookup fails unless
+exactly one of them reports your MAC. Replace the placeholders below with
+your own board's MAC (`esptool read_mac` prints it) and its port. If the
+board does not enumerate over USB at all, put it into ROM download mode
+first — see [ROM download mode](#rom-download-mode):
 
 ```bash
 RLCD_BOARD_MAC=aa:bb:cc:dd:ee:ff    # yours; read it with esptool read_mac
-PORT="$(./scripts/find-board-port.sh)"
+PORT="$(./scripts/find-board-port.sh --port /dev/cu.usbmodemNNNN)"
 ```
+
+Migration: earlier revisions defaulted to one development board's MAC and
+discovered its port by probing every USB serial device. That default and
+that scan are gone — a bare `./scripts/find-board-port.sh` now fails
+closed. Pass `--port` for each port you own (repeatable, or a
+space-separated `RLCD_BOARD_PORTS` list) as above; a board you cannot
+name stays untouched.
+
+The same rule applies over the network: `scripts/remote.sh` names no
+default board and never sweeps the subnet. Set `RLCD_IP` to your board's
+current address, or `RLCD_BOARD_MAC` to resolve it from the ARP cache —
+with neither set, every subcommand refuses. (`RLCD_IP` is also how
+`install-raop-key.sh` decides whether a push has a named target.)
 
 Then, in order:
 
 1. **Back up the whole flash first** (see
    [Before you flash anything](#before-you-flash-anything)). Keep the dump
    private: it contains NVS, including your Wi-Fi credentials. Never commit
-   it or attach it to an issue.
+   it or attach it to an issue. The verifier names no default backup and
+   no expected hash — the manifest written beside your dump is the source
+   of its SHA-256 and length, and a bare invocation now fails closed.
 2. **Full flash.** This partition table (`factory` at `0x20000` plus
    `ota_0`/`ota_1`) is already the layout in `v0.1.2`, so there is no
    migration step from that release; coming from Waveshare's factory image,
@@ -347,8 +366,10 @@ flash dump contains the NVS partition, and that holds your Wi-Fi credentials —
 do not commit one or paste it anywhere.
 
 ```bash
+BACKUP="firmware/backups/factory-full-flash-$(date +%F).bin"
 python3 .agents/skills/esp32-s3-rlcd-dev/scripts/backup_factory_flash.py \
-  firmware/backups/factory-full-flash-$(date +%F).bin --port "$PORT"
+  "$BACKUP" --port "$PORT"
+./scripts/verify-factory-backup.sh "$BACKUP" --manifest "$BACKUP.json"
 ```
 
 **Never burn eFuses on this board.** No Secure Boot, no flash encryption, no

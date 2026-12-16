@@ -125,15 +125,15 @@ CONFIG_LV_FONT_MONTSERRAT_48=y
 ```
 
 - [ ] Use a conservative non-OTA partition table: NVS at `0x9000/0x6000`, PHY at `0xf000/0x1000`, factory app at `0x10000/0x300000`.
-- [ ] Add `verify-factory-backup.sh` that checks exact byte count `16777216` and SHA-256 `68db31b92d8a37bd321101d9ffb093bf2f3213d3e0bf111368e9a8f59919650f`; exit non-zero on either mismatch.
+- [ ] Add `verify-factory-backup.sh` that checks the exact byte count from the caller's backup manifest (16777216 for this board's full flash) and the SHA-256 recorded in that manifest; exit non-zero on either mismatch, or when neither is supplied.
 - [ ] Ignore `.tools/`, `build/`, `build-host/`, `managed_components/`, `dependencies.lock`, and `sdkconfig` while retaining `sdkconfig.defaults`.
 - [ ] Run the no-network safety gate first:
 
 ```bash
-./scripts/verify-factory-backup.sh
+./scripts/verify-factory-backup.sh <your-backup.bin> --manifest <your-backup.bin>.json
 ```
 
-Expected: `factory backup verified: 16777216 bytes, sha256 68db31b92d8a37bd321101d9ffb093bf2f3213d3e0bf111368e9a8f59919650f`.
+Expected: `factory backup verified: 16777216 bytes, sha256 <sha256-from-your-backup-manifest>`.
 
 - [ ] Bootstrap and verify the pinned toolchain:
 
@@ -393,7 +393,7 @@ cmake -S tests/host -B build-host
 cmake --build build-host
 ctest --test-dir build-host --output-on-failure
 ./scripts/idf.sh build
-./scripts/verify-factory-backup.sh
+./scripts/verify-factory-backup.sh <your-backup.bin> --manifest <your-backup.bin>.json
 ```
 
 Expected: host tests 100% pass, firmware build completes, backup gate passes.
@@ -407,7 +407,7 @@ Expected: host tests 100% pass, firmware build completes, backup gate passes.
 - Modify only if evidence requires it: UI renderer/theme files from Tasks 5–7.
 
 **Interfaces:**
-- Consumes: verified build artifacts, `/dev/cu.usbmodem1101`, factory backup, physical screen/button observations.
+- Consumes: verified build artifacts, `<your-board-port>`, factory backup, physical screen/button observations.
 - Produces: flashed first-slice firmware and a completed ten-minute acceptance record.
 
 - [ ] Re-resolve the connected port; do not assume it stayed unchanged:
@@ -418,12 +418,12 @@ ls /dev/cu.usbmodem* /dev/cu.usbserial* 2>/dev/null
 
 Expected: exactly one intended ESP32-S3 port. Stop if ambiguous.
 
-- [ ] Verify the backup immediately before the write: `./scripts/verify-factory-backup.sh`.
+- [ ] Verify the backup immediately before the write: `./scripts/verify-factory-backup.sh <your-backup.bin> --manifest <your-backup.bin>.json`.
 - [ ] Flash through the normal ESP-IDF target—never use `erase-flash` and never write a full-chip image:
 
 ```bash
-./scripts/idf.sh -p /dev/cu.usbmodem1101 app-flash
-./scripts/idf.sh -p /dev/cu.usbmodem1101 monitor
+./scripts/idf.sh -p <your-board-port> app-flash
+./scripts/idf.sh -p <your-board-port> monitor
 ```
 
 Expected serial evidence: correct chip/Flash/PSRAM, display initialized, five registered pages, `page=Home`, no allocation failure or reset loop. Exit monitor with `Ctrl-]`.
@@ -434,7 +434,7 @@ Expected serial evidence: correct chip/Flash/PSRAM, display initialized, five re
 - [ ] Verify ROM download recovery without erasing or writing: hold BOOT, tap RESET/reattach as appropriate, then run:
 
 ```bash
-python3 -m esptool --chip esp32s3 --port /dev/cu.usbmodem1101 chip-id
+python3 -m esptool --chip esp32s3 --port <your-board-port> chip-id
 ```
 
 Expected: esptool connects and reports ESP32-S3. Reset normally afterward and confirm Clock Hero returns.
@@ -443,7 +443,7 @@ Expected: esptool connects and reports ESP32-S3. Reset normally afterward and co
 - [ ] Document the recovery command but do not execute it unless needed:
 
 ```bash
-python3 -m esptool --chip esp32s3 --port /dev/cu.usbmodem1101 write-flash 0x0 firmware/backups/waveshare-factory-full-flash-2026-08-15.bin
+python3 -m esptool --chip esp32s3 --port <your-board-port> write-flash 0x0 firmware/backups/<your-private-factory-full-flash>.bin
 ```
 
 - [ ] Final verification: rerun host tests, firmware build, backup hash, and review the completed checklist for ten cycles with no unresolved failure.

@@ -10,9 +10,9 @@ Develop this board from measured hardware facts and pinned first-party sources. 
 ## Start safely
 
 1. Confirm the target says `ESP32-S3-RLCD-4.2`; do not reuse this pin map for similarly named Touch-LCD boards.
-2. Resolve the port by MAC, never by remembering a port number: `PORT="$(./scripts/find-board-port.sh)"`. `/dev/cu.usbmodem1101` is assigned in enumeration order, so any other USB serial device can take that name, and a flash aimed at the wrong target is destructive and irreversible. This board is `a4:cb:8f:df:88:d0`, which is also its USB serial number. The helper probes each candidate with `read_mac --after no_reset`, which is read-only and will not disturb whatever is running on the other ports.
+2. Resolve the port by MAC, never by remembering a port number: `PORT="$(RLCD_BOARD_MAC=<your-board-mac> ./scripts/find-board-port.sh --port /dev/cu.usbmodemNNNN)"`. Port names are assigned in enumeration order, so any other USB serial device can take the one you meant, and a flash aimed at the wrong target is destructive and irreversible. There is no default board in the helper: name your board's MAC and every candidate port you own explicitly, and it reads only those ports (with `read_mac --after hard_reset`, which puts each probed board back into its application). It fails unless exactly one named port reports your MAC. A board's MAC may also be its USB serial number; record yours in private notes, never in tracked files.
 3. Run `esptool --port "$PORT" chip-id` and `flash-id`. Expect ESP32-S3, 16 MB Flash, and 8 MB embedded PSRAM.
-4. Check for a 16,777,216-byte full dump and its SHA-256 manifest under `firmware/backups/`.
+4. Check for a 16,777,216-byte full dump and its SHA-256 manifest under `firmware/backups/`, then verify it against that manifest (`./scripts/verify-factory-backup.sh <your-backup.bin> --manifest <your-backup.bin>.json`). The verifier names no default backup and no built-in hash; the manifest from when the dump was taken is the source of the expected SHA-256.
 5. If no verified backup exists, run the read-only helper before any build is flashed:
 
 ```bash
@@ -83,12 +83,14 @@ This board is developed remotely: firmware by push OTA, diagnosis by network
 log, layout by screenshot endpoint. Nothing below needs USB.
 
 ```bash
-./scripts/remote.sh ip            # resolve by MAC, not by remembering an address
-./scripts/remote.sh logs 60       # stream the log port for 60 s
-./scripts/remote.sh shot out/     # PNG of the panel right now
-./scripts/remote.sh push          # build/layout_carousel.bin -> the board
-./scripts/remote.sh restart       # reboot, and wait until it answers again
+RLCD_IP=<board-ip> ./scripts/remote.sh ip            # or RLCD_BOARD_MAC=<your-board-mac> to resolve from the ARP cache
+RLCD_IP=<board-ip> ./scripts/remote.sh logs 60       # stream the log port for 60 s
+RLCD_IP=<board-ip> ./scripts/remote.sh shot out/     # PNG of the panel right now
+RLCD_IP=<board-ip> ./scripts/remote.sh push          # build/layout_carousel.bin -> the board
+RLCD_IP=<board-ip> ./scripts/remote.sh restart       # reboot, and wait until it answers again
 ```
+
+`remote.sh` names no default board and never sweeps the subnet: with neither `RLCD_IP` nor `RLCD_BOARD_MAC` set, every subcommand fails closed (a cold ARP cache also fails rather than probing the LAN).
 
 `restart` is what makes startup behaviour testable without a cable - anything
 restored from NVS, boot ordering, the first frame rendered. It is POST, not GET,
@@ -151,8 +153,9 @@ Three traps this arrangement has already hit:
   lines back to back - it cost exactly one line of a frame, and the decoder
   correctly refused to make a picture of it. The dump yields between lines now.
 - **`find-board-port.sh` is a USB tool and stops the application** (see below).
-  Never reach for it to answer "where is the board" - `remote.sh ip` reads the
-  ARP table and sweeps the subnet if the entry has aged out.
+  Never reach for it to answer "where is the board" - name the board to
+  `remote.sh ip` with `RLCD_IP` or `RLCD_BOARD_MAC`; the MAC form reads the
+  ARP table only and fails closed on a cold cache.
 
 `CONFIG_NET_LOG_ENABLE=y` lives in `sdkconfig.defaults`, not in the component's
 Kconfig default, which stays `n`. It streams every log line unauthenticated to
@@ -168,7 +171,7 @@ value actually landed in the generated file before believing the build has it.
 Debug builds photograph themselves, and the picture comes back over the network:
 
 ```bash
-./scripts/remote.sh shot out/     # PNG of what is on the panel right now
+RLCD_IP=<board-ip> ./scripts/remote.sh shot out/     # PNG of what is on the panel right now
 ```
 
 That is `GET /shot`, answered on demand, and it is the only screenshot path.
@@ -248,9 +251,11 @@ avoids it without otatool: it writes `ota_data_initial.bin` at 0x10000, which
 resets the boot slot to factory.
 
 `find-board-port.sh` reads the MAC, which means entering the ROM downloader. It
-now hard-resets afterwards; if that ever goes back to `no_reset`, every probed
+hard-resets afterwards; if that ever goes back to `no_reset`, every probed
 port is left with its application not running - which presents as a board that
-is on USB, flashes fine, and answers neither serial nor network.
+is on USB, flashes fine, and answers neither serial nor network. It only ever
+probes ports the caller named with `--port`, so no other device on the bench
+is reset by a lookup.
 
 ## The radio is off by default
 
