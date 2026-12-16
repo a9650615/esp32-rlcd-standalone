@@ -14,6 +14,7 @@
 #include "ota_offer.hpp"
 #include "ota_pull.hpp"
 #include "ota_release.hpp"
+#include "ota_release_trust.hpp"
 #include "ota_session.hpp"
 
 namespace {
@@ -79,6 +80,135 @@ fake::Hop ok_hop(std::vector<uint8_t> body) {
 const char* kReleaseUrl =
     "https://github.com/a9650615/esp32-rlcd-standalone/releases/download/"
     "v0.1.57/layout_carousel-0.1.57.bin";
+
+ota::Offer make_offer(const char* tag) {
+  ota::Offer offer;
+  offer.tag = tag;
+  offer.asset_name = "layout_carousel.bin";
+  offer.url = kReleaseUrl;
+  offer.size = 512;
+  offer.sha256_hex = sha256_hex(make_image("0.1.57", 512));
+  return offer;
+}
+
+// ------------------------------------------------------- Stage B (review r3)
+// Form-field presence is by NAME: a stale/edited page carrying legacy
+// verified-install fields (sha256=, size=) must be refused at any value,
+// including empty - the value check let `sha256=` slip to the manual route.
+void test_form_field_presence_by_name() {
+  CHECK(ota::form_field_present("url=https://x&sha256=", "sha256"),
+        "empty legacy field is still present");
+  CHECK(ota::form_field_present("sha256", "sha256"),
+        "valueless field is present");
+  CHECK(!ota::form_field_present("url=https://x", "sha256"),
+        "absent field is not present");
+  CHECK(!ota::form_field_present("xsha256=abc", "sha256"),
+        "name suffix is a different field");
+  CHECK(ota::form_field_present("a=1&size=512&b=2", "size"),
+        "middle field present");
+  CHECK(ota::form_field_present("size=5", "size"), "only field present");
+}
+
+// The generation field must be exactly one complete decimal: duplicates,
+// empty, signed, spaced, junk-suffixed, zero and overflowing values are
+// all refusals, never a strtoull best-effort.
+void test_generation_field_single_complete_decimal() {
+  uint64_t gen = 0;
+  CHECK(ota::parse_single_generation_field("pw=x&gen=7", "gen", gen) &&
+            gen == 7,
+        "single decimal parses");
+  CHECK(!ota::parse_single_generation_field("gen=7&gen=8", "gen", gen),
+        "duplicate gen refused");
+  CHECK(!ota::parse_single_generation_field("gen=", "gen", gen),
+        "empty gen refused");
+  CHECK(!ota::parse_single_generation_field("pw=x", "gen", gen),
+        "missing gen refused");
+  CHECK(!ota::parse_single_generation_field("gen=0", "gen", gen),
+        "zero gen refused");
+  CHECK(!ota::parse_single_generation_field("gen=-1", "gen", gen),
+        "negative gen refused");
+  CHECK(!ota::parse_single_generation_field("gen=+7", "gen", gen),
+        "signed gen refused");
+  CHECK(!ota::parse_single_generation_field("gen=7 ", "gen", gen),
+        "trailing space refused");
+  CHECK(!ota::parse_single_generation_field("gen= 7", "gen", gen),
+        "leading space refused");
+  CHECK(!ota::parse_single_generation_field("gen=7x", "gen", gen),
+        "junk suffix refused");
+  CHECK(!ota::parse_single_generation_field("gen=18446744073709551616",
+                                            "gen", gen),
+        "overflowing gen refused");
+  CHECK(ota::parse_single_generation_field("gen=18446744073709551615", "gen",
+                                           gen) &&
+            gen == 18446744073709551615ULL,
+        "uint64 max parses");
+  CHECK(ota::parse_single_generation_field("gen=007", "gen", gen) && gen == 7,
+        "leading zeros are still one complete decimal");
+}
+
+// The portal install adapter chain, end to end over the real store: a
+// well-formed single gen consumes; a duplicated gen is refused before
+// any consume and leaves the live offer untouched.
+void test_portal_form_adapter_chain() {
+  fake::reset();
+  fake::set_now_us(5'000'000);
+  const uint64_t gen = ota::publish_offer(make_offer("v0.1.57"));
+  uint64_t parsed = 0;
+  const std::string body = "pw=x&gen=" + std::to_string(gen);
+  CHECK(ota::parse_single_generation_field(body, "gen", parsed) &&
+            parsed == gen,
+        "portal body parses to the published generation");
+  CHECK(ota::consume_offer(parsed).generation == gen, "parsed gen consumes");
+
+  fake::reset();
+  fake::set_now_us(6'000'000);
+  const uint64_t gen2 = ota::publish_offer(make_offer("v0.1.58"));
+  const std::string dup = "gen=" + std::to_string(gen2) + "&gen=" +
+                          std::to_string(gen2);
+  uint64_t parsed2 = 0;
+  CHECK(!ota::parse_single_generation_field(dup, "gen", parsed2),
+        "duplicated gen refused at the adapter");
+  CHECK(ota::current_offer_generation() == gen2,
+        "refusal left the live offer untouched");
+  CHECK(ota::consume_offer(gen2).tag == "v0.1.58",
+        "live offer still installable by its own page");
+}
+
+// Panel tracker: leaving the settings flow cancels only the generation
+// the panel displayed; a portal offer published meanwhile survives. A
+// failed (old) query makes no tracker call and revokes nothing.
+void test_panel_tracker_leave_and_failure() {
+  fake::reset();
+  fake::set_now_us(7'000'000);
+  const uint64_t gen_panel = ota::publish_offer(make_offer("v0.1.57"));
+  ota::panel_offer_displayed(gen_panel);
+  const uint64_t gen_portal = ota::publish_offer(make_offer("v0.1.58"));
+  ota::panel_offer_cancel();  // leave the settings flow
+  CHECK(ota::current_offer_generation() == gen_portal,
+        "leave cancels own generation only");
+  CHECK(ota::consume_offer(gen_portal).tag == "v0.1.58",
+        "portal offer intact after panel leave");
+
+  fake::reset();
+  fake::set_now_us(8'000'000);
+  const uint64_t gen_own = ota::publish_offer(make_offer("v0.1.57"));
+  ota::panel_offer_displayed(gen_own);
+  ota::panel_offer_cancel();
+  CHECK(ota::current_offer_generation() == 0,
+        "leave cancels the panel's own offer");
+
+  fake::reset();
+  fake::set_now_us(9'000'000);
+  const uint64_t gen_still = ota::publish_offer(make_offer("v0.1.57"));
+  ota::panel_offer_displayed(gen_still);
+  // A failed re-check publishes nothing and cancels nothing: the
+  // displayed generation remains the tracked one.
+  CHECK(ota::panel_offer_generation() == gen_still,
+        "failed check leaves tracked generation unchanged");
+  CHECK(ota::consume_offer(ota::panel_offer_generation()).generation ==
+            gen_still,
+        "tracked generation still consumable after failed check");
+}
 
 // ------------------------------------------------------- Stage A (review r3)
 // A2: the browser handler's failure tail now destroys the Session
@@ -277,16 +407,6 @@ void test_pull_success_holds_permit() {
 // panel, showing an older check's answer) must be able neither to consume
 // nor to clear the current offer: consume with the wrong generation is a
 // no-op, not a deletion of somebody else's live offer.
-ota::Offer make_offer(const char* tag) {
-  ota::Offer offer;
-  offer.tag = tag;
-  offer.asset_name = "layout_carousel.bin";
-  offer.url = kReleaseUrl;
-  offer.size = 512;
-  offer.sha256_hex = sha256_hex(make_image("0.1.57", 512));
-  return offer;
-}
-
 void test_offer_stale_consume_preserves_current() {
   fake::reset();
   fake::set_now_us(1'000'000);
@@ -600,6 +720,10 @@ void test_schedule_restart_fallbacks() {
 }  // namespace
 
 int main() {
+  test_form_field_presence_by_name();
+  test_generation_field_single_complete_decimal();
+  test_portal_form_adapter_chain();
+  test_panel_tracker_leave_and_failure();
   test_a2_scoped_session_cleanup_order();
   test_a3_pull_request_not_leaked();
   test_fake_sha256_vector();

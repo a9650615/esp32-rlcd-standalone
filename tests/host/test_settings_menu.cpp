@@ -203,8 +203,15 @@ HOST_TEST(update_row_installs_only_what_a_check_actually_found) {
   // Nothing found yet: the row asks.
   EXPECT_TRUE(menu.activate() == ui::SettingsAction::StartUpdateCheck);
 
-  menu.set_update_offered(true);
+  // The row carries the offered generation, not a bool: an install press
+  // must name the exact offer this screen rendered.
+  menu.set_update_offered(7);
+  EXPECT_TRUE(menu.update_offer_generation() == 7);
   EXPECT_TRUE(menu.activate() == ui::SettingsAction::StartUpdateInstall);
+
+  // Generation 0 is "nothing offered", whatever set it last.
+  menu.set_update_offered(0);
+  EXPECT_TRUE(menu.activate() == ui::SettingsAction::StartUpdateCheck);
 
   // Re-entering the menu drops the offer. An update found days ago is a URL
   // that may no longer exist, and a row that still reads "install" would

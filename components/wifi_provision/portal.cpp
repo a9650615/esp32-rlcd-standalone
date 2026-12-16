@@ -725,11 +725,10 @@ esp_err_t ota_url_post_handler(httpd_req_t* req) {
   // verified install through the manual door, and the correct response
   // is "check again from the update page", not a silent demotion to an
   // ungated pull of the same URL.
-  std::string sha256;
-  std::string size_text;
-  wifi_config::find_form_value(body, "sha256", sha256);
-  wifi_config::find_form_value(body, "size", size_text);
-  if (!sha256.empty() || !size_text.empty()) {
+  // By field NAME, not value: `sha256=` (present but empty) is still the
+  // legacy field and still refused.
+  if (ota::form_field_present(body, "sha256") ||
+      ota::form_field_present(body, "size")) {
     ESP_LOGW(kTag, "POST /ota-url -> verified fields on the manual route");
     send_html(req, render_form_page(
                        "Release installs go through Check now on the "
@@ -799,14 +798,11 @@ esp_err_t update_install_post_handler(httpd_req_t* req) {
     return ESP_OK;
   }
 
-  std::string gen_text;
-  wifi_config::find_form_value(body, "gen", gen_text);
-  char* end = nullptr;
-  const uint64_t generation =
-      gen_text.empty()
-          ? 0
-          : static_cast<uint64_t>(std::strtoull(gen_text.c_str(), &end, 10));
-  if (generation == 0 || end == nullptr || *end != '\0') {
+  // Exactly one complete decimal generation (ota_release_trust.hpp):
+  // duplicates, empty, signed, spaced, junk-suffixed or overflowing
+  // values are a malformed form, never a best-effort strtoull.
+  uint64_t generation = 0;
+  if (!ota::parse_single_generation_field(body, "gen", generation)) {
     ESP_LOGW(kTag, "POST /update-install -> malformed offer generation");
     send_html(req, render_update_page(pw, "Offer expired; check again.", {}, 0,
                                       {}));
@@ -885,8 +881,10 @@ esp_err_t update_post_handler(httpd_req_t* req) {
     offer.sha256_hex = release.firmware_sha256;
     generation = ota::publish_offer(std::move(offer));
     url = generation != 0 ? release.firmware_url : std::string();
-  } else {
-    // This fresh check found nothing installable. An offer from an
+  } else if (release.ok) {
+    // This fresh check SUCCEEDED and found nothing installable. (A failed
+    // check takes neither branch: it cancels only its own sequence,
+    // which published nothing, so it revokes nothing.) An offer from an
     // earlier check must not outlive the answer that supersedes it -
     // a stale page still carrying its generation would otherwise stay
     // installable behind a page now saying there is nothing. Cancel is

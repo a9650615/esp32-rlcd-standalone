@@ -186,17 +186,22 @@ class SettingsMenu {
   // days ago should be re-checked rather than installed on trust.
   void reset() {
     focused_ = SettingsItem::Language;
-    update_offered_ = false;
+    update_offer_generation_ = 0;
   }
 
-  // Set when a check finds something installable, so the same row switches
-  // from asking to offering.
-  void set_update_offered(bool offered) { update_offered_ = offered; }
-  bool update_offered() const { return update_offered_; }
+  // The generation of the offer this row is currently offering (0 when
+  // nothing is offered), so the same row switches from asking to
+  // offering. Carrying the generation - not a bool - is the point: an
+  // install press must name the exact offer this screen rendered, never
+  // "whatever is current" behind it.
+  void set_update_offered(uint64_t generation) {
+    update_offer_generation_ = generation;
+  }
+  uint64_t update_offer_generation() const { return update_offer_generation_; }
 
  private:
   SettingsItem focused_ = SettingsItem::Language;
-  bool update_offered_ = false;
+  uint64_t update_offer_generation_ = 0;
 };
 
 // The label shown for an item, in the active language.

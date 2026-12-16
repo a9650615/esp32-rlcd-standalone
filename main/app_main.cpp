@@ -372,14 +372,13 @@ SemaphoreHandle_t publish_mutex() {
   return mutex;
 }
 
-// The generation of the offer the panel's status line is currently
-// showing, published by this device's own check task under
-// publish_mutex() below. The install press consumes exactly this
-// generation: if the portal has since published a newer offer, the
-// panel's displayed answer no longer matches the store and the press
-// must refuse (and say so) rather than install unseen values. Guarded
-// by publish_mutex(); the LVGL thread reads it under the same mutex.
-uint64_t g_panel_offer_generation = 0;
+// The panel's displayed generation is tracked beside the offer store
+// (ota::panel_offer_displayed in ota_offer.hpp), set inside the publish
+// block below together with the status line, and cancelled - bound to
+// that generation - when the settings flow is left or a fresh non-offer
+// answer supersedes it. The install press itself carries the generation
+// the screen rendered (see run_update_action), so it can only ever
+// consume what was actually on the glass.
 
 // HTTPS plus a JSON parse - never touches flash, so its stack lives in
 // PSRAM (see run_update_action()'s xTaskCreateWithCaps call) rather than
@@ -390,10 +389,12 @@ uint64_t g_panel_offer_generation = 0;
 // not vTaskDelete: required for a task created via xTaskCreateWithCaps,
 // and self-deletion through it is explicitly supported (idf_additions.c's
 // prvTaskDeleteWithCapsTask()).
-void update_check_task(void*) {
-  // Claimed before anything else: a later press claims the next
-  // generation and silently retires this task's eventual answer.
-  const uint64_t generation = next_check_generation();
+void update_check_task(void* argument) {
+  // The epoch was claimed at the press that spawned this task (see
+  // run_update_action): a later press claims the next generation and
+  // silently retires this task's eventual answer, whenever it lands.
+  const uint64_t generation =
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argument));
   // Pressing this row is the way a person brings a board that is offline onto
   // the network on purpose, so the check is also an online window: the link
   // comes up for the check and stays for kOperatorWindowMs, long enough to push
@@ -427,6 +428,7 @@ void update_check_task(void*) {
     status += " - " + release.notes;
   }
   bool published = false;
+  uint64_t display_generation = 0;
   if (SemaphoreHandle_t mutex = publish_mutex()) {
     xSemaphoreTake(mutex, portMAX_DELAY);
     if (generation == current_check_generation()) {
@@ -437,18 +439,19 @@ void update_check_task(void*) {
         offer.url = release.firmware_url;
         offer.size = release.firmware_size;
         offer.sha256_hex = release.firmware_sha256;
-        g_panel_offer_generation = ota::publish_offer(std::move(offer));
+        display_generation = ota::publish_offer(std::move(offer));
+        ota::panel_offer_displayed(display_generation);
         ESP_LOGW(kTag, "update %s available at %s", release.version.c_str(),
                  release.firmware_url.c_str());
-      } else {
-        // A fresh non-offer answer supersedes the panel's own older
-        // offer: the panel is about to say there is nothing to install,
-        // so nothing of *its* may remain installable behind it. Bound to
-        // the tracked generation - an offer the portal published in the
-        // meantime is not this surface's to cancel (and the panel's
-        // install press will refuse on the generation mismatch anyway).
-        ota::invalidate_offer(g_panel_offer_generation);
-        g_panel_offer_generation = 0;
+      } else if (release.ok) {
+        // A fresh authoritative non-offer answer (up to date, or nothing
+        // verified) supersedes the panel's own older offer: the panel
+        // is about to say there is nothing to install, so nothing of
+        // *its* may remain installable behind it. Bound to the tracked
+        // generation. A FAILED check (!ok) lands in neither branch: it
+        // cancels only its own epoch, which published nothing, so it
+        // revokes nothing - not even the panel's own previous display.
+        ota::panel_offer_cancel();
       }
       // Notes ride along only when there is an actual decision to help
       // with - showing them next to "up to date" or an error answers a
@@ -458,7 +461,7 @@ void update_check_task(void*) {
       // ui::set_update_status() the plain message always used, not
       // through OtaData - see that struct's own comment on why it stays
       // that way.
-      ui::set_update_status(status, installable);
+      ui::set_update_status(status, display_generation);
       published = true;
     }
     xSemaphoreGive(mutex);
@@ -487,23 +490,16 @@ void show_update_prompt(bool showing, const std::string& peer,
 
 // The settings update row, both halves of it. Called on the LVGL thread, so
 // neither branch may block: each hands off to a task and returns.
-void run_update_action(bool install) {
+void run_update_action(bool install, uint64_t generation) {
   if (install) {
-    // Consume the board-side offer (ota_offer.hpp) by the generation this
-    // panel displayed: one-time, expiring, superseded by any newer check
-    // from either surface. Generation 0 (this surface published nothing,
-    // or its last answer was a non-offer) must never fall through to
-    // "whatever is current" - that could install a portal-published
-    // offer this panel never showed.
-    uint64_t panel_generation = 0;
-    if (SemaphoreHandle_t mutex = publish_mutex()) {
-      xSemaphoreTake(mutex, portMAX_DELAY);
-      panel_generation = g_panel_offer_generation;
-      xSemaphoreGive(mutex);
-    }
+    // Consume the board-side offer (ota_offer.hpp) by the generation
+    // this screen actually rendered, carried by the press itself:
+    // one-time, expiring, superseded by any newer check from either
+    // surface. Generation 0 (nothing was rendered) must never fall
+    // through to "whatever is current" - that could install a
+    // portal-published offer this panel never showed.
     const ota::Offer offer =
-        panel_generation != 0 ? ota::consume_offer(panel_generation)
-                              : ota::Offer{};
+        generation != 0 ? ota::consume_offer(generation) : ota::Offer{};
     if (offer.generation == 0) {
       // The offer expired, was superseded, or was already spent - a
       // reboot, or a second install after the first consumed it.
@@ -530,7 +526,13 @@ void run_update_action(bool install) {
   // heap to grant it); moving it to PSRAM removes the internal-RAM cost
   // entirely instead of moving it to boot, so on-demand creation stops
   // being a problem rather than needing to be avoided.
-  if (xTaskCreateWithCaps(&update_check_task, "ota_check", 16384, nullptr,
+  // Allocate this check's epoch at the press, before the task exists:
+  // the currency guard in update_check_task then retires an older
+  // task's answer whenever it lands, not whenever it happened to start.
+  const uint64_t check_generation = next_check_generation();
+  if (xTaskCreateWithCaps(
+          &update_check_task, "ota_check", 16384,
+          reinterpret_cast<void*>(static_cast<uintptr_t>(check_generation)),
                           tskIDLE_PRIORITY + 1, nullptr,
                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
     ESP_LOGE(kTag,
@@ -1547,6 +1549,7 @@ extern "C" void app_main() {
   ota::set_progress_handler(&wifi_provision::set_ota);
   ui::set_setup_gesture_handler(&wifi_provision::toggle_setup);
   ui::set_update_handler(&run_update_action);
+  ui::set_update_leave_handler([] { ota::panel_offer_cancel(); });
   ui::set_volume_changed_handler(&apply_volume_preset_change);
   // Lets GET /shot answer with what is on the panel right now. No-op in a
   // release build, where the route does not exist - and there the snapshot

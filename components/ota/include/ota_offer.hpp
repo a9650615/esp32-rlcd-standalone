@@ -58,6 +58,18 @@ Offer consume_offer(uint64_t generation);
 // naming one it published itself: pair with invalidate_offer().
 uint64_t current_offer_generation();
 
+// The panel surface's tracked displayed generation: which offer the
+// settings screen is currently showing, set when the panel's own check
+// publishes (paired with the status line under the publisher's lock),
+// read for cancel-on-leave. The portal has no tracker - its page carries
+// the generation in the form itself. Tracking lives here, next to the
+// store, so the cancel paths (leave the flow, a fresh non-offer answer)
+// are bound to exactly the generation this surface displayed and can
+// never revoke another surface's newer offer.
+void panel_offer_displayed(uint64_t generation);
+uint64_t panel_offer_generation();
+void panel_offer_cancel();  // invalidate_offer(tracked) + clear tracked
+
 // Drops the offer of exactly `generation` without installing; any other
 // generation - including a newer offer published since - is untouched.
 // Generation 0 clears nothing. For leaving a flow: an offer made in one

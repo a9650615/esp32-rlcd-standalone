@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace ota {
 
@@ -95,6 +96,24 @@ bool is_trusted_release_url(const std::string& url, const std::string& repo);
 // prefix alone.
 std::string expected_release_download_url(const std::string& repo,
                                           const std::string& tag);
+
+// True when an application/x-www-form-urlencoded body carries field
+// `name` at any position, with any value - including empty or valueless
+// (`sha256`, `sha256=`). Field NAME is the signal for stale-page legacy
+// fields: a value check (`!value.empty()`) lets `sha256=` slip through
+// to a route that must refuse its presence outright. Name matching is
+// on the raw segment before the first '=' of each '&'-separated pair,
+// the same segmentation wifi_config::find_form_value uses.
+bool form_field_present(std::string_view body, const char* name);
+
+// Parses the single field `name` from a form body as one complete
+// decimal generation: exactly one occurrence, a non-empty all-digits
+// value that fits uint64_t and is non-zero. Duplicates, missing/empty
+// values, signs, spaces, trailing junk and overflow are all refusals
+// (false, `out` untouched in spirit - callers must not read it on
+// false). Leading zeros are still one complete decimal ("007" == 7).
+bool parse_single_generation_field(std::string_view body, const char* name,
+                                   uint64_t& out);
 
 // True when `url` is an https URL on github.com or a *.githubusercontent.com
 // host - the only places a GitHub release asset legitimately redirects to

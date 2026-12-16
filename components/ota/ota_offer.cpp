@@ -102,6 +102,44 @@ uint64_t current_offer_generation() {
   return generation;
 }
 
+namespace {
+SemaphoreHandle_t panel_mutex() {
+  static SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+  return mutex;
+}
+uint64_t g_panel_generation = 0;
+}  // namespace
+
+void panel_offer_displayed(uint64_t generation) {
+  const SemaphoreHandle_t mutex = panel_mutex();
+  if (mutex == nullptr) return;
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  g_panel_generation = generation;
+  xSemaphoreGive(mutex);
+}
+
+uint64_t panel_offer_generation() {
+  const SemaphoreHandle_t mutex = panel_mutex();
+  if (mutex == nullptr) return 0;
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  const uint64_t generation = g_panel_generation;
+  xSemaphoreGive(mutex);
+  return generation;
+}
+
+void panel_offer_cancel() {
+  uint64_t generation = 0;
+  if (SemaphoreHandle_t mutex = panel_mutex()) {
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    generation = g_panel_generation;
+    g_panel_generation = 0;
+    xSemaphoreGive(mutex);
+  }
+  // Bound by the tracked generation: if the portal (or a newer panel
+  // check) has since published, this cancels nothing of theirs.
+  if (generation != 0) invalidate_offer(generation);
+}
+
 void invalidate_offer(uint64_t generation) {
   // Generation-bound by design: a caller cancels only the offer its own
   // screen published/displayed. Generation 0 names nothing and clears

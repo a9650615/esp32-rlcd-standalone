@@ -147,6 +147,64 @@ std::string expected_release_download_url(const std::string& repo,
          expected_asset_name(tag);
 }
 
+namespace {
+
+// Calls `visit(key, value)` for every '&'-separated pair in `body`,
+// splitting each pair at its first '=' (a pair without '=' has an empty
+// value). Same segmentation find_form_value uses, minus URL decoding:
+// the fields judged here (legacy names, a decimal generation) are plain
+// ASCII in every form this device renders, and decoding would only
+// widen what counts as the field.
+template <typename Visit>
+void for_each_form_field(std::string_view body, Visit&& visit) {
+  std::size_t start = 0;
+  while (start <= body.size()) {
+    const std::size_t amp = body.find('&', start);
+    const std::string_view pair =
+        body.substr(start, amp == std::string_view::npos ? amp : amp - start);
+    const std::size_t eq = pair.find('=');
+    visit(pair.substr(0, eq),
+          eq == std::string_view::npos ? std::string_view{} : pair.substr(eq + 1));
+    if (amp == std::string_view::npos) break;
+    start = amp + 1;
+  }
+}
+
+}  // namespace
+
+bool form_field_present(std::string_view body, const char* name) {
+  if (name == nullptr) return false;
+  bool found = false;
+  for_each_form_field(body, [&](std::string_view key, std::string_view) {
+    if (key == name) found = true;
+  });
+  return found;
+}
+
+bool parse_single_generation_field(std::string_view body, const char* name,
+                                   uint64_t& out) {
+  if (name == nullptr) return false;
+  int occurrences = 0;
+  std::string_view value;
+  for_each_form_field(body, [&](std::string_view key, std::string_view v) {
+    if (key == name) {
+      ++occurrences;
+      value = v;
+    }
+  });
+  if (occurrences != 1 || value.empty()) return false;
+  uint64_t parsed = 0;
+  for (const char c : value) {
+    if (c < '0' || c > '9') return false;
+    const uint64_t digit = static_cast<uint64_t>(c - '0');
+    if (parsed > (UINT64_MAX - digit) / 10) return false;
+    parsed = parsed * 10 + digit;
+  }
+  if (parsed == 0) return false;
+  out = parsed;
+  return true;
+}
+
 bool is_trusted_release_url(const std::string& url, const std::string& repo) {
   if (repo.empty()) return false;
   const std::string prefix =

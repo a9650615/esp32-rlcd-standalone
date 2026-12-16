@@ -110,7 +110,8 @@ SettingsAction SettingsMenu::activate() {
       // One row, two jobs: it asks until there is an answer, then it offers.
       // A separate install row would sit there inert most of the time and
       // still need the check to have run first.
-      return update_offered_ ? SettingsAction::StartUpdateInstall
+      return update_offer_generation_ != 0
+                 ? SettingsAction::StartUpdateInstall
                              : SettingsAction::StartUpdateCheck;
     case SettingsItem::Runtime:
     case SettingsItem::Battery:

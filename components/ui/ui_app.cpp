@@ -97,7 +97,7 @@ app_core::AppSnapshot g_published_snapshot;
 bool g_published_dirty = false;
 std::string g_pending_update_status;
 bool g_pending_update_status_dirty = false;
-bool g_pending_update_available = false;
+uint64_t g_pending_update_generation = 0;
 #ifndef NDEBUG
 // Same mutex-guarded handoff as g_pending_update_status_dirty above, for
 // GET /dither-card (wifi_provision/portal.cpp) requesting the debug test
@@ -118,7 +118,8 @@ void (*g_setup_gesture_handler)() = nullptr;
 // set_update_status. Null until main registers it, in which case selecting the
 // row simply reports nothing rather than blocking the render loop on a network
 // call.
-void (*g_update_handler)(bool install) = nullptr;
+void (*g_update_handler)(bool install, uint64_t generation) = nullptr;
+void (*g_update_leave_handler)() = nullptr;
 // Null until main registers it (see set_volume_changed_handler's own
 // comment for why this is separate from the preset's store handler), in
 // which case cycling the Volume row simply reports nothing rather than
@@ -324,7 +325,7 @@ void timer_callback(lv_timer_t* timer) {
       xSemaphoreTake(g_publish_mutex, 0) == pdTRUE) {
     if (g_pending_update_status_dirty) {
       runtime->context.settings_status = g_pending_update_status;
-      runtime->settings.set_update_offered(g_pending_update_available);
+      runtime->settings.set_update_offered(g_pending_update_generation);
       g_pending_update_status_dirty = false;
       settings_dirty = true;
     }
@@ -459,6 +460,9 @@ void timer_callback(lv_timer_t* timer) {
         if (event == board::ButtonEvent::EnterSetup) {
           ESP_LOGI(kTag, "button event=KEY-LONG action=leave-settings");
           runtime->showing_settings = false;
+          // Leaving the flow revokes this screen's offer (bound to the
+          // generation it displayed; another surface's is untouched).
+          if (g_update_leave_handler != nullptr) g_update_leave_handler();
           runtime->carousel.page_started_ms = now_ms;
           (void)render_current(*runtime, "settings-exit", false);
           page_rebuilt = true;
@@ -730,7 +734,7 @@ void timer_callback(lv_timer_t* timer) {
     }
   } else if (settings_action == SettingsAction::StartUpdateCheck) {
     runtime->context.settings_status = text(Text::SettingsChecking);
-    if (g_update_handler != nullptr) g_update_handler(false);
+    if (g_update_handler != nullptr) g_update_handler(false, 0);
   } else if (settings_action == SettingsAction::StartUpdateInstall) {
     // No confirmation prompt here, unlike a push from the network. That prompt
     // exists because a push has no other authorisation - anyone on the LAN can
@@ -738,12 +742,17 @@ void timer_callback(lv_timer_t* timer) {
     //选ing the row; asking them to confirm the button they just pressed is a
     // second press for no added assurance.
     runtime->context.settings_status = text(Text::SettingsChecking);
-    runtime->settings.set_update_offered(false);
-    if (g_update_handler != nullptr) g_update_handler(true);
+    const uint64_t pressed_generation =
+        runtime->settings.update_offer_generation();
+    runtime->settings.set_update_offered(0);
+    if (g_update_handler != nullptr)
+      g_update_handler(true, pressed_generation);
   } else if (settings_action == SettingsAction::EnterWifiSetup) {
     // Leaves the menu first: Wi-Fi setup is its own page, and the two must not
-    // both believe they own the screen.
+    // both believe they own the screen. Leaving revokes this screen's
+    // update offer, as the KEY-LONG exit above does.
     runtime->showing_settings = false;
+    if (g_update_leave_handler != nullptr) g_update_leave_handler();
     settings_dirty = false;
     if (g_setup_gesture_handler != nullptr) g_setup_gesture_handler();
   }
@@ -862,22 +871,26 @@ void set_setup_gesture_handler(void (*handler)()) {
   g_setup_gesture_handler = handler;
 }
 
-void set_update_handler(void (*handler)(bool install)) {
+void set_update_handler(void (*handler)(bool install, uint64_t generation)) {
   g_update_handler = handler;
+}
+
+void set_update_leave_handler(void (*handler)()) {
+  g_update_leave_handler = handler;
 }
 
 void set_volume_changed_handler(void (*handler)()) {
   g_volume_changed_handler = handler;
 }
 
-void set_update_status(const std::string& status, bool install_available) {
+void set_update_status(const std::string& status, uint64_t generation) {
   // Written from whatever task ran the check. It is read on the LVGL thread on
   // the next tick, and a torn read of a std::string would be a crash, so the
   // publish goes through the same mutex the snapshot handoff uses.
   if (g_publish_mutex == nullptr) return;
   if (xSemaphoreTake(g_publish_mutex, portMAX_DELAY) != pdTRUE) return;
   g_pending_update_status = status;
-  g_pending_update_available = install_available;
+  g_pending_update_generation = generation;
   g_pending_update_status_dirty = true;
   xSemaphoreGive(g_publish_mutex);
 }

@@ -39,12 +39,18 @@ void set_setup_gesture_handler(void (*handler)());
 // The handler is expected to return immediately and do the work on its own
 // task, then report through set_update_status - it is called on the LVGL
 // thread, where a blocking network call would freeze the panel.
-void set_update_handler(void (*handler)(bool install));
+void set_update_handler(void (*handler)(bool install, uint64_t generation));
+
+// Invoked on the LVGL thread when the settings flow is left (menu closed,
+// or handed to Wi-Fi setup) while an offer is showing, so the composition
+// root can cancel exactly the generation this screen displayed.
+// Optional; null-safe when unregistered.
+void set_update_leave_handler(void (*handler)());
 // Callable from any task. The text lands on the settings page's status line on
-// the next LVGL tick. `install_available` turns the update row from asking
-// into offering, so the same row installs what it just found.
-void set_update_status(const std::string& status,
-                       bool install_available = false);
+// the next LVGL tick. `generation` (non-zero only while an offer is live)
+// turns the update row from asking into offering, carrying the exact
+// generation the install press must name.
+void set_update_status(const std::string& status, uint64_t generation = 0);
 
 // Runs on the LVGL thread, only when the Volume row is actually cycled -
 // never at boot, and never from ui::set_volume_preset() itself, on purpose:
