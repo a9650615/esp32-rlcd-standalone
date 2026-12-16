@@ -31,6 +31,13 @@ struct ImageInfo {
   // panel and logged, so they are worth extracting even for a rejected image.
   std::string version;
   std::string project_name;
+  // Flash-size class the image was built for, in MiB, decoded from the
+  // spi_size nibble of esp_image_header_t (byte 3, high nibble): 0=1 MiB,
+  // 1=2, 2=4, 3=8, 4=16, 5=32, 6=64. Zero when the nibble names no known
+  // class. This is configuration compatibility (which flash the image was
+  // linked for), not board identity - see the C-1 notes in
+  // docs/design/2026-12-17-ota-round2-write-permit-offer-compat-design.md.
+  uint32_t flash_size_mib = 0;
 };
 
 // Bytes of the image prefix needed before a verdict can be reached: the

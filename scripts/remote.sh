@@ -7,42 +7,76 @@
 #   ./scripts/remote.sh push               # build and offer firmware
 #   ./scripts/remote.sh restart            # reboot and wait for it to answer
 #
+# The board is named explicitly, never guessed. Set RLCD_IP to its current
+# address (the explicit entry point), or RLCD_BOARD_MAC to its MAC and the
+# address is read from the ARP cache only. There is no default board and
+# no subnet sweep; without one of those, every subcommand fails closed.
+#
 # Why not find-board-port.sh: that reads the MAC over USB, which means entering
 # the ROM downloader and stopping the application. Nothing here touches serial.
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# The board is identified by MAC, never by address - the address is a DHCP
-# lease and the MAC is the board. Same rule find-board-port.sh follows for
-# ports, for the same reason: other devices come and go on this network.
-board_mac="a4:cb:8f:df:88:d0"
 log_port="${RLCD_LOG_PORT:-3334}"
 # Upload shares the main port again - the separate listener was rolled back
 # twice on the board and is out until the cause is known. See portal.cpp.
 upload_port="${RLCD_UPLOAD_PORT:-80}"
 
+# Canonicalise a MAC to lowercase colon form; empty output on bad input.
+canonical_mac() {
+  local raw hex
+  raw="$(printf '%s' "$1" | tr -d '[:space:]')"
+  hex="$(printf '%s' "$raw" | tr -d ':.-' | tr '[:upper:]' '[:lower:]')"
+  [[ "$hex" =~ ^[0-9a-f]{12}$ ]] || return 1
+  printf '%s:%s:%s:%s:%s:%s\n' \
+    "${hex:0:2}" "${hex:2:2}" "${hex:4:2}" "${hex:6:2}" "${hex:8:2}" "${hex:10:2}"
+}
+
+valid_ipv4() {
+  local IFS=. parts p
+  # shellcheck disable=SC2206
+  parts=($1)
+  [[ ${#parts[@]} -eq 4 ]] || return 1
+  for p in "${parts[@]}"; do
+    [[ "$p" =~ ^[0-9]+$ ]] || return 1
+    ((10#$p <= 255)) || return 1
+  done
+}
+
 board_ip() {
+  # Explicit address first: RLCD_IP is the caller naming this board's
+  # current lease. It is trusted because the caller typed it for this run.
   if [[ -n "${RLCD_IP:-}" ]]; then
+    valid_ipv4 "$RLCD_IP" || { echo "RLCD_IP is not an IPv4 address: $RLCD_IP" >&2; return 1; }
     printf '%s\n' "$RLCD_IP"
     return 0
   fi
-  local ip
-  # The ARP cache only knows hosts this machine has spoken to recently, so
-  # prod the subnet first when the entry has aged out.
-  ip="$(arp -an | awk -v mac="$board_mac" 'tolower($4) == mac {gsub(/[()]/, "", $2); print $2; exit}')"
-  if [[ -z "$ip" ]]; then
-    local subnet
-    subnet="$(ipconfig getifaddr en0 2>/dev/null | cut -d. -f1-3)"
-    [[ -z "$subnet" ]] && { echo "no en0 address; set RLCD_IP" >&2; return 1; }
-    echo "board not in the ARP cache; sweeping ${subnet}.0/24" >&2
-    for host in $(seq 1 254); do
-      ping -c1 -W120 "${subnet}.${host}" >/dev/null 2>&1 &
-    done
-    wait
-    ip="$(arp -an | awk -v mac="$board_mac" 'tolower($4) == mac {gsub(/[()]/, "", $2); print $2; exit}')"
+  # Otherwise the board is identified by MAC - never by address, which is a
+  # DHCP lease - and resolved from the ARP cache only. The cache may be
+  # cold; that fails closed rather than sweeping the subnet to warm it.
+  local mac_raw="${RLCD_BOARD_MAC:-}"
+  [[ -n "$mac_raw" ]] || {
+    echo "no board named; set RLCD_IP or RLCD_BOARD_MAC" >&2
+    return 1
+  }
+  local mac
+  mac="$(canonical_mac "$mac_raw")" || {
+    echo "RLCD_BOARD_MAC is not a MAC address: $mac_raw" >&2
+    return 1
+  }
+  local ips
+  ips="$(arp -an 2>/dev/null | awk -v mac="$mac" 'tolower($4) == mac {gsub(/[()]/, "", $2); print $2}' \
+         | sort -u || true)"
+  [[ -n "$ips" ]] || {
+    echo "board $mac not in the ARP cache; set RLCD_IP explicitly" >&2
+    return 1
+  }
+  if [[ "$(printf '%s\n' "$ips" | wc -l | tr -d '[:space:]')" != 1 ]]; then
+    echo "ambiguous: MAC $mac maps to multiple addresses:" >&2
+    printf '%s\n' "$ips" >&2
+    return 1
   fi
-  [[ -z "$ip" ]] && { echo "board $board_mac not found on this network" >&2; return 1; }
-  printf '%s\n' "$ip"
+  printf '%s\n' "$ips"
 }
 
 # Reads the log stream for a bounded time.
@@ -67,7 +101,8 @@ case "${1:-}" in
     ;;
 
   logs)
-    capture_log "$(board_ip)" "${2:-60}"
+    ip="$(board_ip)"
+    capture_log "$ip" "${2:-60}"
     ;;
 
   shot)
@@ -80,7 +115,8 @@ case "${1:-}" in
     #
     # 403 is the setup page refusing to be photographed; it prints the portal
     # password, so that refusal is deliberate.
-    if ! curl --fail-with-body -sS -m 30 "http://$(board_ip)/shot" > "$capture"; then
+    ip="$(board_ip)"
+    if ! curl --fail-with-body -sS -m 30 "http://$ip/shot" > "$capture"; then
       cat "$capture" >&2
       exit 1
     fi
@@ -193,7 +229,7 @@ PYEOF
     ;;
 
   *)
-    sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
     exit 1
     ;;
 esac

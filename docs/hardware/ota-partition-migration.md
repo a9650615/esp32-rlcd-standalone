@@ -47,9 +47,9 @@ otadata + app** in one pass, because the app partition itself has moved.
 retyping offsets:
 
 ```bash
-cd /Users/birdyo/Projects/esp32-s3-rlcd-4.2/.worktrees/layout-carousel
-./scripts/verify-factory-backup.sh
-rm -f sdkconfig && ./scripts/idf.sh build
+./scripts/verify-factory-backup.sh <your-backup.bin> --manifest <your-backup.bin>.json
+cp sdkconfig sdkconfig.bak   # never delete sdkconfig outright; see README "Traps"
+./scripts/idf.sh build
 ./scripts/idf.sh -p "$PORT" flash
 ```
 
@@ -110,15 +110,13 @@ Then, separately:
 Do not run `erase-flash`. Do not guess at partial fixes.
 
 ```bash
-cd /Users/birdyo/Projects/esp32-s3-rlcd-4.2/.worktrees/layout-carousel
-./scripts/verify-factory-backup.sh   # must print "factory backup verified" before continuing
+./scripts/verify-factory-backup.sh "$BACKUP" --manifest "$BACKUP.json"   # must print "factory backup verified" before continuing
 
 # Enter ROM downloader: power off, hold BOOT, power on, hold BOOT ~1 s, release.
-# Re-list ports, then:
-esptool --chip esp32s3 -p "$PORT" write-flash 0x0 \
-  firmware/backups/waveshare-factory-full-flash-2026-08-15.bin
-esptool --chip esp32s3 -p "$PORT" verify-flash 0x0 \
-  firmware/backups/waveshare-factory-full-flash-2026-08-15.bin
+# Re-list ports, then (name your own private backup; its manifest is the
+# source of the expected SHA-256):
+esptool --chip esp32s3 -p "$PORT" write-flash 0x0 "$BACKUP"
+esptool --chip esp32s3 -p "$PORT" verify-flash 0x0 "$BACKUP"
 ```
 
 This restores the entire 16 MiB flash, including the bootloader, the old

@@ -85,7 +85,8 @@ void SettingsMenu::focus_next() {
   focused_ = static_cast<SettingsItem>(next);
 }
 
-SettingsAction SettingsMenu::activate() {
+SettingsAction SettingsMenu::activate(const board::QueuedButtonEvent& press) {
+  if (press.event != board::ButtonEvent::Next) return SettingsAction::None;
   switch (focused_) {
     case SettingsItem::Language: {
       const auto next = static_cast<Language>(
@@ -110,8 +111,17 @@ SettingsAction SettingsMenu::activate() {
       // One row, two jobs: it asks until there is an answer, then it offers.
       // A separate install row would sit there inert most of the time and
       // still need the check to have run first.
-      return update_offered_ ? SettingsAction::StartUpdateInstall
-                             : SettingsAction::StartUpdateCheck;
+      if (!frame_presented() || press.sampled_us <= presented_us_) {
+        return SettingsAction::None;
+      }
+      if (update_offer_generation_ == 0) return SettingsAction::StartUpdateCheck;
+      // Match the offer painted before this gesture started. A repaint or
+      // change of focus cannot give an in-flight press a different meaning.
+      if (press.pressed_us <= presented_us_ ||
+          press.pressed_us > press.sampled_us || focused_ != presented_focus_) {
+        return SettingsAction::None;
+      }
+      return SettingsAction::StartUpdateInstall;
     case SettingsItem::Runtime:
     case SettingsItem::Battery:
     case SettingsItem::Firmware:

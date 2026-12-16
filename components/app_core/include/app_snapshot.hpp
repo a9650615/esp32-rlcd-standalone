@@ -450,7 +450,7 @@ struct OtaData {
   // different amount of trust (see components/ota/include/ota_notes.hpp) and
   // is shown from a different place entirely: the settings row that reports
   // an update check (main/app_main.cpp's update_check_task(), through
-  // ui::set_update_status()), which never touches OtaData at all. Adding a
+  // the OTA check snapshot), which never touches OtaData at all. Adding a
   // notes field here would make it one call site's mistake away from
   // showing a pusher's free text on the one screen where that text has
   // never been trustworthy.

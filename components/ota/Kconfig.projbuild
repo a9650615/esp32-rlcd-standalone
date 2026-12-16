@@ -13,16 +13,13 @@ config OTA_RELEASE_REPO
         address (60/hour at the time of writing), which is ample for a check
         driven by a button press.
 
-config OTA_RELEASE_ASSET_SUFFIX
-    string "Filename suffix identifying the firmware asset in a release"
-    default ".bin"
-    help
-        A release can carry several attachments. The first asset whose name
-        ends with this suffix is treated as the firmware image.
-
-        Note that a wrong choice here is not dangerous: whatever is downloaded
-        still has to pass the image header check before a single byte of the
-        OTA slot is erased.
+        This repository is also the trust anchor for the download: a
+        release is only offered for install when its firmware asset's
+        download URL sits under this repository's releases, the asset is
+        named exactly "layout_carousel-<version>.bin", and the asset size
+        and SHA-256 published in the release metadata are present and fit
+        the OTA slot. Changing this to a fork means trusting that fork's
+        releases instead of the official project's.
 
 config OTA_ALLOW_UNCONFIRMED_PUSH
     bool "Install pushed firmware without asking at the board (development)"

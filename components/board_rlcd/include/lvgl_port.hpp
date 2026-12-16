@@ -12,6 +12,10 @@ esp_err_t lvgl_init();
 bool lvgl_lock(int timeout_ms = -1);
 void lvgl_unlock();
 
+// LVGL thread only. Flush the pending drawing to the panel and return its
+// completion time in esp_timer microseconds, or zero on an incomplete refresh.
+int64_t lvgl_present_now();
+
 // Monotonic count of completed lv_timer_handler() passes. Sampled twice over
 // an interval, this is proof the LVGL task is genuinely turning rather than
 // merely existing: it only advances when the task both acquires the lock and
