@@ -19,17 +19,41 @@ enum class ConfirmResult : uint8_t {
   Accepted,
   Rejected,
   TimedOut,
+  // The peer went away mid-wait (its probe reported the connection gone).
+  // Distinct from TimedOut so the caller can skip sending a response into a
+  // dead socket and release the link hold and screen at once instead of
+  // parking for the rest of the window.
+  Disconnected,
 };
 
-// Blocks the calling task - the HTTP handler - until answered or the timeout
-// elapses. `peer` is shown on the prompt so the answer is about a specific
-// request rather than an abstract one.
+// Shows or hides the prompt. `peer` is the pushing machine's address and
+// `version` is read from the image's own descriptor (see request_confirm).
+// `remaining_s` is the answer window still open, whole seconds rounded up;
+// the wait re-invokes the handler with `showing == true` once a second with
+// a decreasing value so the prompt (and its countdown) is re-asserted for
+// the whole window instead of depending on one publish surviving. It is 0
+// when hiding.
+using ConfirmPromptHandler = void (*)(bool showing, const std::string& peer,
+                                      const std::string& version,
+                                      uint32_t remaining_s);
+
+// Liveness probe for the peer, consulted every wait slice (100 ms). Return
+// false to cancel the wait as Disconnected. `ctx` is handed back verbatim.
+// Null probe (the default) means "cannot tell" and the wait behaves exactly
+// as the old single semaphore take did, slices aside.
+using ConfirmPeerAlive = bool (*)(void* ctx);
+
+// Blocks the calling task - the HTTP handler - until answered, the peer is
+// reported gone, or the timeout elapses. `peer` is shown on the prompt so
+// the answer is about a specific request rather than an abstract one.
 //
 // One at a time: a second call while another is pending is rejected outright
 // rather than queued, so two pushes cannot race for one confirmation.
 ConfirmResult request_confirm(const std::string& peer,
                               const std::string& version,
-                              uint32_t timeout_ms);
+                              uint32_t timeout_ms,
+                              ConfirmPeerAlive peer_alive = nullptr,
+                              void* peer_ctx = nullptr);
 
 // True while a prompt is on screen. The input layer checks this to know that
 // the buttons currently mean yes and no.
@@ -42,8 +66,6 @@ void answer_confirm(bool accepted);
 // Set once at startup, to whatever puts the prompt on the panel and takes it
 // away again. Same indirection as the progress handler: the ota component must
 // not depend on the snapshot owner.
-void set_confirm_prompt_handler(void (*handler)(bool showing,
-                                                const std::string& peer,
-                                                const std::string& version));
+void set_confirm_prompt_handler(ConfirmPromptHandler handler);
 
 }  // namespace ota

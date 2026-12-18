@@ -393,3 +393,22 @@ HOST_TEST(charging_is_the_samplers_measurement_and_nothing_else) {
   battery.valid = false;
   EXPECT_TRUE(ui::battery_is_charging(battery));
 }
+
+// The confirm prompt's detail line: who is pushing, and how long the
+// operator has left to answer. Zero remaining is the prompt going away, so
+// it collapses to the peer alone rather than printing a false 0:00.
+HOST_TEST(confirm_countdown_text_shows_peer_and_remaining) {
+  char buf[48];
+  ui::confirm_countdown_text("192.0.2.10", 272, buf, sizeof(buf));
+  EXPECT_TRUE(std::string(buf) == "192.0.2.10 4:32");
+  ui::confirm_countdown_text("192.0.2.10", 65, buf, sizeof(buf));
+  EXPECT_TRUE(std::string(buf) == "192.0.2.10 1:05");
+  ui::confirm_countdown_text("192.0.2.10", 9, buf, sizeof(buf));
+  EXPECT_TRUE(std::string(buf) == "192.0.2.10 0:09");
+  ui::confirm_countdown_text("192.0.2.10", 0, buf, sizeof(buf));
+  EXPECT_TRUE(std::string(buf) == "192.0.2.10");
+  // Bounded buffer: always NUL-terminated, never overruns.
+  char tiny[6];
+  ui::confirm_countdown_text("192.0.2.10", 272, tiny, sizeof(tiny));
+  EXPECT_TRUE(std::string(tiny).size() < sizeof(tiny));
+}

@@ -11,6 +11,7 @@
 #include <mbedtls/sha256.h>
 
 #include "fake_esp.hpp"
+#include "ota_confirm.hpp"
 #include "ota_image.hpp"
 #include "ota_offer.hpp"
 #include "ota_pull.hpp"
@@ -908,6 +909,159 @@ void test_schedule_restart_fallbacks() {
   CHECK(fake::semaphore_violations() == 0, "no violations");
 }
 
+// --- Panel confirmation (ota_confirm) -------------------------------------
+// The fake binary semaphore's timed take is a poll: it returns at once when
+// no answer has been given, so the confirm wait advances in simulated
+// 100 ms slices driven by the peer-alive probe below. Answering and peer
+// loss are scripted by probe call count, deterministically, one thread.
+
+struct PromptEntry {
+  bool showing;
+  std::string peer;
+  std::string version;
+  uint32_t remaining_s;
+};
+std::vector<PromptEntry> g_prompt_entries;
+
+void recording_prompt(bool showing, const std::string& peer,
+                      const std::string& version, uint32_t remaining_s) {
+  g_prompt_entries.push_back({showing, peer, version, remaining_s});
+}
+
+struct AliveCtx {
+  int calls = 0;
+  int flip_at = -1;    // peer reported gone from this call on
+  int answer_at = -1;  // answer_confirm(answer_value) on this call
+  bool answer_value = true;
+};
+
+bool alive_probe(void* ctx) {
+  auto* c = static_cast<AliveCtx*>(ctx);
+  ++c->calls;
+  if (c->answer_at >= 0 && c->calls == c->answer_at) {
+    ota::answer_confirm(c->answer_value);
+  }
+  return c->flip_at < 0 || c->calls < c->flip_at;
+}
+
+void reset_confirm_test() {
+  fake::reset();
+  g_prompt_entries.clear();
+  ota::set_confirm_prompt_handler(&recording_prompt);
+}
+
+int prompt_shows() {
+  int n = 0;
+  for (const auto& e : g_prompt_entries) {
+    if (e.showing) ++n;
+  }
+  return n;
+}
+
+int prompt_hides() {
+  int n = 0;
+  for (const auto& e : g_prompt_entries) {
+    if (!e.showing) ++n;
+  }
+  return n;
+}
+
+// Hardware failure this pins: a push whose prompt was published exactly once
+// (and, on the device, never seen). The wait must re-publish the prompt with
+// a decreasing countdown while pending, so the panel state is re-asserted
+// every second and any overwritten/coalesced publish self-heals.
+void test_confirm_republishes_prompt_with_countdown() {
+  reset_confirm_test();
+  AliveCtx ctx;
+  ctx.answer_at = 25;  // ~2.5 s of simulated wait
+  const ota::ConfirmResult result =
+      ota::request_confirm("192.0.2.10", "0.1.63", 300'000, &alive_probe, &ctx);
+  CHECK(result == ota::ConfirmResult::Accepted, "press at the prompt accepts");
+  CHECK(prompt_shows() >= 3, "prompt re-published at each second while pending");
+  CHECK(prompt_hides() == 1, "prompt hidden exactly once at the end");
+  CHECK(!ota::confirm_pending(), "nothing pending after the answer");
+  if (g_prompt_entries.size() >= 3) {
+    CHECK(g_prompt_entries[0].remaining_s == 300, "countdown starts at the full window");
+    CHECK(g_prompt_entries[1].remaining_s == 299, "countdown ticks down");
+    CHECK(g_prompt_entries[2].remaining_s == 298, "countdown ticks down again");
+    CHECK(g_prompt_entries[0].peer == "192.0.2.10" &&
+              g_prompt_entries[0].version == "0.1.63",
+          "prompt carries peer and the image's own version");
+  }
+  CHECK(fake::semaphore_violations() == 0, "no semaphore violations");
+}
+
+// A peer that goes away mid-wait must cancel the wait at once (releasing the
+// caller to clean up) instead of parking the HTTP handler for the full
+// 300 s and then responding into a dead socket.
+void test_confirm_disconnect_cancels_wait() {
+  reset_confirm_test();
+  AliveCtx ctx;
+  ctx.flip_at = 5;  // peer gone ~0.5 s in, of a 300 s window
+  const ota::ConfirmResult result =
+      ota::request_confirm("192.0.2.10", "0.1.63", 300'000, &alive_probe, &ctx);
+  CHECK(result == ota::ConfirmResult::Disconnected,
+        "peer loss cancels the wait as Disconnected");
+  CHECK(ctx.calls <= 6, "wait stops at peer loss, not at the 300 s timeout");
+  CHECK(prompt_shows() == 1, "prompt shown once before the loss");
+  CHECK(prompt_hides() == 1, "prompt hidden exactly once on disconnect");
+  CHECK(!ota::confirm_pending(), "nothing pending after disconnect");
+  CHECK(fake::semaphore_violations() == 0, "no semaphore violations");
+}
+
+void test_confirm_timeout_hides_prompt_once() {
+  reset_confirm_test();
+  AliveCtx ctx;  // peer stays, nobody answers
+  const ota::ConfirmResult result =
+      ota::request_confirm("192.0.2.10", "0.1.63", 2'000, &alive_probe, &ctx);
+  CHECK(result == ota::ConfirmResult::TimedOut, "unanswered prompt times out");
+  CHECK(prompt_shows() == 2, "prompt shown at entry and re-published at 1 s");
+  CHECK(g_prompt_entries.size() >= 2 &&
+            g_prompt_entries[0].remaining_s == 2 &&
+            g_prompt_entries[1].remaining_s == 1,
+        "countdown reaches the last second before timing out");
+  CHECK(prompt_hides() == 1, "prompt hidden exactly once on timeout");
+  CHECK(!ota::confirm_pending(), "nothing pending after the timeout");
+}
+
+void test_confirm_reject_path() {
+  reset_confirm_test();
+  AliveCtx ctx;
+  ctx.answer_at = 3;
+  ctx.answer_value = false;
+  const ota::ConfirmResult result =
+      ota::request_confirm("192.0.2.10", "0.1.63", 300'000, &alive_probe, &ctx);
+  CHECK(result == ota::ConfirmResult::Rejected, "KEY at the prompt rejects");
+  CHECK(prompt_hides() == 1, "prompt hidden exactly once on reject");
+  CHECK(!ota::confirm_pending(), "nothing pending after the reject");
+}
+
+// Hardware failure this pins: every failure exit released the Wi-Fi hold
+// (and the write permit) BEFORE sending the HTTP response, so on an idle
+// radio the refusal could be queued to a link that had just powered down
+// and the pusher saw 0 bytes until its own timeout. The response must go
+// out while the hold and permit are still held; releases follow it.
+void test_send_then_release_sends_before_releasing() {
+  fake::reset();
+  CHECK(ota::claim_write_lock(), "permit claimed");
+  ota::hold_link();
+  const int releases_before = fake::log_count("link_release");
+  const int gives_before = fake::log_count("sem_give");
+  bool released_during_send = false;
+  ota::send_then_release([&] {
+    released_during_send =
+        fake::log_count("link_release") > releases_before ||
+        fake::log_count("sem_give") > gives_before;
+  });
+  CHECK(!released_during_send,
+        "response is sent while the link hold and permit are still held");
+  CHECK(fake::log_count("link_release") == releases_before + 1,
+        "link hold released after the response");
+  CHECK(fake::log_count("sem_give") == gives_before + 1,
+        "write permit released after the response");
+  CHECK(fake::semaphore_violations() == 0, "no semaphore violations");
+}
+
 }  // namespace
 
 int main() {
@@ -942,6 +1096,11 @@ int main() {
   test_pull_without_network_releases_and_never_connects();
   test_session_write_renews_link_hold();
   test_schedule_restart_fallbacks();
+  test_confirm_republishes_prompt_with_countdown();
+  test_confirm_disconnect_cancels_wait();
+  test_confirm_timeout_hides_prompt_once();
+  test_confirm_reject_path();
+  test_send_then_release_sends_before_releasing();
   std::printf("ota_engine: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

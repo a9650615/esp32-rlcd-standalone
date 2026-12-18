@@ -1732,4 +1732,24 @@ constexpr const char* media_state_label(app_core::MediaState state) {
   return "";
 }
 
+// The confirm prompt's detail line: who is pushing, then how long the
+// operator has left to answer ("192.0.2.10 4:32"). Zero remaining is the
+// prompt going away, so the countdown collapses to the peer alone rather
+// than printing a false 0:00. Always NUL-terminates within `buf_len`
+// (a null buffer or zero length writes nothing).
+inline void confirm_countdown_text(const char* peer, uint32_t remaining_s,
+                                   char* buf, size_t buf_len) {
+  if (buf == nullptr || buf_len == 0) {
+    return;
+  }
+  const char* who = peer != nullptr ? peer : "";
+  if (remaining_s == 0) {
+    std::snprintf(buf, buf_len, "%s", who);
+    return;
+  }
+  std::snprintf(buf, buf_len, "%s %u:%02u", who,
+                static_cast<unsigned>(remaining_s / 60),
+                static_cast<unsigned>(remaining_s % 60));
+}
+
 }  // namespace ui

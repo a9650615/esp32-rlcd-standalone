@@ -195,6 +195,7 @@ add_executable(test_ota_engine
     stub_esp.cpp
     ../../components/connectivity/link_policy.cpp
     ../../components/ota/ota_session.cpp
+    ../../components/ota/ota_confirm.cpp
     ../../components/ota/ota_pull.cpp
     ../../components/ota/ota_release.cpp
     ../../components/ota/ota_offer.cpp

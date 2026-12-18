@@ -649,3 +649,31 @@ HOST_TEST(ota_trust_official_v012_is_not_newer_than_running_0156) {
   EXPECT_TRUE(ota::is_newer("v0.1.57", "0.1.56"));
   EXPECT_TRUE(!ota::is_newer("v0.1.56", "0.1.56"));
 }
+
+// The confirm prompt published exactly once and was never seen on the panel:
+// while it awaits an answer the UI must re-render it at least once a second
+// even when no new snapshot arrives, so a coalesced or overwritten publish
+// cannot strand the carousel on screen for the whole five-minute window.
+HOST_TEST(ota_prompt_render_is_persistent_while_awaiting_confirm) {
+  app_core::OtaData awaiting;
+  awaiting.phase = app_core::OtaPhase::AwaitingConfirm;
+  app_core::OtaData writing;
+  writing.phase = app_core::OtaPhase::Receiving;
+
+  // Already showing, nothing changed, under a second since the render: hold.
+  EXPECT_TRUE(!app_core::ota_prompt_needs_render(true, false, awaiting, 5000, 5500));
+  // One second elapsed: re-render (and re-flush) the prompt regardless.
+  EXPECT_TRUE(app_core::ota_prompt_needs_render(true, false, awaiting, 5000, 6000));
+  // A snapshot change always re-renders at once.
+  EXPECT_TRUE(app_core::ota_prompt_needs_render(true, true, awaiting, 5000, 5100));
+  // Entry renders even with no change flagged.
+  EXPECT_TRUE(app_core::ota_prompt_needs_render(false, false, awaiting, 0, 0));
+  // Outside the prompt the periodic re-render does not apply: percentage
+  // changes arrive through ota_changed, and an unchanged write page holds.
+  EXPECT_TRUE(!app_core::ota_prompt_needs_render(true, false, writing, 5000, 9000));
+  // Millisecond counters wrap; the elapsed comparison must survive it.
+  EXPECT_TRUE(
+      !app_core::ota_prompt_needs_render(true, false, awaiting, 0xFFFFFF00u, 0x200u));
+  EXPECT_TRUE(
+      app_core::ota_prompt_needs_render(true, false, awaiting, 0xFFFFFF00u, 0x400u));
+}

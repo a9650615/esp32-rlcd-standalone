@@ -13,6 +13,7 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -465,6 +466,44 @@ esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
   return ESP_OK;
 }
 
+struct OtaPeerCtx {
+  int sock = -1;
+};
+
+// True while the pushing peer is still there to hear the answer. A readable
+// socket is not by itself a loss: most of the pushed body sits unread in the
+// receive buffer for the whole confirmation wait, so only an EOF/RST peek
+// (0 bytes, or a hard error rather than EAGAIN) counts as gone. No event, or
+// an inconclusive error, is "still there" - the timeout remains the bound.
+bool ota_peer_alive(void* ctx) {
+  const int sock = static_cast<OtaPeerCtx*>(ctx)->sock;
+  if (sock < 0) {
+    return true;
+  }
+  int so_error = 0;
+  socklen_t error_len = sizeof(so_error);
+  if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &error_len) == 0 &&
+      so_error != 0) {
+    return false;
+  }
+  fd_set readable;
+  FD_ZERO(&readable);
+  FD_SET(sock, &readable);
+  timeval nap{0, 0};
+  if (::select(sock + 1, &readable, nullptr, nullptr, &nap) <= 0) {
+    return true;
+  }
+  uint8_t byte = 0;
+  const int peeked = ::recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+  if (peeked > 0) {
+    return true;
+  }
+  if (peeked == 0) {
+    return false;  // orderly EOF: the peer has closed its side
+  }
+  return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+
 // Streams the request body straight into the inactive OTA slot. No multipart
 // parsing and no staging file: this device has neither the RAM to hold a
 // 1.5 MB image nor a filesystem to spill it to, so the bytes go from socket to
@@ -479,9 +518,11 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
   // before the confirmation wait - so this upload can never run against
   // a pull (or a second upload) writing the same slot. Every failure
   // return below releases it only after its Session is destroyed
-  // (ScopedSession::destroy - destructor, link hold and all); the
-  // success return deliberately does not release, because the scheduled
-  // restart reboots within moments and the permit is held to the reset.
+  // (ScopedSession::destroy - destructor, link hold and all) and, where a
+  // peer is still there to hear it, after the failure response is sent
+  // (ota::send_then_release); the success return deliberately does not
+  // release, because the scheduled restart reboots within moments and
+  // the permit is held to the reset.
   if (!ota::claim_write_lock()) {
     ESP_LOGW(kTag, "POST /ota -> refused: a firmware write is in progress");
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -553,9 +594,9 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     if (info.verdict != ota::ImageVerdict::Ok) {
       const char* reason = ota::image_verdict_message(info.verdict);
       ESP_LOGE(kTag, "POST /ota -> refused before prompting: %s", reason);
-      ota::release_link();
-      ota::release_write_lock();
-      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      ota::send_then_release([&] {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      });
       return ESP_OK;
     }
 
@@ -579,15 +620,26 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     }
     const ota::ConfirmResult answer = ota::ConfirmResult::Accepted;
 #else
-    const ota::ConfirmResult answer =
-        ota::request_confirm(peer, info.version, kOtaConfirmTimeoutMs);
+    OtaPeerCtx peer_ctx{sock};
+    const ota::ConfirmResult answer = ota::request_confirm(
+        peer, info.version, kOtaConfirmTimeoutMs, &ota_peer_alive, &peer_ctx);
 #endif
     if (answer != ota::ConfirmResult::Accepted) {
+      if (answer == ota::ConfirmResult::Disconnected) {
+        // The peer already went away mid-wait: nobody is left to send the
+        // refusal to, and sending into a dead socket only stalls cleanup.
+        // Release the hold, the permit and (inside request_confirm) the
+        // prompt at once, and let httpd close the request.
+        ESP_LOGW(kTag, "POST /ota -> peer left during confirmation; released");
+        ota::release_link();
+        ota::release_write_lock();
+        return ESP_OK;
+      }
       ESP_LOGW(kTag, "POST /ota -> not confirmed at the board");
-      ota::release_link();
-      ota::release_write_lock();
-      httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
-                          "Not confirmed on the device");
+      ota::send_then_release([&] {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                            "Not confirmed on the device");
+      });
       return ESP_OK;
     }
   }
@@ -615,9 +667,9 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
-      ota::release_link();
-      ota::release_write_lock();
-      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      ota::send_then_release([&] {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      });
       return ESP_OK;
     }
     remaining -= preamble_len;
@@ -648,9 +700,9 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
-      ota::release_link();
-      ota::release_write_lock();
-      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      ota::send_then_release([&] {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      });
       return ESP_OK;
     }
     remaining -= static_cast<std::size_t>(received);
@@ -676,9 +728,9 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     ESP_LOGE(kTag, "POST /ota -> %s (%s)", reason, esp_err_to_name(finished));
     report_ota_failure(reason);
     session.destroy();
-    ota::release_link();
-    ota::release_write_lock();
-    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+    ota::send_then_release([&] {
+      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+    });
     return ESP_OK;
   }
 

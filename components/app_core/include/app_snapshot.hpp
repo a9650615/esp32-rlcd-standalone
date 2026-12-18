@@ -442,6 +442,13 @@ struct OtaData {
   // it, so it costs nothing to take the authoritative one.
   std::string version;
 
+  // Seconds left to answer while phase == AwaitingConfirm, re-published by
+  // the confirm wait once a second together with the prompt itself. Zero in
+  // every other phase. The prompt shows it as a countdown and the UI treats
+  // its change as a reason to re-render, so the prompt re-flushes every
+  // second instead of relying on one publish surviving an hour of ticks.
+  uint32_t confirm_remaining_s = 0;
+
   // Deliberately no `notes` field here. This struct is what a LAN push's
   // confirm prompt renders (ota_confirm.cpp's request_confirm(), driven from
   // components/wifi_provision/portal.cpp, via main/app_main.cpp's
@@ -468,6 +475,22 @@ constexpr bool ota_owns_screen(const OtaData& ota) {
 // can tell "ignore everything" from "these two keys mean yes and no".
 constexpr bool ota_awaits_confirm(const OtaData& ota) {
   return ota.phase == OtaPhase::AwaitingConfirm;
+}
+
+// Whether the UI should (re-)render the OTA page this tick. Entry and any
+// snapshot change render at once. While the confirm prompt is up it also
+// re-renders at least once a second even when no new snapshot arrives: the
+// prompt was published exactly once in the field and never seen, because
+// nothing re-asserted it after that single publish. The unsigned-tick
+// subtraction is wrap-safe at any tick rate.
+constexpr bool ota_prompt_needs_render(bool showing_ota, bool ota_changed,
+                                       const OtaData& ota,
+                                       uint32_t last_render_ms,
+                                       uint32_t now_ms) {
+  if (!showing_ota || ota_changed) {
+    return true;
+  }
+  return ota_awaits_confirm(ota) && (now_ms - last_render_ms) >= 1000u;
 }
 
 // ASCII only - see the OtaPhase comment above.

@@ -66,8 +66,12 @@ void release_link();
 //     phone browser and a person at the panel, neither of whom benefits
 //     from an invisible wait.
 //   * Release ONLY after the operation has failed AND its Session has
-//     been cleaned up (aborted/destroyed) and its link hold dropped.
-//     Whoever releases follows the cleanup, on whichever task that is.
+//     been cleaned up (aborted/destroyed). Whoever releases follows the
+//     cleanup, on whichever task that is. On a route that still owes the
+//     peer an HTTP response, the response goes out BEFORE the link hold
+//     and the permit are released (send_then_release below): releasing
+//     first can power the radio down with the refusal still unsent, which
+//     is how a pusher came to see 0 bytes until its own timeout.
 //   * On success the permit is never released: every success path
 //     reboots, and holding it to the restart closes the window where a
 //     second request could start writing while the first image is armed
@@ -81,6 +85,19 @@ void release_link();
 // function-local-static guard, safe from any task.
 bool claim_write_lock();
 void release_write_lock();
+
+// Sends a failure response to the peer, THEN releases the link hold and the
+// write permit, in that order. The caller destroys/aborts its Session
+// first (the permit contract above); this helper owns only the ordering
+// from there: response while the radio is still held up, releases after.
+// Routes whose peer is already known gone skip the send entirely and
+// release directly - sending into a dead socket only stalls the cleanup.
+template <typename SendResponse>
+void send_then_release(SendResponse&& send_response) {
+  send_response();
+  release_link();
+  release_write_lock();
+}
 
 // Schedules a reboot `delay_ms` from now, for callers that must answer an
 // HTTP request before the board goes away. Primary mechanism is a

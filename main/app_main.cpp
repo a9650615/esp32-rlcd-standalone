@@ -428,12 +428,13 @@ void update_check_task(void* argument) {
 // wifi_provision like every other snapshot change rather than letting the ota
 // component reach into the UI.
 void show_update_prompt(bool showing, const std::string& peer,
-                        const std::string& version) {
+                        const std::string& version, uint32_t remaining_s) {
   app_core::OtaData data;
   if (showing) {
     data.phase = app_core::OtaPhase::AwaitingConfirm;
     data.detail = peer;
     data.version = version;
+    data.confirm_remaining_s = remaining_s;
   }
   wifi_provision::set_ota(data);
 }

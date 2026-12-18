@@ -74,6 +74,10 @@ struct Runtime {
   bool initialized = false;
   // Same role as showing_setup below, for the OTA takeover page.
   bool showing_ota = false;
+  // Tick time of the last OTA page render, so the confirm prompt re-renders
+  // (and re-flushes) at least once a second while it awaits an answer even
+  // if no fresh snapshot arrives - see app_core::ota_prompt_needs_render.
+  uint32_t last_ota_render_ms = 0;
   // Same role as showing_setup, for the settings menu.
   bool showing_settings = false;
   SettingsMenu settings;
@@ -425,7 +429,10 @@ void timer_callback(lv_timer_t* timer) {
       (published.ota.phase != runtime->snapshot.ota.phase ||
        published.ota.percent != runtime->snapshot.ota.percent ||
        published.ota.percent_known != runtime->snapshot.ota.percent_known ||
-       published.ota.detail != runtime->snapshot.ota.detail);
+       published.ota.detail != runtime->snapshot.ota.detail ||
+       published.ota.version != runtime->snapshot.ota.version ||
+       published.ota.confirm_remaining_s !=
+           runtime->snapshot.ota.confirm_remaining_s);
   if (published_updated) {
     runtime->snapshot.ota = published.ota;
     runtime->snapshot.setup = published.setup;
@@ -731,7 +738,10 @@ void timer_callback(lv_timer_t* timer) {
   // the whole point of the page (see ota_changed above).
   if (app_core::ota_owns_screen(runtime->snapshot.ota) ||
       app_core::ota_awaits_confirm(runtime->snapshot.ota)) {
-    if (!runtime->showing_ota || ota_changed) {
+    if (app_core::ota_prompt_needs_render(
+            runtime->showing_ota, ota_changed, runtime->snapshot.ota,
+            runtime->last_ota_render_ms, static_cast<uint32_t>(now_ms))) {
+      runtime->last_ota_render_ms = static_cast<uint32_t>(now_ms);
       const lv_obj_t* rendered =
           render_page(runtime->context, runtime->snapshot,
                       app_core::PageKey{app_core::PageId::Ota, 0}, safe_canvas(), 0, 0);
