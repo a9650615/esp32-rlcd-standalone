@@ -677,3 +677,28 @@ HOST_TEST(ota_prompt_render_is_persistent_while_awaiting_confirm) {
   EXPECT_TRUE(
       app_core::ota_prompt_needs_render(true, false, awaiting, 0xFFFFFF00u, 0x400u));
 }
+
+// The countdown is part of what the panel must notice: a re-published prompt
+// whose ONLY change is confirm_remaining_s dropping by one second has to
+// count as a snapshot change, or the one-second re-render cadence depends
+// entirely on the UI-side timer instead of the published state.
+HOST_TEST(ota_snapshot_changed_includes_confirm_countdown) {
+  app_core::OtaData before;
+  before.phase = app_core::OtaPhase::AwaitingConfirm;
+  before.version = "0.1.63";
+  before.confirm_remaining_s = 300;
+  app_core::OtaData after = before;
+
+  EXPECT_TRUE(!app_core::ota_snapshot_changed(before, after));
+
+  after.confirm_remaining_s = 299;
+  EXPECT_TRUE(app_core::ota_snapshot_changed(before, after));
+
+  after = before;
+  after.version = "0.1.64";
+  EXPECT_TRUE(app_core::ota_snapshot_changed(before, after));
+
+  after = before;
+  after.phase = app_core::OtaPhase::Idle;
+  EXPECT_TRUE(app_core::ota_snapshot_changed(before, after));
+}

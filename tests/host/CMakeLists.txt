@@ -145,6 +145,7 @@ add_executable(test_provision
     ../../components/wifi_provision/wifi_provision.cpp
     ../../components/wifi_provision/wifi_manager.cpp
     ../../components/wifi_provision/nvs_store.cpp
+    ../../components/wifi_provision/peer_alive.cpp
     ../../components/wifi_config/wifi_config.cpp
     ../../components/connectivity/link_policy.cpp
 )

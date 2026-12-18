@@ -493,6 +493,18 @@ constexpr bool ota_prompt_needs_render(bool showing_ota, bool ota_changed,
   return ota_awaits_confirm(ota) && (now_ms - last_render_ms) >= 1000u;
 }
 
+// Whether two OTA snapshots differ on anything the panel renders - phase,
+// progress, failure detail, the offered version, or the confirm countdown.
+// The countdown is load-bearing: it is the only field that changes while
+// the prompt merely waits, and a re-publish that drops it by one second
+// must re-render or the panel keeps showing a stale number.
+constexpr bool ota_snapshot_changed(const OtaData& a, const OtaData& b) {
+  return a.phase != b.phase || a.percent != b.percent ||
+         a.percent_known != b.percent_known || a.detail != b.detail ||
+         a.version != b.version ||
+         a.confirm_remaining_s != b.confirm_remaining_s;
+}
+
 // ASCII only - see the OtaPhase comment above.
 const char* ota_phase_label(OtaPhase phase);
 

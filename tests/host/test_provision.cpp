@@ -12,9 +12,11 @@
 #include "wifi_provision.hpp"
 
 #include "internal.hpp"
+#include "peer_alive.hpp"
 
 #include "esp_wifi.h"  // stub: WIFI_MODE_STA for selective SDK failures
 
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -213,6 +215,52 @@ HOST_TEST(first_setup_without_credentials_serves_ap) {
   EXPECT_TRUE(g_portal_started);
   EXPECT_TRUE(g_last_snapshot.setup.qr_payload.find(
                   g_last_snapshot.setup.portal_password) != std::string::npos);
+}
+
+// The real peer-liveness probe behind the OTA confirm wait, over a socket
+// pair: an idle or still-buffered peer is alive, an EOF (orderly shutdown
+// or close) is gone, and an inconclusive socket (no fd / bad fd) counts as
+// alive so the confirm deadline - not this probe - bounds the wait.
+HOST_TEST(ota_peer_alive_over_socketpair) {
+  int fds[2] = {-1, -1};
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx{fds[0]};
+
+  // Peer connected, nothing sent: still there.
+  EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+  // Peer sent body bytes that sit unread in the receive buffer (the normal
+  // confirm-wait state): readable, but the peek sees data - alive, and the
+  // bytes must not be consumed by probing.
+  EXPECT_EQ(::send(fds[1], "x", 1, 0), 1);
+  EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+  char drained = 0;
+  EXPECT_EQ(::recv(fds[0], &drained, 1, 0), 1);
+  EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+  // Orderly EOF: peer half-closed its write side and nothing is buffered.
+  EXPECT_EQ(::shutdown(fds[1], SHUT_WR), 0);
+  EXPECT_TRUE(!wifi_provision::ota_peer_alive(&ctx));
+  ::close(fds[1]);
+  ::close(fds[0]);
+
+  // Peer fully closed without sending: EOF reads the same way.
+  fds[0] = fds[1] = -1;
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx2{fds[0]};
+  ::close(fds[1]);
+  EXPECT_TRUE(!wifi_provision::ota_peer_alive(&ctx2));
+  ::close(fds[0]);
+
+  // Inconclusive sockets are "still there": the probe must never cancel a
+  // confirmation on its own confusion, only on positive proof of loss.
+  wifi_provision::OtaPeerCtx no_fd{-1};
+  EXPECT_TRUE(wifi_provision::ota_peer_alive(&no_fd));
+  EXPECT_TRUE(wifi_provision::ota_peer_alive(nullptr));
+  int gone[2] = {-1, -1};
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, gone), 0);
+  wifi_provision::OtaPeerCtx bad_fd{gone[0]};
+  ::close(gone[0]);
+  ::close(gone[1]);
+  EXPECT_TRUE(wifi_provision::ota_peer_alive(&bad_fd));
 }
 
 // Each case runs in a forked child: wifi_provision's globals (and

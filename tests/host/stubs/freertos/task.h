@@ -16,6 +16,7 @@ BaseType_t xTaskCreateWithCaps(TaskFunction_t fn, const char* name,
                                TaskHandle_t* handle, uint32_t caps);
 void vTaskDelete(TaskHandle_t handle);
 void vTaskDelay(TickType_t ticks);
+TickType_t xTaskGetTickCount(void);
 uint32_t ulTaskNotifyTakeImpl(TaskHandle_t handle, BaseType_t clear_on_exit,
                               TickType_t ticks_to_wait);
 // IDF defines the current-task form as a macro; mirror it.

@@ -426,13 +426,7 @@ void timer_callback(lv_timer_t* timer) {
   // UiContext and extend the label-only path to cover it instead.
   const bool ota_changed =
       published_updated &&
-      (published.ota.phase != runtime->snapshot.ota.phase ||
-       published.ota.percent != runtime->snapshot.ota.percent ||
-       published.ota.percent_known != runtime->snapshot.ota.percent_known ||
-       published.ota.detail != runtime->snapshot.ota.detail ||
-       published.ota.version != runtime->snapshot.ota.version ||
-       published.ota.confirm_remaining_s !=
-           runtime->snapshot.ota.confirm_remaining_s);
+      app_core::ota_snapshot_changed(published.ota, runtime->snapshot.ota);
   if (published_updated) {
     runtime->snapshot.ota = published.ota;
     runtime->snapshot.setup = published.setup;

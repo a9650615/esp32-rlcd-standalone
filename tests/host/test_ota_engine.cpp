@@ -933,11 +933,16 @@ struct AliveCtx {
   int flip_at = -1;    // peer reported gone from this call on
   int answer_at = -1;  // answer_confirm(answer_value) on this call
   bool answer_value = true;
+  int clock_jump_at = -1;  // set the fake clock on this call
+  int64_t clock_jump_to_us = 0;
 };
 
 bool alive_probe(void* ctx) {
   auto* c = static_cast<AliveCtx*>(ctx);
   ++c->calls;
+  if (c->clock_jump_at >= 0 && c->calls == c->clock_jump_at) {
+    fake::set_now_us(c->clock_jump_to_us);
+  }
   if (c->answer_at >= 0 && c->calls == c->answer_at) {
     ota::answer_confirm(c->answer_value);
   }
@@ -1024,6 +1029,28 @@ void test_confirm_timeout_hides_prompt_once() {
   CHECK(!ota::confirm_pending(), "nothing pending after the timeout");
 }
 
+// The 300 s window must be measured on the tick clock, not by counting
+// 100 ms slices: if the wait's takes return late (or the clock simply
+// advances underneath it), slice-counting stretches the deadline far
+// beyond 300 s - the field failure where a refusal was still not answered
+// at 420 s. Jump the fake clock to just inside the deadline on the third
+// probe: a tick-based wait times out within a few more slices; a
+// slice-counting one needs all 3000.
+void test_confirm_timeout_uses_elapsed_ticks_not_slice_count() {
+  reset_confirm_test();
+  AliveCtx ctx;
+  ctx.clock_jump_at = 3;
+  ctx.clock_jump_to_us = 299'500'000;  // 299.5 s into a 300 s window
+  const ota::ConfirmResult result =
+      ota::request_confirm("192.0.2.10", "0.1.63", 300'000, &alive_probe, &ctx);
+  CHECK(result == ota::ConfirmResult::TimedOut,
+        "window ends on elapsed ticks, roughly on time");
+  CHECK(ctx.calls < 100,
+        "timeout follows the tick clock, not 3000 counted slices");
+  CHECK(prompt_hides() == 1, "prompt hidden exactly once on tick timeout");
+  CHECK(!ota::confirm_pending(), "nothing pending after tick timeout");
+}
+
 void test_confirm_reject_path() {
   reset_confirm_test();
   AliveCtx ctx;
@@ -1099,6 +1126,7 @@ int main() {
   test_confirm_republishes_prompt_with_countdown();
   test_confirm_disconnect_cancels_wait();
   test_confirm_timeout_hides_prompt_once();
+  test_confirm_timeout_uses_elapsed_ticks_not_slice_count();
   test_confirm_reject_path();
   test_send_then_release_sends_before_releasing();
   std::printf("ota_engine: %d checks, %d failures\n", g_checks, g_failures);

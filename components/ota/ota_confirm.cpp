@@ -5,6 +5,7 @@
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 
 namespace ota {
 namespace {
@@ -70,34 +71,44 @@ ConfirmResult request_confirm(const std::string& peer,
            peer.c_str(), version.empty() ? "unknown" : version.c_str());
 
   ConfirmResult result = ConfirmResult::TimedOut;
-  uint32_t elapsed_ms = 0;
-  uint32_t next_republish_ms = kRepublishMs;
-  while (elapsed_ms < timeout_ms) {
-    if (xSemaphoreTake(g_answered, pdMS_TO_TICKS(kSliceMs)) == pdTRUE) {
-      result = g_accepted.load(std::memory_order_acquire)
-                   ? ConfirmResult::Accepted
-                   : ConfirmResult::Rejected;
-      break;
-    }
-    elapsed_ms += kSliceMs;
-    if (peer_alive != nullptr && !peer_alive(peer_ctx)) {
-      result = ConfirmResult::Disconnected;
-      break;
-    }
-    if (elapsed_ms >= next_republish_ms && elapsed_ms < timeout_ms) {
-      next_republish_ms += kRepublishMs;
-      if (g_prompt != nullptr) {
-        g_prompt(true, peer, version,
-                 remaining_s_for(timeout_ms, elapsed_ms));
-      }
-    }
-  }
-  if (result == ConfirmResult::TimedOut && timeout_ms == 0) {
+  if (timeout_ms == 0) {
     // Zero-length window: one poll, as the old single take(0) did.
     if (xSemaphoreTake(g_answered, 0) == pdTRUE) {
       result = g_accepted.load(std::memory_order_acquire)
                    ? ConfirmResult::Accepted
                    : ConfirmResult::Rejected;
+    }
+  } else {
+    // Measure the window on the tick clock, never by counting slices: a
+    // take that returns late must still end the wait on time, or every
+    // absorbed delay stretches the deadline (the field failure where a
+    // 300 s window produced no answer at 420 s).
+    const TickType_t start_ticks = xTaskGetTickCount();
+    uint32_t next_republish_ms = kRepublishMs;
+    while (true) {
+      if (xSemaphoreTake(g_answered, pdMS_TO_TICKS(kSliceMs)) == pdTRUE) {
+        result = g_accepted.load(std::memory_order_acquire)
+                     ? ConfirmResult::Accepted
+                     : ConfirmResult::Rejected;
+        break;
+      }
+      const uint32_t elapsed_ms =
+          pdTICKS_TO_MS(xTaskGetTickCount() - start_ticks);
+      if (elapsed_ms >= timeout_ms) {
+        result = ConfirmResult::TimedOut;
+        break;
+      }
+      if (peer_alive != nullptr && !peer_alive(peer_ctx)) {
+        result = ConfirmResult::Disconnected;
+        break;
+      }
+      if (elapsed_ms >= next_republish_ms) {
+        next_republish_ms += kRepublishMs;
+        if (g_prompt != nullptr) {
+          g_prompt(true, peer, version,
+                   remaining_s_for(timeout_ms, elapsed_ms));
+        }
+      }
     }
   }
 

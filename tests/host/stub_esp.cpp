@@ -946,6 +946,12 @@ extern "C" BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks) {
       std::unique_lock<std::mutex> lock(g_sem_cv_mutex);
       while (state.taken) g_sem_cv.wait(lock);
     } else {
+      // A take that times out really does let its ticks pass on the fake
+      // clock (as ulTaskNotifyTakeImpl already does for notify waits), so
+      // tick-measured deadlines advance while a task sleeps on a semaphore.
+      if (!g_real_thread_mode && ticks < 0x40000000U) {
+        g_now_us += static_cast<int64_t>(ticks) * 1000;
+      }
       log_event("sem_take_blocked");
       return pdFALSE;
     }
@@ -1062,6 +1068,11 @@ extern "C" void vTaskDelete(TaskHandle_t handle) {
 extern "C" void vTaskDelay(TickType_t ticks) {
   (void)ticks;
   log_event("task_delay");
+}
+
+// Host ticks are fake-clock milliseconds, mirroring pdMS_TO_TICKS above.
+extern "C" TickType_t xTaskGetTickCount(void) {
+  return static_cast<TickType_t>(g_now_us / 1000);
 }
 
 // Single-step fakes: a notify wait lets the requested ticks pass on the

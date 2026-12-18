@@ -4,6 +4,7 @@ idf_component_register(
         "nvs_store.cpp"
         "wifi_manager.cpp"
         "portal.cpp"
+        "peer_alive.cpp"
         "dns_server.c"
     INCLUDE_DIRS
         "include"

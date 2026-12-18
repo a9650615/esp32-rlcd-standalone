@@ -28,6 +28,7 @@
 #include "ota_release_trust.hpp"
 #include "ota_release.hpp"
 #include "ota_session.hpp"
+#include "peer_alive.hpp"
 #include "wifi_provision.hpp"
 
 #include <memory>
@@ -466,43 +467,8 @@ esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
   return ESP_OK;
 }
 
-struct OtaPeerCtx {
-  int sock = -1;
-};
-
-// True while the pushing peer is still there to hear the answer. A readable
-// socket is not by itself a loss: most of the pushed body sits unread in the
-// receive buffer for the whole confirmation wait, so only an EOF/RST peek
-// (0 bytes, or a hard error rather than EAGAIN) counts as gone. No event, or
-// an inconclusive error, is "still there" - the timeout remains the bound.
-bool ota_peer_alive(void* ctx) {
-  const int sock = static_cast<OtaPeerCtx*>(ctx)->sock;
-  if (sock < 0) {
-    return true;
-  }
-  int so_error = 0;
-  socklen_t error_len = sizeof(so_error);
-  if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &error_len) == 0 &&
-      so_error != 0) {
-    return false;
-  }
-  fd_set readable;
-  FD_ZERO(&readable);
-  FD_SET(sock, &readable);
-  timeval nap{0, 0};
-  if (::select(sock + 1, &readable, nullptr, nullptr, &nap) <= 0) {
-    return true;
-  }
-  uint8_t byte = 0;
-  const int peeked = ::recv(sock, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
-  if (peeked > 0) {
-    return true;
-  }
-  if (peeked == 0) {
-    return false;  // orderly EOF: the peer has closed its side
-  }
-  return errno == EAGAIN || errno == EWOULDBLOCK;
-}
+// The peer-liveness probe itself lives in peer_alive.cpp (shared with its
+// host socketpair test); portal only owns the socket it points at.
 
 // Streams the request body straight into the inactive OTA slot. No multipart
 // parsing and no staging file: this device has neither the RAM to hold a
