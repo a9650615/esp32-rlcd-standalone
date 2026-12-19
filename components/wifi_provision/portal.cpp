@@ -605,10 +605,15 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     // socket bytes, which are equally in order at the head of the
     // stash - so pulling a bounded run is safe either way, and reaching
     // a timeout proves pending is drained however large it ever grows.
-    // The total pull time is budgeted (1 s) so a slow-drip peer cannot
-    // stall the prompt by a recv timeout per byte; capacity for the
-    // whole run is reserved first, so no pulled byte can be lost to
-    // allocation.
+    // The 1 s deadline bounds how many pull calls are attempted, not
+    // how long the first one can block: a single httpd_req_recv may
+    // wait out httpd's recv timeout (20 s in the formal config), so
+    // the worst case is one such timeout before the deadline check
+    // stops further pulls - at most one timeout of prompt delay in
+    // total, not one per byte. Capacity for the whole run is reserved
+    // first, so no pulled byte can be lost to allocation; the append
+    // result is still checked, because a lost byte cannot be pushed
+    // back into httpd's stream and would silently corrupt the upload.
     if (!peer_ctx.reserve_drained(128)) {
       ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
       ota::send_then_release([&] {
@@ -627,7 +632,14 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       if (received <= 0) {
         break;
       }
-      peer_ctx.append_drained(&byte, 1);
+      if (!peer_ctx.append_drained(&byte, 1)) {
+        ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
+        ota::send_then_release([&] {
+          httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                              "out of memory");
+        });
+        return ESP_OK;
+      }
     }
     if (peer_ctx.protocol_violation()) {
       ESP_LOGE(kTag,
