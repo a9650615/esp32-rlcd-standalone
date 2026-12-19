@@ -20,9 +20,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <vector>
 #include <string>
 
 namespace {
@@ -304,6 +309,195 @@ HOST_TEST(ota_peer_alive_fin_behind_unread_body) {
   EXPECT_EQ(std::memcmp(ctx2.drained, body, sizeof(body) - 1), 0);
   ::close(fds[1]);
   ::close(fds[0]);
+}
+
+// Review red case: a peer flooding during the confirm wait must not be
+// able to grow the probe stash without bound (that memory is what the
+// LVGL countdown safety gate runs on). Pump 5 MiB through periodic probes;
+// the stash must stay under the staged-upload limit, not track the flood.
+HOST_TEST(ota_peer_stash_bounded_under_flood) {
+  int fds[2] = {-1, -1};
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx{fds[0]};
+  const std::size_t kLimit = 1024 * 1024;
+  ctx.drained_limit = kLimit;
+  constexpr std::size_t kChunk = 64 * 1024;
+  std::vector<uint8_t> chunk(kChunk, 0x5a);
+  for (int i = 0; i < 80; ++i) {  // 80 x 64 KiB = 5 MiB
+    EXPECT_EQ(::send(fds[1], chunk.data(), kChunk, 0),
+              static_cast<ssize_t>(kChunk));
+    EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+    EXPECT_TRUE(ctx.drained_len <= kLimit);
+  }
+  EXPECT_EQ(::shutdown(fds[1], SHUT_WR), 0);
+  EXPECT_TRUE(!wifi_provision::ota_peer_alive(&ctx));
+  EXPECT_EQ(ctx.drained_len, kLimit);
+  EXPECT_TRUE(ctx.protocol_violation());
+  ::close(fds[1]);
+  ::close(fds[0]);
+}
+
+// Pure staging arithmetic (the extracted handler accounting): the limit
+// is the declared body past the preamble, saturated, with the partition
+// size as absolute ceiling; the remaining subtraction saturates instead
+// of underflowing however much a peer sent.
+HOST_TEST(ota_upload_stash_limit_and_remaining) {
+  using wifi_provision::ota_remaining_after_stash;
+  using wifi_provision::ota_upload_stash_limit;
+  constexpr std::size_t kSlot = 3 * 1024 * 1024;
+  EXPECT_EQ(ota_upload_stash_limit(1000, 112, kSlot), std::size_t{888});
+  EXPECT_EQ(ota_upload_stash_limit(100, 112, kSlot), std::size_t{0});
+  EXPECT_EQ(ota_upload_stash_limit(5000000, 112, kSlot), kSlot);
+  EXPECT_EQ(ota_upload_stash_limit(1000, 112, 0), std::size_t{0});
+  EXPECT_EQ(ota_remaining_after_stash(888, 300), std::size_t{588});
+  EXPECT_EQ(ota_remaining_after_stash(88, 300), std::size_t{0});
+  EXPECT_EQ(ota_remaining_after_stash(0, 300), std::size_t{0});
+}
+
+// Content-Length overflow, simulated at the model layer the handler now
+// uses: declared 1000 (preamble 112, limit 888), peer sends 3000 body
+// bytes and is then accepted. The probe stages 888, counts 3000, flags
+// the violation for the handler's reject-before-write exit, and the
+// remaining accounting saturates at 0 instead of wrapping.
+HOST_TEST(ota_peer_content_length_overflow_rejected) {
+  int fds[2] = {-1, -1};
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx{fds[0]};
+  ctx.drained_limit = wifi_provision::ota_upload_stash_limit(1000, 112,
+                                                             3 * 1024 * 1024);
+  std::vector<uint8_t> chunk(1000, 0x7e);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(::send(fds[1], chunk.data(), chunk.size(), 0),
+              static_cast<ssize_t>(chunk.size()));
+    EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+  }
+  EXPECT_EQ(ctx.drained_len, std::size_t{888});
+  EXPECT_EQ(ctx.drained_total, std::size_t{3000});
+  EXPECT_TRUE(ctx.protocol_violation());
+  EXPECT_EQ(wifi_provision::ota_remaining_after_stash(888, ctx.drained_len),
+            std::size_t{0});
+  EXPECT_EQ(::shutdown(fds[1], SHUT_WR), 0);
+  EXPECT_TRUE(!wifi_provision::ota_peer_alive(&ctx));
+  ::close(fds[1]);
+  ::close(fds[0]);
+}
+
+// Slow drip across probe slices, plus the pending-merge order the handler
+// relies on: bytes appended through append_drained (the httpd pending
+// simulation) come first, then probe-drained chunks in arrival order,
+// with no byte duplicated or reordered across slices.
+HOST_TEST(ota_peer_slow_drip_ordering) {
+  int fds[2] = {-1, -1};
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx{fds[0]};
+  const uint8_t head[] = {'H', 'D', 'R'};
+  EXPECT_TRUE(ctx.append_drained(head, sizeof(head)));
+  const char* pieces[] = {"AAA", "BBBB", "CC", "DDDDD"};
+  for (const char* piece : pieces) {
+    const std::size_t len = std::strlen(piece);
+    EXPECT_EQ(::send(fds[1], piece, len, 0), static_cast<ssize_t>(len));
+    EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+  }
+  EXPECT_EQ(::shutdown(fds[1], SHUT_WR), 0);
+  EXPECT_TRUE(!wifi_provision::ota_peer_alive(&ctx));
+  const char expected[] = "HDR" "AAA" "BBBB" "CC" "DDDDD";
+  EXPECT_EQ(ctx.drained_len, std::size_t{sizeof(expected) - 1});
+  EXPECT_EQ(std::memcmp(ctx.drained, expected, sizeof(expected) - 1), 0);
+  EXPECT_EQ(ctx.drained_total, std::size_t{sizeof(expected) - 1});
+  EXPECT_TRUE(!ctx.protocol_violation());
+  ::close(fds[1]);
+  ::close(fds[0]);
+}
+
+// Growth past the initial reserve: 96 KiB staged in pieces must survive
+// intact (the reserve-doubling path, not just the first 8 KiB).
+HOST_TEST(ota_peer_stash_grows_past_8kib) {
+  int fds[2] = {-1, -1};
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx{fds[0]};
+  std::vector<uint8_t> chunk(8192);
+  for (std::size_t base = 0; base < 96 * 1024; base += chunk.size()) {
+    for (std::size_t i = 0; i < chunk.size(); ++i) {
+      chunk[i] = static_cast<uint8_t>((base + i) & 0xff);
+    }
+    EXPECT_EQ(::send(fds[1], chunk.data(), chunk.size(), 0),
+              static_cast<ssize_t>(chunk.size()));
+    EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+  }
+  EXPECT_EQ(ctx.drained_len, std::size_t{96 * 1024});
+  EXPECT_EQ(ctx.drained_total, std::size_t{96 * 1024});
+  EXPECT_EQ(ctx.drained[8192], static_cast<uint8_t>(8192 & 0xff));
+  EXPECT_EQ(ctx.drained[96 * 1024 - 1],
+            static_cast<uint8_t>((96 * 1024 - 1) & 0xff));
+  ::close(fds[1]);
+  ::close(fds[0]);
+}
+
+// Allocation failure must consume nothing: a reserve that cannot be
+// satisfied leaves the stash empty and the wire bytes still there for
+// the next probe.
+HOST_TEST(ota_peer_reserve_failure_consumes_nothing) {
+  int fds[2] = {-1, -1};
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx{fds[0]};
+  EXPECT_TRUE(!ctx.reserve_drained(std::numeric_limits<std::size_t>::max() / 2));
+  EXPECT_EQ(ctx.drained_len, std::size_t{0});
+  EXPECT_EQ(::send(fds[1], "z", 1, 0), 1);
+  EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+  EXPECT_EQ(ctx.drained_len, std::size_t{1});
+  EXPECT_EQ(ctx.drained[0], static_cast<uint8_t>('z'));
+  ::close(fds[1]);
+  ::close(fds[0]);
+}
+
+// RST with body behind it (real TCP loopback; socketpair has no RST):
+// the peer sends body bytes then aborts with a zero-linger close. The
+// probe must report gone - data-then-reset or reset alone, either way
+// the drain loop reaches the hard error instead of parked-on-data.
+HOST_TEST(ota_peer_rst_with_body) {
+  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_TRUE(listener >= 0);
+  if (listener < 0) return;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  EXPECT_EQ(::bind(listener, reinterpret_cast<sockaddr*>(&addr),
+                   sizeof(addr)),
+            0);
+  EXPECT_EQ(::listen(listener, 1), 0);
+  socklen_t len = sizeof(addr);
+  EXPECT_EQ(::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len),
+            0);
+  const int peer = ::socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_TRUE(peer >= 0);
+  if (peer < 0) { ::close(listener); return; }
+  EXPECT_EQ(::connect(peer, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  const int accepted = ::accept(listener, nullptr, nullptr);
+  EXPECT_TRUE(accepted >= 0);
+  if (accepted < 0) { ::close(peer); ::close(listener); return; }
+  wifi_provision::OtaPeerCtx ctx{accepted};
+  const char body[] = "rst-body-bytes-behind-reset";
+  EXPECT_EQ(::send(peer, body, sizeof(body) - 1, 0),
+            static_cast<ssize_t>(sizeof(body) - 1));
+  linger abortive{};
+  abortive.l_onoff = 1;
+  abortive.l_linger = 0;
+  EXPECT_EQ(::setsockopt(peer, SOL_SOCKET, SO_LINGER, &abortive,
+                         sizeof(abortive)),
+            0);
+  ::close(peer);
+  bool gone = false;
+  for (int i = 0; i < 200 && !gone; ++i) {
+    gone = !wifi_provision::ota_peer_alive(&ctx);
+    if (!gone) {
+      ::usleep(10 * 1000);
+    }
+  }
+  EXPECT_TRUE(gone);
+  ::close(accepted);
+  ::close(listener);
 }
 
 // Each case runs in a forked child: wifi_provision's globals (and

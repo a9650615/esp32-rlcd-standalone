@@ -2,6 +2,9 @@
 
 #include <esp_app_desc.h>
 #include <esp_http_server.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_timer.h>
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_system.h>
@@ -574,17 +577,38 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       return ESP_OK;
     }
 
+    // Bound the probe stash before anything is staged: at most the
+    // declared body past the preamble, and never more than the OTA slot
+    // the image would land in. Past the bound the probe drains and
+    // counts without storing (see peer_alive.hpp), so a peer flooding
+    // the confirm window cannot pin the memory the countdown display
+    // shares this wait with, and excess bytes surface as a protocol
+    // violation for the failure exits below.
+    {
+      const esp_partition_t* next_slot =
+          esp_ota_get_next_update_partition(nullptr);
+      const std::size_t slot_size =
+          next_slot != nullptr ? static_cast<std::size_t>(next_slot->size) : 0;
+      peer_ctx.drained_limit = ota_upload_stash_limit(
+          static_cast<std::size_t>(req->content_len), preamble_len,
+          slot_size);
+    }
+
     // Move esp_http_server's internally buffered body bytes into the
     // probe stash, in wire order, before the probe starts draining the
-    // raw socket. httpd's pending buffer (128 bytes at most) can hold
-    // body bytes that arrived with the headers, past the preamble; a raw
-    // socket drain would skip over them and write the upload out of
-    // order. One-byte httpd_req_recv calls return pending bytes without
-    // touching the socket, and once pending is exhausted they return
-    // wire-next socket bytes, which are equally in order at the head of
-    // the stash - so pulling a bounded run is safe either way and stops
-    // at the first timeout or close. Capacity for the whole run is
-    // reserved first, so no pulled byte can ever be lost to allocation.
+    // raw socket. httpd's pending buffer (PARSER_BLOCK_SIZE = 128 bytes
+    // in ESP-IDF 5.5.2's esp_httpd_priv.h) can hold body bytes that
+    // arrived with the headers, past the preamble; a raw socket drain
+    // would skip over them and write the upload out of order. One-byte
+    // httpd_req_recv calls return pending bytes without touching the
+    // socket, and once pending is exhausted they return wire-next
+    // socket bytes, which are equally in order at the head of the
+    // stash - so pulling a bounded run is safe either way, and reaching
+    // a timeout proves pending is drained however large it ever grows.
+    // The total pull time is budgeted (1 s) so a slow-drip peer cannot
+    // stall the prompt by a recv timeout per byte; capacity for the
+    // whole run is reserved first, so no pulled byte can be lost to
+    // allocation.
     if (!peer_ctx.reserve_drained(128)) {
       ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
       ota::send_then_release([&] {
@@ -593,13 +617,28 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       });
       return ESP_OK;
     }
+    const int64_t pull_deadline_us = esp_timer_get_time() + 1000000;
     for (int pulled = 0; pulled < 128; ++pulled) {
+      if (esp_timer_get_time() >= pull_deadline_us) {
+        break;
+      }
       uint8_t byte = 0;
       const int received = httpd_req_recv(req, reinterpret_cast<char*>(&byte), 1);
       if (received <= 0) {
         break;
       }
       peer_ctx.append_drained(&byte, 1);
+    }
+    if (peer_ctx.protocol_violation()) {
+      ESP_LOGE(kTag,
+               "POST /ota -> peer sent more than the declared length "
+               "(%zu staged of %zu drained)",
+               peer_ctx.drained_len, peer_ctx.drained_total);
+      ota::send_then_release([&] {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "upload exceeds declared length");
+      });
+      return ESP_OK;
     }
 
     // Two gates, both of which must be open. NDEBUG is the one that cannot be
@@ -641,6 +680,22 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ota::send_then_release([&] {
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
                             "Not confirmed on the device");
+      });
+      return ESP_OK;
+    }
+    // Accepted, but the probe counted more body bytes than the declared
+    // length allows for during the wait: a protocol violation, not a
+    // disconnect (the peer is still there to hear it). Reply first, then
+    // release, through the same failure exit as every other refusal -
+    // and before any Session exists, so nothing was written to flash.
+    if (peer_ctx.protocol_violation()) {
+      ESP_LOGE(kTag,
+               "POST /ota -> peer sent more than the declared length "
+               "(%zu staged of %zu drained)",
+               peer_ctx.drained_len, peer_ctx.drained_total);
+      ota::send_then_release([&] {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "upload exceeds declared length");
       });
       return ESP_OK;
     }
@@ -695,7 +750,10 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       });
       return ESP_OK;
     }
-    remaining -= peer_ctx.drained_len;
+    // Saturating: staged bytes are bounded by the stash limit (which the
+    // violation checks above already enforced against the declared
+    // length), and this clamp keeps the arithmetic safe regardless.
+    remaining = ota_remaining_after_stash(remaining, peer_ctx.drained_len);
     peer_ctx.reset_drained();
   }
   while (remaining > 0) {

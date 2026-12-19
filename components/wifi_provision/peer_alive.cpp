@@ -70,7 +70,11 @@ OtaPeerCtx::OtaPeerCtx(OtaPeerCtx&& other) noexcept
     : sock(other.sock),
       drained(std::exchange(other.drained, nullptr)),
       drained_len(std::exchange(other.drained_len, 0)),
-      drained_cap(std::exchange(other.drained_cap, 0)) {}
+      drained_cap(std::exchange(other.drained_cap, 0)),
+      drained_limit(std::exchange(other.drained_limit,
+                                  std::numeric_limits<std::size_t>::max())),
+      drained_total(std::exchange(other.drained_total, 0)),
+      discard_buf(std::exchange(other.discard_buf, nullptr)) {}
 
 OtaPeerCtx& OtaPeerCtx::operator=(OtaPeerCtx&& other) noexcept {
   if (this != &other) {
@@ -79,6 +83,10 @@ OtaPeerCtx& OtaPeerCtx::operator=(OtaPeerCtx&& other) noexcept {
     drained = std::exchange(other.drained, nullptr);
     drained_len = std::exchange(other.drained_len, 0);
     drained_cap = std::exchange(other.drained_cap, 0);
+    drained_limit = std::exchange(other.drained_limit,
+                                  std::numeric_limits<std::size_t>::max());
+    drained_total = std::exchange(other.drained_total, 0);
+    discard_buf = std::exchange(other.discard_buf, nullptr);
   }
   return *this;
 }
@@ -91,19 +99,41 @@ bool OtaPeerCtx::append_drained(const uint8_t* data, std::size_t len) {
   if (len == 0) {
     return true;
   }
-  if (!stash_reserve(*this, len)) {
-    return false;
+  const std::size_t room =
+      drained_len < drained_limit ? drained_limit - drained_len : 0;
+  const std::size_t stored = len < room ? len : room;
+  if (stored > 0) {
+    if (!stash_reserve(*this, stored)) {
+      return false;
+    }
+    std::memcpy(drained + drained_len, data, stored);
+    drained_len += stored;
   }
-  std::memcpy(drained + drained_len, data, len);
-  drained_len += len;
+  drained_total += len;
   return true;
 }
 
 void OtaPeerCtx::reset_drained() {
   stash_free(drained);
+  stash_free(discard_buf);
   drained = nullptr;
+  discard_buf = nullptr;
   drained_len = 0;
   drained_cap = 0;
+  drained_total = 0;
+}
+
+std::size_t ota_upload_stash_limit(std::size_t content_len,
+                                   std::size_t preamble_len,
+                                   std::size_t partition_size) {
+  const std::size_t declared =
+      content_len > preamble_len ? content_len - preamble_len : 0;
+  return declared < partition_size ? declared : partition_size;
+}
+
+std::size_t ota_remaining_after_stash(std::size_t remaining,
+                                      std::size_t drained_len) {
+  return drained_len >= remaining ? 0 : remaining - drained_len;
 }
 
 bool ota_peer_alive(void* ctx) {
@@ -120,19 +150,41 @@ bool ota_peer_alive(void* ctx) {
       so_error != 0) {
     return false;
   }
-  // Drain whatever is buffered into the stash, in wire order, until the
-  // socket has no more for now. Only then can the end of the stream be
-  // observed: a peer that closed behind its own buffered body reads as
-  // data-then-0 here, where a peek would read data forever.
+  // Drain whatever is buffered, in wire order, until the socket has no
+  // more for now. Only then can the end of the stream be observed: a
+  // peer that closed behind its own buffered body reads as data-then-0
+  // here, where a peek would read data forever. Up to drained_limit the
+  // bytes are stored for the handler; past it they are drained into the
+  // discard buffer and only counted, so the stream end (and any excess
+  // over the declared length) stays visible without the stash - or the
+  // memory the countdown display needs - growing without bound.
   while (true) {
-    if (!stash_reserve(peer, kDrainChunkBytes)) {
-      return true;  // cannot stash safely: consume nothing, stay alive
+    uint8_t* dest = nullptr;
+    std::size_t want = kDrainChunkBytes;
+    bool storing = true;
+    if (peer.drained_len < peer.drained_limit) {
+      const std::size_t room = peer.drained_limit - peer.drained_len;
+      want = room < kDrainChunkBytes ? room : kDrainChunkBytes;
+      if (!stash_reserve(peer, want)) {
+        return true;  // cannot stash safely: consume nothing, stay alive
+      }
+      dest = peer.drained + peer.drained_len;
+    } else {
+      storing = false;
+      if (peer.discard_buf == nullptr) {
+        peer.discard_buf = stash_realloc(nullptr, kDrainChunkBytes);
+        if (peer.discard_buf == nullptr) {
+          return true;  // cannot even count safely: stay alive
+        }
+      }
+      dest = peer.discard_buf;
     }
-    const int received = ::recv(peer.sock,
-                                peer.drained + peer.drained_len,
-                                kDrainChunkBytes, MSG_DONTWAIT);
+    const int received = ::recv(peer.sock, dest, want, MSG_DONTWAIT);
     if (received > 0) {
-      peer.drained_len += static_cast<std::size_t>(received);
+      peer.drained_total += static_cast<std::size_t>(received);
+      if (storing) {
+        peer.drained_len += static_cast<std::size_t>(received);
+      }
       continue;
     }
     if (received == 0) {
