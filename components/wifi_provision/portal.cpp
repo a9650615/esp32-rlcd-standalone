@@ -507,6 +507,14 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
   // rule PrefixInspector follows internally.
   uint8_t preamble[ota::kImagePrefixBytes];
   std::size_t preamble_len = 0;
+  // The liveness probe's context lives at handler scope, not inside the
+  // confirmation branch: ota_peer_alive() drains buffered body bytes into
+  // it while waiting for the answer, and those bytes must still be here
+  // after the branch closes, to be written to the Session (in wire order,
+  // after the preamble) before more is read from the socket. On every
+  // non-accepted exit the context simply frees them: nothing was written
+  // to flash, exactly as before.
+  OtaPeerCtx peer_ctx;
   // Either the setup page's session password, or - when there is no session,
   // which is the normal state on the home network - somebody at the board
   // saying yes. The endpoint listens whenever the board is online so nothing
@@ -566,6 +574,34 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       return ESP_OK;
     }
 
+    // Move esp_http_server's internally buffered body bytes into the
+    // probe stash, in wire order, before the probe starts draining the
+    // raw socket. httpd's pending buffer (128 bytes at most) can hold
+    // body bytes that arrived with the headers, past the preamble; a raw
+    // socket drain would skip over them and write the upload out of
+    // order. One-byte httpd_req_recv calls return pending bytes without
+    // touching the socket, and once pending is exhausted they return
+    // wire-next socket bytes, which are equally in order at the head of
+    // the stash - so pulling a bounded run is safe either way and stops
+    // at the first timeout or close. Capacity for the whole run is
+    // reserved first, so no pulled byte can ever be lost to allocation.
+    if (!peer_ctx.reserve_drained(128)) {
+      ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
+      ota::send_then_release([&] {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "out of memory");
+      });
+      return ESP_OK;
+    }
+    for (int pulled = 0; pulled < 128; ++pulled) {
+      uint8_t byte = 0;
+      const int received = httpd_req_recv(req, reinterpret_cast<char*>(&byte), 1);
+      if (received <= 0) {
+        break;
+      }
+      peer_ctx.append_drained(&byte, 1);
+    }
+
     // Two gates, both of which must be open. NDEBUG is the one that cannot be
     // flipped by a config file, so a release build has no bypass whatever the
     // Kconfig says.
@@ -586,7 +622,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     }
     const ota::ConfirmResult answer = ota::ConfirmResult::Accepted;
 #else
-    OtaPeerCtx peer_ctx{sock};
+    peer_ctx.sock = sock;
     const ota::ConfirmResult answer = ota::request_confirm(
         peer, info.version, kOtaConfirmTimeoutMs, &ota_peer_alive, &peer_ctx);
 #endif
@@ -639,6 +675,28 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       return ESP_OK;
     }
     remaining -= preamble_len;
+  }
+  // Next in wire order: whatever the liveness probe drained out of the
+  // socket into its stash while the confirmation was being answered.
+  // Those bytes are body the pusher already sent; they reach flash now,
+  // exactly once, before anything still on the wire is read.
+  if (peer_ctx.drained_len > 0) {
+    const esp_err_t written =
+        session->write(peer_ctx.drained, peer_ctx.drained_len);
+    if (written != ESP_OK) {
+      const char* reason = written == ESP_ERR_INVALID_VERSION
+                               ? ota::image_verdict_message(session->verdict())
+                               : esp_err_to_name(written);
+      ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
+      report_ota_failure(reason);
+      session.destroy();
+      ota::send_then_release([&] {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      });
+      return ESP_OK;
+    }
+    remaining -= peer_ctx.drained_len;
+    peer_ctx.reset_drained();
   }
   while (remaining > 0) {
     const int received = recv_with_bounded_retry(

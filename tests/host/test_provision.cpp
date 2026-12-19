@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -229,13 +230,15 @@ HOST_TEST(ota_peer_alive_over_socketpair) {
   // Peer connected, nothing sent: still there.
   EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
   // Peer sent body bytes that sit unread in the receive buffer (the normal
-  // confirm-wait state): readable, but the peek sees data - alive, and the
-  // bytes must not be consumed by probing.
+  // confirm-wait state): the probe drains them into the context stash so
+  // it can see past them to the stream's real end - alive, and every byte
+  // survives probing in the stash for the handler to write, in order.
   EXPECT_EQ(::send(fds[1], "x", 1, 0), 1);
   EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
-  char drained = 0;
-  EXPECT_EQ(::recv(fds[0], &drained, 1, 0), 1);
+  EXPECT_EQ(ctx.drained_len, std::size_t{1});
+  EXPECT_EQ(ctx.drained[0], static_cast<uint8_t>('x'));
   EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx));
+  EXPECT_EQ(ctx.drained_len, std::size_t{1});
   // Orderly EOF: peer half-closed its write side and nothing is buffered.
   EXPECT_EQ(::shutdown(fds[1], SHUT_WR), 0);
   EXPECT_TRUE(!wifi_provision::ota_peer_alive(&ctx));
@@ -261,6 +264,46 @@ HOST_TEST(ota_peer_alive_over_socketpair) {
   ::close(gone[0]);
   ::close(gone[1]);
   EXPECT_TRUE(wifi_provision::ota_peer_alive(&bad_fd));
+}
+
+// Red case for the hardware disconnect gap: during the confirm wait most
+// of the pushed body sits unread in the receive buffer. If the peer then
+// goes away (FIN after the buffered bytes), a probe that only peeks at the
+// first buffered byte reads "data" forever and never reaches the EOF
+// behind it, so the handler stays parked until the confirm deadline. The
+// probe must see through the buffered body to the EOF: sent bytes followed
+// by an orderly shutdown, nothing read, is "gone".
+HOST_TEST(ota_peer_alive_fin_behind_unread_body) {
+  int fds[2] = {-1, -1};
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx{fds[0]};
+
+  const char body[] = "firmware-body-bytes-not-yet-read";
+  EXPECT_EQ(::send(fds[1], body, sizeof(body) - 1, 0),
+            static_cast<ssize_t>(sizeof(body) - 1));
+  EXPECT_EQ(::shutdown(fds[1], SHUT_WR), 0);
+  EXPECT_TRUE(!wifi_provision::ota_peer_alive(&ctx));
+  // The probe drained through the buffered body to reach the EOF behind
+  // it; the bytes are in the stash (the handler discards them on this
+  // exit, but nothing was silently lost on the way).
+  EXPECT_EQ(ctx.drained_len, std::size_t{sizeof(body) - 1});
+  EXPECT_EQ(std::memcmp(ctx.drained, body, sizeof(body) - 1), 0);
+  ::close(fds[1]);
+  ::close(fds[0]);
+
+  // Same unread bytes without the shutdown: the peer is mid-upload and
+  // still there (the bytes themselves must survive probing, see the
+  // stash assertions in ota_peer_alive_over_socketpair).
+  fds[0] = fds[1] = -1;
+  EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  wifi_provision::OtaPeerCtx ctx2{fds[0]};
+  EXPECT_EQ(::send(fds[1], body, sizeof(body) - 1, 0),
+            static_cast<ssize_t>(sizeof(body) - 1));
+  EXPECT_TRUE(wifi_provision::ota_peer_alive(&ctx2));
+  EXPECT_EQ(ctx2.drained_len, std::size_t{sizeof(body) - 1});
+  EXPECT_EQ(std::memcmp(ctx2.drained, body, sizeof(body) - 1), 0);
+  ::close(fds[1]);
+  ::close(fds[0]);
 }
 
 // Each case runs in a forked child: wifi_provision's globals (and
