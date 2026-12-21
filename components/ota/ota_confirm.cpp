@@ -3,6 +3,7 @@
 #include <atomic>
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -79,21 +80,31 @@ ConfirmResult request_confirm(const std::string& peer,
                    : ConfirmResult::Rejected;
     }
   } else {
-    // Measure the window on the tick clock, never by counting slices: a
-    // take that returns late must still end the wait on time, or every
-    // absorbed delay stretches the deadline (the field failure where a
-    // 300 s window produced no answer at 420 s).
-    const TickType_t start_ticks = xTaskGetTickCount();
+    // Measure the window on the esp_timer monotonic clock - the same clock
+    // every other deadline in the system uses - never by counting slices
+    // and never on the FreeRTOS tick. Slice-counting stretches the
+    // deadline by every absorbed delay (the field failure where a 300 s
+    // window produced no answer at 420 s); the tick clock is suspended
+    // during tickless light sleep and only compensated when the idle task
+    // processes a wake, so a tick-measured window can stretch past its
+    // deadline while the board sleeps between slices (the field failure
+    // where an idle-open peer got no answer at 400 s). esp_timer is the
+    // light-sleep wake clock itself: it cannot be frozen by sleep.
+    const int64_t start_us = esp_timer_get_time();
     uint32_t next_republish_ms = kRepublishMs;
     while (true) {
+      const int64_t slice_start_us = esp_timer_get_time();
       if (xSemaphoreTake(g_answered, pdMS_TO_TICKS(kSliceMs)) == pdTRUE) {
         result = g_accepted.load(std::memory_order_acquire)
                      ? ConfirmResult::Accepted
                      : ConfirmResult::Rejected;
         break;
       }
+      const int64_t elapsed_us = esp_timer_get_time() - start_us;
       const uint32_t elapsed_ms =
-          pdTICKS_TO_MS(xTaskGetTickCount() - start_ticks);
+          elapsed_us <= 0
+              ? 0
+              : static_cast<uint32_t>(elapsed_us / 1000);
       if (elapsed_ms >= timeout_ms) {
         result = ConfirmResult::TimedOut;
         break;
@@ -108,6 +119,17 @@ ConfirmResult request_confirm(const std::string& peer,
           g_prompt(true, peer, version,
                    remaining_s_for(timeout_ms, elapsed_ms));
         }
+      }
+      // Observability for the field failures above: a slice that returns
+      // seconds late names which mechanism stretched (take, probe or
+      // prompt publish) on the next reproduction instead of leaving a
+      // silent stall. One line per stretched slice, never per slice.
+      const int64_t slice_us = esp_timer_get_time() - slice_start_us;
+      if (slice_us > 5'000'000) {
+        ESP_LOGW(kTag,
+                 "confirm slice stretched to %lld ms (elapsed %u ms)",
+                 static_cast<long long>(slice_us / 1000),
+                 static_cast<unsigned>(elapsed_ms));
       }
     }
   }

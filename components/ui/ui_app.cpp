@@ -349,6 +349,18 @@ bool select_settings_item(Runtime& runtime, const board::QueuedButtonEvent& pres
       }
       break;
     case SettingsAction::None:
+      // A CheckUpdates press the timing guards ate (a repaint landed
+      // between the press and its sampling) must not look like a dead
+      // button: say so. The repaint the guard waited for is what makes
+      // the next press act, so the hint only has to survive until then.
+      if (runtime.settings.update_press_swallowed()) {
+        runtime.context.settings_status =
+            runtime.settings.update_offer_generation() != 0
+                ? "Press again to install"
+                : "Press again to check";
+        break;
+      }
+      return false;
     case SettingsAction::Exit:
       return false;
     case SettingsAction::LanguageChanged:

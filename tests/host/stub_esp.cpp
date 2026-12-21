@@ -64,6 +64,8 @@ namespace {
 std::vector<std::string> g_log;
 thread_local int g_current_task = 0;
 int64_t g_now_us = 0;
+bool g_tick_frozen = false;
+TickType_t g_frozen_tick = 0;
 int g_sem_violations = 0;
 int64_t g_time_step_per_read_us = 0;
 uint32_t g_flash_bytes = 16u << 20;
@@ -197,6 +199,8 @@ void reset() {
   g_sem_violations = 0;
   g_current_task = 0;
   g_now_us = 0;
+  g_tick_frozen = false;
+  g_frozen_tick = 0;
   for (auto& p : g_partition_storage) {
     const PartitionDef* def = nullptr;
     for (const auto& candidate : kPartitions) {
@@ -279,6 +283,13 @@ void set_current_task(int task_id) { g_current_task = task_id; }
 int live_allocations() { return g_live_allocations; }
 int semaphore_violations() { return g_sem_violations; }
 void set_now_us(int64_t now_us) { g_now_us = now_us; }
+
+void set_tick_frozen(bool frozen) {
+  if (frozen && !g_tick_frozen) {
+    g_frozen_tick = static_cast<TickType_t>(g_now_us / 1000);
+  }
+  g_tick_frozen = frozen;
+}
 
 void set_running_slot(const std::string& label) { g_running = find_partition(label); }
 void set_begin_mode(BeginMode mode) { g_begin_mode = mode; }
@@ -1070,8 +1081,10 @@ extern "C" void vTaskDelay(TickType_t ticks) {
   log_event("task_delay");
 }
 
-// Host ticks are fake-clock milliseconds, mirroring pdMS_TO_TICKS above.
+// Host ticks are fake-clock milliseconds, mirroring pdMS_TO_TICKS above,
+// unless frozen (see set_tick_frozen): the esp_timer clock keeps moving.
 extern "C" TickType_t xTaskGetTickCount(void) {
+  if (g_tick_frozen) return g_frozen_tick;
   return static_cast<TickType_t>(g_now_us / 1000);
 }
 

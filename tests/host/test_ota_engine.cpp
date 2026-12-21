@@ -1029,14 +1029,14 @@ void test_confirm_timeout_hides_prompt_once() {
   CHECK(!ota::confirm_pending(), "nothing pending after the timeout");
 }
 
-// The 300 s window must be measured on the tick clock, not by counting
-// 100 ms slices: if the wait's takes return late (or the clock simply
-// advances underneath it), slice-counting stretches the deadline far
-// beyond 300 s - the field failure where a refusal was still not answered
-// at 420 s. Jump the fake clock to just inside the deadline on the third
-// probe: a tick-based wait times out within a few more slices; a
-// slice-counting one needs all 3000.
-void test_confirm_timeout_uses_elapsed_ticks_not_slice_count() {
+// The 300 s window must be measured on elapsed monotonic time, not by
+// counting 100 ms slices: if the wait's takes return late (or the clock
+// simply advances underneath it), slice-counting stretches the deadline
+// far beyond 300 s - the field failure where a refusal was still not
+// answered at 420 s. Jump the fake clock to just inside the deadline on
+// the third probe: an elapsed-time wait times out within a few more
+// slices; a slice-counting one needs all 3000.
+void test_confirm_timeout_uses_elapsed_time_not_slice_count() {
   reset_confirm_test();
   AliveCtx ctx;
   ctx.clock_jump_at = 3;
@@ -1044,11 +1044,35 @@ void test_confirm_timeout_uses_elapsed_ticks_not_slice_count() {
   const ota::ConfirmResult result =
       ota::request_confirm("192.0.2.10", "0.1.63", 300'000, &alive_probe, &ctx);
   CHECK(result == ota::ConfirmResult::TimedOut,
-        "window ends on elapsed ticks, roughly on time");
+        "window ends on elapsed time, roughly on time");
   CHECK(ctx.calls < 100,
-        "timeout follows the tick clock, not 3000 counted slices");
-  CHECK(prompt_hides() == 1, "prompt hidden exactly once on tick timeout");
-  CHECK(!ota::confirm_pending(), "nothing pending after tick timeout");
+        "timeout follows elapsed time, not 3000 counted slices");
+  CHECK(prompt_hides() == 1, "prompt hidden exactly once on timeout");
+  CHECK(!ota::confirm_pending(), "nothing pending after timeout");
+}
+
+// The window must be measured on the esp_timer monotonic clock, not on
+// FreeRTOS ticks: under tickless idle the kernel tick is suspended during
+// light sleep and only compensated when the idle task processes the wake,
+// so a tick-measured window can stretch indefinitely while the board
+// sleeps between slices - the field failure where an idle-open peer got
+// no answer at 400 s into a 300 s window. Freeze the tick counter (the
+// esp_timer clock keeps advancing through the takes): the wait must still
+// time out on the wall clock. flip_at bounds the probe calls so a
+// tick-bound wait terminates as Disconnected instead of looping forever.
+void test_confirm_timeout_uses_wall_clock_when_ticks_stall() {
+  reset_confirm_test();
+  fake::set_tick_frozen(true);
+  AliveCtx ctx;
+  ctx.flip_at = 1000;
+  const ota::ConfirmResult result =
+      ota::request_confirm("192.0.2.10", "0.1.63", 2'000, &alive_probe, &ctx);
+  CHECK(result == ota::ConfirmResult::TimedOut,
+        "window ends on the wall clock even when ticks stall");
+  CHECK(ctx.calls < 100,
+        "timeout follows the wall clock, not the frozen tick counter");
+  CHECK(prompt_hides() == 1, "prompt hidden exactly once on wall timeout");
+  CHECK(!ota::confirm_pending(), "nothing pending after wall timeout");
 }
 
 void test_confirm_reject_path() {
@@ -1126,7 +1150,8 @@ int main() {
   test_confirm_republishes_prompt_with_countdown();
   test_confirm_disconnect_cancels_wait();
   test_confirm_timeout_hides_prompt_once();
-  test_confirm_timeout_uses_elapsed_ticks_not_slice_count();
+  test_confirm_timeout_uses_elapsed_time_not_slice_count();
+  test_confirm_timeout_uses_wall_clock_when_ticks_stall();
   test_confirm_reject_path();
   test_send_then_release_sends_before_releasing();
   std::printf("ota_engine: %d checks, %d failures\n", g_checks, g_failures);

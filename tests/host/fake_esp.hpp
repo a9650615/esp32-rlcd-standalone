@@ -21,6 +21,11 @@ int live_allocations();  // C++ allocations currently live (leak assertions)
 int semaphore_violations();  // cross-task mutex gives, double-gives, etc.
 
 void set_now_us(int64_t now_us);
+// Freezes xTaskGetTickCount() at its current value while the esp_timer
+// clock keeps advancing: models tickless light sleep suspending kernel
+// tick bookkeeping underneath a task whose deadlines must not depend on
+// it. Cleared by reset().
+void set_tick_frozen(bool frozen);
 // Advances the monotonic clock and fires every timer whose deadline passed,
 // earliest first. Timer callbacks run on the calling (test) task.
 void advance_ms(uint64_t ms);

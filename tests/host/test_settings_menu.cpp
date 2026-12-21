@@ -275,6 +275,59 @@ HOST_TEST(queued_update_selection_uses_the_completed_frame) {
   EXPECT_TRUE(menu.activate(short_boot(51)) == ui::SettingsAction::StartUpdateInstall);
 }
 
+// A press eaten by the presented-frame guards must not vanish silently:
+// activate() records the swallow (update_press_swallowed) so the caller
+// can say "press again", and the next press on the fresh frame acts and
+// clears it. Pins the field failure where a user pressing the update row
+// a second time saw nothing happen and concluded there was no update path.
+HOST_TEST(swallowed_update_press_is_reported_and_next_press_acts) {
+  ui::SettingsMenu menu;
+  focus_update_row(menu);
+  EXPECT_TRUE(menu.render_update_frame(7, [] { return 20; }));
+
+  // Sampled before the frame finished presenting: guard 1 eats it.
+  EXPECT_TRUE(menu.activate(short_boot(19)) == ui::SettingsAction::None);
+  EXPECT_TRUE(menu.update_press_swallowed());
+
+  // Fresh press on the presented frame installs and clears the flag.
+  EXPECT_TRUE(menu.activate(short_boot(21)) == ui::SettingsAction::StartUpdateInstall);
+  EXPECT_TRUE(!menu.update_press_swallowed());
+}
+
+HOST_TEST(swallowed_install_press_before_offer_is_reported) {
+  ui::SettingsMenu menu;
+  focus_update_row(menu);
+  EXPECT_TRUE(menu.render_update_frame(7, [] { return 20; }));
+
+  // Pressed before the offer painted, sampled after (slow debounce):
+  // guard 2 eats it so it cannot install an offer it never saw.
+  // (Field order is {event, sampled_us, pressed_us}.)
+  const board::QueuedButtonEvent slow{board::ButtonEvent::Next, 25, 15};
+  EXPECT_TRUE(menu.activate(slow) == ui::SettingsAction::None);
+  EXPECT_TRUE(menu.update_press_swallowed());
+  EXPECT_TRUE(menu.activate(short_boot(26)) == ui::SettingsAction::StartUpdateInstall);
+  EXPECT_TRUE(!menu.update_press_swallowed());
+}
+
+HOST_TEST(swallowed_check_press_is_reported_and_recleared) {
+  ui::SettingsMenu menu;
+  focus_update_row(menu);
+  EXPECT_TRUE(menu.render_update_frame(0, [] { return 10; }));
+
+  EXPECT_TRUE(menu.activate(short_boot(9)) == ui::SettingsAction::None);
+  EXPECT_TRUE(menu.update_press_swallowed());
+  EXPECT_TRUE(menu.activate(short_boot(11)) == ui::SettingsAction::StartUpdateCheck);
+  EXPECT_TRUE(!menu.update_press_swallowed());
+
+  // Hiding the frame (leaving settings, an OTA prompt taking over)
+  // clears a stale swallow with it.
+  EXPECT_TRUE(menu.render_update_frame(0, [] { return 20; }));
+  EXPECT_TRUE(menu.activate(short_boot(19)) == ui::SettingsAction::None);
+  EXPECT_TRUE(menu.update_press_swallowed());
+  menu.hide_update_frame();
+  EXPECT_TRUE(!menu.update_press_swallowed());
+}
+
 HOST_TEST(boot_short_press_started_before_offer_cannot_confirm_it) {
   ui::SettingsMenu menu;
   focus_update_row(menu);

@@ -193,9 +193,18 @@ class SettingsMenu {
   void hide_update_frame() {
     update_offer_generation_ = 0;
     presented_us_ = 0;
+    update_press_swallowed_ = false;
   }
   bool frame_presented() const { return presented_us_ != 0; }
   uint64_t update_offer_generation() const { return update_offer_generation_; }
+
+  // True when a CheckUpdates press was eaten by activate()'s
+  // presented-frame guards instead of acting. The guards exist so a
+  // press sampled before a repaint cannot install an offer it never
+  // saw, but returning None silently reads as a dead button - the
+  // caller turns this into a "press again" status. Cleared by the next
+  // CheckUpdates press that acts, or when the frame is hidden.
+  bool update_press_swallowed() const { return update_press_swallowed_; }
 
   // draw returns the time of the completed panel transfer, or zero on
   // failure. A press started during the transfer cannot answer this frame.
@@ -217,6 +226,7 @@ class SettingsMenu {
   uint64_t update_offer_generation_ = 0;
   int64_t presented_us_ = 0;
   SettingsItem presented_focus_ = SettingsItem::Language;
+  bool update_press_swallowed_ = false;
 };
 
 // The label shown for an item, in the active language.

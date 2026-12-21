@@ -153,6 +153,13 @@ CONFIG_LWIP_UDP_RECVMBOX_SIZE=64
 CONFIG_PM_ENABLE=y
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 
+# App logs go to the USB-Serial-JTAG console, the port the cable is actually
+# attached to. The IDF default (UART0) sends them to pins nothing reads on
+# this board, which left a field stall (the 300 s confirm window producing
+# no answer at 400 s) with no log evidence at all: the entry/exit lines the
+# wait already emits never reached a terminal anyone could see.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
 # --- internal RAM budget, so an optional AirPlay receiver can actually start
 #
 # raop_create() needs 13,468 bytes of *contiguous internal* RAM, and on this

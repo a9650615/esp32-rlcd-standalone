@@ -107,21 +107,34 @@ SettingsAction SettingsMenu::activate(const board::QueuedButtonEvent& press) {
       return SettingsAction::AirplayChanged;
     case SettingsItem::WifiSetup:
       return SettingsAction::EnterWifiSetup;
-    case SettingsItem::CheckUpdates:
+    case SettingsItem::CheckUpdates: {
       // One row, two jobs: it asks until there is an answer, then it offers.
       // A separate install row would sit there inert most of the time and
       // still need the check to have run first.
+      //
+      // Both guards below return None for a press that raced a repaint.
+      // That is deliberate - the press must not act on a frame it never
+      // saw - but a silent None reads as a dead button, so the swallow
+      // is recorded for the caller to surface as "press again" (see
+      // update_press_swallowed()).
       if (!frame_presented() || press.sampled_us <= presented_us_) {
+        update_press_swallowed_ = true;
         return SettingsAction::None;
       }
-      if (update_offer_generation_ == 0) return SettingsAction::StartUpdateCheck;
+      if (update_offer_generation_ == 0) {
+        update_press_swallowed_ = false;
+        return SettingsAction::StartUpdateCheck;
+      }
       // Match the offer painted before this gesture started. A repaint or
       // change of focus cannot give an in-flight press a different meaning.
       if (press.pressed_us <= presented_us_ ||
           press.pressed_us > press.sampled_us || focused_ != presented_focus_) {
+        update_press_swallowed_ = true;
         return SettingsAction::None;
       }
+      update_press_swallowed_ = false;
       return SettingsAction::StartUpdateInstall;
+    }
     case SettingsItem::Runtime:
     case SettingsItem::Battery:
     case SettingsItem::Firmware:

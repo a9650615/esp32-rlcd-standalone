@@ -274,7 +274,7 @@ ReleaseInfo check_latest_release() {
   const bool newer = is_newer(info.version, running);
   info.update_available = newer && info.verified;
   if (info.update_available) {
-    info.message = "Update " + info.version + " ready - select to install";
+    info.message = "Update " + info.version + " ready - press again to install";
   } else if (newer) {
     info.message =
         "Update " + info.version + " found but not verified - refused";
