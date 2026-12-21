@@ -164,6 +164,56 @@ never move a tag to make a draft match.
   Investigate who moved it; never re-tag a published version to
   different code.
 
+## Draft-release acceptance preparation
+
+Ordered preparation for the first draft release, recorded while
+the pieces were still on separate branches. Work the list in
+order; fill the record fields at dispatch time, never from
+memory. Nothing here tags, publishes, merges, or changes a
+formal release by itself.
+
+- [ ] **CI/CD stack is on the default branch.** PR #1 (`ci/cd-pr-acceptance`)
+  carries this runbook and the draft-only workflow; its read-only
+  CI is green on squash commit `975d348` (runs 49899041990 and
+  49899093535, both SUCCESS). Until that PR merges, this file
+  exists only on the PR branch, and the workflow cannot be
+  dispatched from the default branch at all.
+- [ ] **The release candidate is integrated on the default branch**
+  through a normal PR with its own CI green. Current candidate:
+  `0.2.0` at commit `74dbe7f` on `fix/ota-confirm-prompt-timeout`
+  (`version.txt` already reads `0.2.0`). That line descends from
+  merge-base `36f1ee6`, independently of the PR branch; at audit
+  time its workflow and release-script files were byte-identical
+  to the PR branch's, and only this runbook was missing there.
+  Re-diff before integrating — do not assume it stays true. The
+  candidate's own `docs/releases/0.2.0-ota-release.md` notes that
+  this runbook "does not exist yet" on that line; once both lines
+  are on the default branch, this file is the gate description
+  the workflow output points at.
+- [ ] **`version.txt` and the tag line up.** On the default branch
+  `version.txt` reads the target version, and the tag to create
+  peels to a default-branch commit carrying that version
+  (step 2 above; the workflow enforces it).
+- [ ] **Hardware-gate evidence exists for the exact commit to be
+  tagged.** For 0.2.0 the gate list is the "Hardware gate -- NOT
+  YET PASSED" section of `docs/releases/0.2.0-ota-release.md`
+  (on the candidate branch, until it lands on the default branch);
+  every box must pass on a real board running that binary before
+  un-drafting (step 4 above). This preparation does not replace
+  the item-300 pre-board verification track: an item not yet run
+  is an open gate, never a skipped one, and prior-version
+  evidence does not transfer to a new binary.
+- [ ] **Dispatch record (fill in at dispatch):** workflow run URL
+  ____; peeled tag SHA ____; draft release URL ____; asset
+  SHA-256 values ____ (must equal the flashed build's);
+  hardware-evidence location ____; tag re-verified at publish
+  time (step 5) ____.
+
+With every box above checked, "Cutting a release" steps 2-5
+proceed exactly as written. The absence proof for the tag is
+the workflow's own complete listing check at create time
+(step 3); any manual pre-check is a courtesy, not the proof.
+
 ## Rollback
 
 Published releases and tags are immutable history here — never move a
