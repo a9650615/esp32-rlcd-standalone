@@ -154,11 +154,22 @@ CONFIG_PM_ENABLE=y
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 
 # App logs go to the USB-Serial-JTAG console, the port the cable is actually
-# attached to. The IDF default (UART0) sends them to pins nothing reads on
-# this board, which left a field stall (the 300 s confirm window producing
-# no answer at 400 s) with no log evidence at all: the entry/exit lines the
-# wait already emits never reached a terminal anyone could see.
+# attached to.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# Which is worth nothing without this. Automatic light sleep powers the USB
+# block and its PLL down and the port does not work again after a wake: the
+# host sees the device vanish (descriptor errors -71), and within about four
+# ticks without a USB frame the driver discards every write, so a capture reads
+# zero lines rather than a few missing ones.
+#
+# Power cost: the chip takes a no-light-sleep lock only while a USB *host* is
+# sending frames. On battery or on a charger there are none, the lock is
+# released a few milliseconds after boot, and standby is unchanged. Plugged into
+# a computer the board never light-sleeps, so nothing measured that way - drain,
+# or anything that depends on sleeping - says anything about the board
+# unplugged. A cable attached while the board is already asleep may go
+# unnoticed: attach it first, then reset.
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 
 # --- internal RAM budget, so an optional AirPlay receiver can actually start
 #

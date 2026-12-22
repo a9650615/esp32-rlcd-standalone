@@ -272,6 +272,9 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_PM_ENABLE=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 CONFIG_OTA_RELEASE_REPO="a9650615/esp32-rlcd-standalone"
 # CONFIG_COMPILER_OPTIMIZATION_DEBUG is not set
 # CONFIG_ESP_TLS_INSECURE is not set
@@ -349,6 +352,19 @@ sed 's/# CONFIG_NET_LOG_ENABLE is not set/CONFIG_NET_LOG_ENABLE=y/' \
   "$tmp/cfg/sdkconfig.good" >"$tmp/cfg/sdkconfig.dev"
 expect_fail "formal config rejects NET_LOG=y" \
   "$repo/scripts/verify-formal-config.sh" "$tmp/cfg" "$tmp/cfg/sdkconfig.dev"
+# A build whose USB console dies in light sleep looks healthy and logs nothing.
+sed 's/^CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y/# CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION is not set/' \
+  "$tmp/cfg/sdkconfig.good" >"$tmp/cfg/sdkconfig.usjsleep"
+expect_fail "formal config rejects light sleep under a connected USB console" \
+  "$repo/scripts/verify-formal-config.sh" "$tmp/cfg" "$tmp/cfg/sdkconfig.usjsleep"
+grep -v '^CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=' "$tmp/cfg/sdkconfig.good" >"$tmp/cfg/sdkconfig.nousb"
+expect_fail "formal config rejects a console that is not on USB" \
+  "$repo/scripts/verify-formal-config.sh" "$tmp/cfg" "$tmp/cfg/sdkconfig.nousb"
+mkdir -p "$tmp/cfgrepo/scripts"
+cp "$repo/scripts/verify-formal-config.sh" "$tmp/cfgrepo/scripts/"
+grep -v '^CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=' "$repo/sdkconfig.defaults" >"$tmp/cfgrepo/sdkconfig.defaults"
+expect_fail "formal config rejects tracked defaults without the USB sleep guard" \
+  "$tmp/cfgrepo/scripts/verify-formal-config.sh" "$tmp/cfg" "$tmp/cfg/sdkconfig.good"
 printf 'CMAKE_BUILD_TYPE:STRING=Debug\n' >"$tmp/cfg/CMakeCache.txt"
 expect_fail "formal config rejects non-MinSizeRel" \
   "$repo/scripts/verify-formal-config.sh" "$tmp/cfg" "$tmp/cfg/sdkconfig.good"

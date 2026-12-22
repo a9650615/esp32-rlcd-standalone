@@ -40,6 +40,13 @@ done
 grep -q '^CONFIG_COMPILER_OPTIMIZATION_SIZE=y$' "$defaults" \
   || fail "$defaults does not set CONFIG_COMPILER_OPTIMIZATION_SIZE=y (shipped -Os must be a tracked formal setting)"
 
+# Automatic light sleep powers the USB-Serial-JTAG block down, and it does not
+# come back on wake: the port drops off the host and every log line is lost,
+# in a build that otherwise looks healthy. Required at the source and, below,
+# in the generated config - Kconfig silently drops it if a dependency goes.
+grep -q '^CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y$' "$defaults" \
+  || fail "$defaults does not set CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y (USB logs die in light sleep)"
+
 # The OTA release source is a trust anchor (components/ota uses it to
 # build the releases/latest URL and to pin download URLs), so the
 # tracked defaults must not point it anywhere but the formal repo.
@@ -79,6 +86,8 @@ require_yes CONFIG_SPIRAM_MODE_OCT
 require_yes CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
 require_yes CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
 require_yes CONFIG_COMPILER_OPTIMIZATION_SIZE
+require_yes CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+require_yes CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION
 require_not_y CONFIG_COMPILER_OPTIMIZATION_DEBUG
 require_not_y CONFIG_COMPILER_OPTIMIZATION_PERF
 require_not_y CONFIG_COMPILER_OPTIMIZATION_NONE
