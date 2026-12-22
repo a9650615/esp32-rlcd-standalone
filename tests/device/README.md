@@ -39,11 +39,6 @@ It also needs `curl`, `openssl` and `socat`. Each scenario leaves its serial
 log and panel frames in `work/runs/<scenario>/`, and its flash if it failed.
 Raise `PROJECT_VER` once `version.txt` reaches 0.2.2.
 
-`reply_recorded` is red in 0.2.1, and is meant to stay so until the product is
-fixed: a sender that hangs up the instant it has the 403 makes the second
-`setsockopt()` in ESP-IDF's `httpd_resp_send_err()` fail, and the board records
-`reply_sent=no` for a reply that arrived.
-
 What the emulator cannot show, because it does not have it: Wi-Fi radio
 (Ethernet stands in for it), light sleep and power, the USB console, the panel,
 the button contacts, the audio, RTC and sensor chips. A pass here is evidence

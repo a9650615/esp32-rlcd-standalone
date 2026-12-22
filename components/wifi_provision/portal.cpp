@@ -33,6 +33,7 @@
 #include "ota_release.hpp"
 #include "ota_session.hpp"
 #include "peer_alive.hpp"
+#include "push_reply.hpp"
 #include "push_preamble.hpp"
 #include "wifi_provision.hpp"
 
@@ -476,12 +477,11 @@ esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
 // host socketpair test); portal only owns the socket it points at.
 
 // Every refusal of a push that holds the write permit leaves through here.
-void refuse_push(httpd_req_t* req, httpd_err_code_t status, const char* reason) {
+void refuse_push(httpd_req_t* req, const char* status, const char* reason) {
   ota::send_then_release([&] {
-    const esp_err_t sent = httpd_resp_send_err(req, status, reason);
-    if (sent != ESP_OK) {
-      ESP_LOGE(kTag, "POST /ota -> refusal not sent: %s", esp_err_to_name(sent));
-    }
+    const bool sent = send_refusal(req, status, reason);
+    ESP_LOGW(kTag, "POST /ota -> %s: %s%s", status, reason,
+             sent ? "" : " (NOT sent)");
   });
 }
 
@@ -571,7 +571,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
         [] { return esp_timer_get_time(); });
     if (read == PreambleRead::TooSlow) {
       ESP_LOGE(kTag, "POST /ota -> image header did not arrive in time");
-      refuse_push(req, HTTPD_408_REQ_TIMEOUT, "Image header arrived too slowly");
+      refuse_push(req, HTTPD_408, "Image header arrived too slowly");
       return ESP_FAIL;  // close: the rest of the body is still in flight
     }
     if (read == PreambleRead::Closed) {
@@ -584,7 +584,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     if (info.verdict != ota::ImageVerdict::Ok) {
       const char* reason = ota::image_verdict_message(info.verdict);
       ESP_LOGE(kTag, "POST /ota -> refused before prompting: %s", reason);
-      refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
+      refuse_push(req, HTTPD_400, reason);
       return ESP_OK;
     }
 
@@ -627,7 +627,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     // back into httpd's stream and would silently corrupt the upload.
     if (!peer_ctx.reserve_drained(128)) {
       ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
-      refuse_push(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+      refuse_push(req, HTTPD_500, "out of memory");
       return ESP_OK;
     }
     const int64_t pull_deadline_us = esp_timer_get_time() + 1000000;
@@ -642,7 +642,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       }
       if (!peer_ctx.append_drained(&byte, 1)) {
         ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
-        refuse_push(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        refuse_push(req, HTTPD_500, "out of memory");
         return ESP_OK;
       }
     }
@@ -651,7 +651,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                "POST /ota -> peer sent more than the declared length "
                "(%zu staged of %zu drained)",
                peer_ctx.drained_len, peer_ctx.drained_total);
-      refuse_push(req, HTTPD_400_BAD_REQUEST, "upload exceeds declared length");
+      refuse_push(req, HTTPD_400, "upload exceeds declared length");
       return ESP_OK;
     }
 
@@ -686,8 +686,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ota::finish_unaccepted_push(
           answer, ota_peer_link_lost(peer_ctx), waited_ms, peer_ctx.end_errno,
           [req](const char* reason) {
-            return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, reason) ==
-                   ESP_OK;
+            return send_refusal(req, "403 Forbidden", reason);
           });
       return ESP_OK;
     }
@@ -702,7 +701,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                "POST /ota -> peer sent more than the declared length "
                "(%zu staged of %zu drained)",
                peer_ctx.drained_len, peer_ctx.drained_total);
-      refuse_push(req, HTTPD_400_BAD_REQUEST, "upload exceeds declared length");
+      refuse_push(req, HTTPD_400, "upload exceeds declared length");
       return ESP_OK;
     }
   }
@@ -730,7 +729,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
-      refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
+      refuse_push(req, HTTPD_400, reason);
       return ESP_OK;
     }
     remaining -= preamble_len;
@@ -749,7 +748,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
-      refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
+      refuse_push(req, HTTPD_400, reason);
       return ESP_OK;
     }
     // Saturating: staged bytes are bounded by the stash limit (which the
@@ -782,7 +781,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
-      refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
+      refuse_push(req, HTTPD_400, reason);
       return ESP_OK;
     }
     remaining -= static_cast<std::size_t>(received);
@@ -808,7 +807,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     ESP_LOGE(kTag, "POST /ota -> %s (%s)", reason, esp_err_to_name(finished));
     report_ota_failure(reason);
     session.destroy();
-    refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
+    refuse_push(req, HTTPD_400, reason);
     return ESP_OK;
   }
 

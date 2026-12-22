@@ -208,11 +208,7 @@ def key_rejects(out):
 
 @scenario
 def reply_recorded(out):
-    """GET /ota must say the reply went out when the sender did receive it.
-
-    KNOWN OPEN FINDING in 0.2.1: red when the sender hangs up the moment it has
-    the 403. See README.md.
-    """
+    """GET /ota must say the reply went out when the sender did receive it."""
     board = boot("reply_recorded")
     for wait, key in ((1, "wrong_of_8_hangup_1s_later"), (0, "wrong_of_8_hangup_at_once")):
         out[key] = 0

@@ -5,6 +5,7 @@ idf_component_register(
         "wifi_manager.cpp"
         "portal.cpp"
         "peer_alive.cpp"
+        "push_reply.cpp"
         "dns_server.c"
     INCLUDE_DIRS
         "include"
