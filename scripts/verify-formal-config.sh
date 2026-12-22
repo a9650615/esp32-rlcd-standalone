@@ -188,4 +188,12 @@ for tu in KEY_TUS:
 print(f"verified effective argv for {len(KEY_TUS)} key TUs: last -O is -Os, NDEBUG effective at end of argv")
 PY
 
+# tests/device builds the product with software-controlled buttons for the
+# emulator and the bench. That image must never pass as a release.
+app="$build_dir/layout_carousel.bin"
+if [[ -f "$app" ]] && grep -qa 'RLCD-TEST-HOOKS-DO-NOT-RELEASE' "$app"; then
+  printf 'error: %s contains the test hooks from tests/device\n' "$app" >&2
+  exit 1
+fi
+
 printf 'formal config verified: MinSizeRel, esp32s3/16MiB QIO, rollback on, dev switches off, shipped -Os/-DNDEBUG argv\n'

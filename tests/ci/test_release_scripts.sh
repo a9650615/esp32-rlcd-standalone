@@ -360,6 +360,14 @@ expect_fail "formal config rejects light sleep under a connected USB console" \
 grep -v '^CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=' "$tmp/cfg/sdkconfig.good" >"$tmp/cfg/sdkconfig.nousb"
 expect_fail "formal config rejects a console that is not on USB" \
   "$repo/scripts/verify-formal-config.sh" "$tmp/cfg" "$tmp/cfg/sdkconfig.nousb"
+# tests/device builds the same configuration with software-controlled buttons.
+printf 'app RLCD-TEST-HOOKS-DO-NOT-RELEASE app' >"$tmp/cfg/layout_carousel.bin"
+expect_fail "formal config rejects an image with the test hooks" \
+  "$repo/scripts/verify-formal-config.sh" "$tmp/cfg" "$tmp/cfg/sdkconfig.good"
+printf 'app without them' >"$tmp/cfg/layout_carousel.bin"
+expect_pass "formal config accepts an image without them" \
+  "$repo/scripts/verify-formal-config.sh" "$tmp/cfg" "$tmp/cfg/sdkconfig.good"
+rm "$tmp/cfg/layout_carousel.bin"
 mkdir -p "$tmp/cfgrepo/scripts"
 cp "$repo/scripts/verify-formal-config.sh" "$tmp/cfgrepo/scripts/"
 grep -v '^CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=' "$repo/sdkconfig.defaults" >"$tmp/cfgrepo/sdkconfig.defaults"
