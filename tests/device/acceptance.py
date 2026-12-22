@@ -20,6 +20,7 @@ EXIT = r"update offer from .* after \d+ ms"            # logged on every way out
 SCENARIOS = {}
 # These cut the power, which nothing here can do to the real board.
 EMULATOR_ONLY = {"power_lost_while_unproven"}
+BOARD_ONLY = {"github_real"}
 
 
 def scenario(f):
@@ -413,7 +414,7 @@ class GitHub:
 
 def _check(name, github):
     """Opens the settings menu, moves to the update row and presses BOOT once."""
-    board = boot(name, github.port)
+    board = boot(name, github and github.port)
     board.hold("boot")
     board.sleep(1.5)
     for _ in range(4):
@@ -480,6 +481,16 @@ def github_older(out):
 
 
 @scenario
+def github_real(out):
+    """The real api.github.com, over its real certificate. Nothing is installed."""
+    board = _check("github_real", None)
+    out["check"] = board.find("update check: ok=")[1].split("update check: ")[1]
+    check("ok=1" in out["check"], "the check failed")
+    check(untouched(board), "one press must only check")
+    return board
+
+
+@scenario
 def github_offer_expires(out):
     """Also the ten minutes of uptime the boot item asks for."""
     github = GitHub()
@@ -508,7 +519,8 @@ def make_certificates():
 
 
 def main():
-    names = sys.argv[1:] or [n for n in SCENARIOS if not (ON_BOARD and n in EMULATOR_ONLY)]
+    names = sys.argv[1:] or [n for n in SCENARIOS
+                             if n not in (EMULATOR_ONLY if ON_BOARD else BOARD_ONLY)]
     make_certificates()
     if not ON_BOARD:
         make_nvs(os.environ["IDF_PATH"])

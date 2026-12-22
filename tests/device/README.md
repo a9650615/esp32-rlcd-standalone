@@ -77,7 +77,8 @@ run flash release --write      # always finish on the release image
   sleep with the cable in. This needs write access to the port's `power/` files
   in sysfs. It passes only if the board's own log says it slept. **Not yet tried
   on a board**; if it fails, unplug the cable once and time the push by hand.
-- The `github_*` scenarios need TCP port 8443 on this computer reachable from
+- `github_real` asks the real GitHub for the latest release, and runs only here.
+  The other `github_*` scenarios need TCP port 8443 on this computer reachable from
   the board, and use the throwaway CA above.
 - No software here can press BOOT or KEY on the release image. That is the
   point of the prompt.
