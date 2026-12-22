@@ -47,10 +47,12 @@ account, or private feed name is visible before publishing.
 
 - **Public release: `v0.1.2`** (git tag `v0.1.2`). This is the version to
   install if you want the published build.
-- **Candidate, not released: `0.1.56`** (this tree). It adds the standby-power
-  work described in the [0.1.56 release-notes draft](docs/releases/0.1.56-release-notes-draft.md)
-  and is still pending hardware QA. Do not treat it as a release, and do not
-  quote battery-life figures for it yet (see that draft).
+- **Candidate, not released: `0.2.1`** (this tree). See the
+  [0.2.1 release notes](docs/releases/0.2.1-ota-release.md); it includes the
+  standby-power work from the
+  [0.1.56 draft](docs/releases/0.1.56-release-notes-draft.md). It has not
+  passed its hardware gate. Do not treat it as a release, and do not quote
+  battery-life figures for it.
 
 ## Supported hardware — and its limits
 
@@ -81,7 +83,7 @@ records what has and has not been confirmed on physical hardware.
 
 ## Which firmware should I install?
 
-There is **no verified prebuilt download for the 0.1.56 candidate yet**.
+There is **no verified prebuilt download for the 0.2.1 candidate yet**.
 CI builds every push and pull request and keeps the packaged shapes as
 short-lived run artifacts (see [Continuous integration and
 releases](#continuous-integration-and-releases)), but attaching them to a
@@ -91,7 +93,7 @@ until hardware acceptance passes. So:
 | You want | Use |
 | --- | --- |
 | The published release | Tag `v0.1.2` — build from source (below), or use a `v0.1.2` release asset if one is attached to that release on GitHub |
-| To test the candidate | This tree (`0.1.56`) — build from source; expect to re-flash as QA proceeds |
+| To test the candidate | This tree (`0.2.1`) — build from source; expect to re-flash as QA proceeds |
 
 Building produces an app-only image, `build/layout_carousel.bin`. That file
 alone is the OTA update payload; it is **not** a complete first-flash image.
@@ -182,7 +184,7 @@ release to that repository could publish a matching pair — the image
 header checks above and the rollback guard remain the backstops. A
 newer-but-unverified offer is reported and refused, never silently
 installed. Downgrades are refused too (strictly-newer only), so e.g.
-candidate `0.1.56` will not accept the older published `v0.1.2`.
+candidate `0.2.1` will not accept the older published `v0.1.2`.
 
 Honest status: this path is implemented and covered by host tests and
 synthetic release metadata, but the candidate has **not** yet been

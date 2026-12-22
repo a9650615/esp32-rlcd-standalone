@@ -583,6 +583,28 @@ else
   sed 's/^/     /' "$tmp/gh-argv.log" 2>/dev/null || true
 fi
 
+# --- release docs follow version.txt ----------------------------------------
+# The runbook once told maintainers to gate a tag on another version's
+# checklist, because the version was typed into it by hand.
+version="$(tr -d '[:space:]' < "$repo/version.txt")"
+runbook="$repo/docs/releases/release-runbook.md"
+candidate_has_gate() {
+  grep -q '^## Hardware gate' "$repo/docs/releases/$version-ota-release.md"
+}
+runbook_names_no_version() {
+  [[ -f "$runbook" ]] || return 1
+  ! grep -nE 'releases/[0-9]+\.[0-9]+\.[0-9]+-ota-release\.md|[Cc]andidate:? *`?[0-9]+\.[0-9]+\.[0-9]+|commit `[0-9a-f]{7,}`' \
+    <(tr '\n' ' ' < "$runbook")
+}
+readme_candidate_is_version() {
+  local named
+  named="$(sed -n 's/.*Candidate, not released: `\([0-9.]*\)`.*/\1/p' "$repo/README.md")"
+  [[ -z "$named" || "$named" == "$version" ]] || { echo "README: $named, version.txt: $version"; return 1; }
+}
+expect_pass "version.txt has a release document with a hardware gate" candidate_has_gate
+expect_pass "release runbook hard-codes no candidate" runbook_names_no_version
+expect_pass "README names version.txt as the candidate" readme_candidate_is_version
+
 if [[ "$failures" -ne 0 ]]; then
   printf '%d failure(s), %d passed\n' "$failures" "$passes" >&2
   exit 1

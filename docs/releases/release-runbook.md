@@ -92,8 +92,9 @@ manifest offset/size/SHA-256 binding:
 4. **Hardware acceptance gate (blocking, nothing waivable).** Flash
    the draft's USB bundle (`firstflash-<version>.zip`) on the real
    Waveshare ESP32-S3-RLCD-4.2 and run the acceptance checklist for
-   the candidate (e.g. `docs/releases/0.1.56-hardware-acceptance.md`)
-   in full: bundle hashes, cold boot, panel photograph, Wi-Fi
+   the candidate in full: the "Hardware gate" section of
+   `docs/releases/<version>-ota-release.md`, and the board checklist in
+   `docs/releases/0.1.56-hardware-acceptance.md`: bundle hashes, cold boot, panel photograph, Wi-Fi
    provisioning, the real-device GitHub OTA check/install path
    (checklist section 2, including its refusal cases), the panel
    BOOT-confirmation path (section 3), and rollback (section 4:
@@ -172,33 +173,25 @@ order; fill the record fields at dispatch time, never from
 memory. Nothing here tags, publishes, merges, or changes a
 formal release by itself.
 
-- [ ] **CI/CD stack is on the default branch.** PR #1 (`ci/cd-pr-acceptance`)
-  carries this runbook and the draft-only workflow; its read-only
-  CI is green on squash commit `975d348` (runs 49899041990 and
-  49899093535, both SUCCESS). Until that PR merges, this file
-  exists only on the PR branch, and the workflow cannot be
-  dispatched from the default branch at all.
+- [ ] **CI/CD stack is on the default branch.** This runbook and the
+  draft-only workflow arrive with PR #1 (`ci/cd-pr-acceptance`). Until
+  they are merged the workflow cannot be dispatched from the default
+  branch at all.
 - [ ] **The release candidate is integrated on the default branch**
-  through a normal PR with its own CI green. Current candidate:
-  `0.2.0` at commit `74dbe7f` on `fix/ota-confirm-prompt-timeout`
-  (`version.txt` already reads `0.2.0`). That line descends from
-  merge-base `36f1ee6`, independently of the PR branch; at audit
-  time its workflow and release-script files were byte-identical
-  to the PR branch's, and only this runbook was missing there.
-  Re-diff before integrating — do not assume it stays true. The
-  candidate's own `docs/releases/0.2.0-ota-release.md` notes that
-  this runbook "does not exist yet" on that line; once both lines
-  are on the default branch, this file is the gate description
-  the workflow output points at.
+  through a normal PR with its own CI green. The candidate is whatever
+  `version.txt` says; its release notes and gate list are
+  `docs/releases/<version>-ota-release.md`. This runbook names neither a
+  version nor a commit, so it cannot fall behind them;
+  `tests/ci/test_release_scripts.sh` checks that and that the gate list
+  exists. PR #1 also contains an older state of the candidate's code:
+  never resolve a conflict in favour of that copy.
 - [ ] **`version.txt` and the tag line up.** On the default branch
   `version.txt` reads the target version, and the tag to create
   peels to a default-branch commit carrying that version
   (step 2 above; the workflow enforces it).
 - [ ] **Hardware-gate evidence exists for the exact commit to be
-  tagged.** For 0.2.0 the gate list is the "Hardware gate -- NOT
-  YET PASSED" section of `docs/releases/0.2.0-ota-release.md`
-  (on the candidate branch, until it lands on the default branch);
-  every box must pass on a real board running that binary before
+  tagged.** The gate list is the "Hardware gate" section of
+  `docs/releases/<version>-ota-release.md`; every box must pass on a real board running that binary before
   un-drafting (step 4 above). This preparation does not replace
   the item-300 pre-board verification track: an item not yet run
   is an open gate, never a skipped one, and prior-version
