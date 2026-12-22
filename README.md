@@ -81,8 +81,12 @@ records what has and has not been confirmed on physical hardware.
 
 ## Which firmware should I install?
 
-There is **no verified prebuilt download for the 0.1.56 candidate yet**, and
-CI currently builds the firmware without attaching a release asset. So:
+There is **no verified prebuilt download for the 0.1.56 candidate yet**.
+CI builds every push and pull request and keeps the packaged shapes as
+short-lived run artifacts (see [Continuous integration and
+releases](#continuous-integration-and-releases)), but attaching them to a
+release is a separate, maintainer-run draft step that stays unpublished
+until hardware acceptance passes. So:
 
 | You want | Use |
 | --- | --- |
@@ -291,6 +295,70 @@ The battery divider trim (`CONFIG_BATTERY_CALIBRATION_PERMILLE`) is
 likewise left at its untrimmed default (1000) in the tracked defaults:
 calibrate it for your own board with a multimeter and set it in your
 local `sdkconfig`.
+
+## Continuous integration and releases
+
+Every push and pull request — including from forks — runs the same
+read-only CI workflow (`.github/workflows/ci.yml`, `contents: read`, no
+secrets, no `pull_request_target`):
+
+1. Host tests (`scripts/run-host-tests.sh`): the pure-logic suite plus
+   the OTA engine harness against a fake ESP-IDF layer.
+2. A clean firmware build from the tracked `sdkconfig.defaults` — no
+   `sdkconfig` in the tree — with the pinned ESP-IDF from
+   `.idf-version` (5.5.2) and `CMAKE_BUILD_TYPE=MinSizeRel`, the shipped
+   configuration.
+3. A formal-config gate (`scripts/verify-formal-config.sh`): the
+   generated config must have the ESP32-S3/16 MiB QIO target, rollback
+   on, `CONFIG_OTA_RELEASE_REPO` set to this formal repository, and
+   the development switches (LAN log mirror, unconfirmed push,
+   insecure TLS, AirPlay) off; the tracked defaults must select the
+   size optimization, and the effective compiler argv of the key
+   firmware TUs must end in `-Os` with `NDEBUG` still defined (a
+   cached `MinSizeRel` alone once let ESP-IDF's default `-Og` be the
+   effective flag, and a later bare `-O`/`-U` would undo either).
+4. Packaging and verification from that one build
+   (`scripts/package-release-assets.sh`,
+   `scripts/verify-release-assets.sh`): the device descriptor version
+   must equal `version.txt`, the app must fit the OTA slot, both
+   shapes must carry matching SHA-256 hashes, and each of the four
+   first-flash parts must pass its own format integrity (complete ESP
+   images, the canonical partition table, blank-or-valid otadata)
+   with the manifest binding offset/size/SHA-256 for exactly those
+   four parts. CI also runs the offline release-script tests and
+   cross-checks the real artifacts with ESP-IDF's own
+   `esptool`/`gen_esp32part`.
+
+CI uploads two run artifacts, retained 30 days: `layout_carousel-app`
+(`layout_carousel-<version>.bin` + `.sha256` — the single OTA app asset,
+never a bootloader or merged flash image) and
+`layout_carousel-firstflash` (`firstflash-<version>.zip` + `.sha256` —
+the four USB first-flash parts at `0x0`/`0x8000`/`0x10000`/`0x20000` with
+`firstflash-manifest.tsv`; no NVS image, no flash dump, no key file).
+When a run fails, the evidence is in that run's job log, at the failing
+step; the run summary lists the asset hashes when packaging succeeds.
+
+Publishing is separate and manual. A maintainer dispatches the
+`Release (draft only)` workflow (`release.yml`) from the default branch
+of this repository (`a9650615/esp32-rlcd-standalone`; the workflow
+proves the exact slug and the complete `refs/heads/<default>` ref and
+refuses anywhere else) with the name of an existing strict `vX.Y.Z` tag
+whose peeled commit is in the default branch's history and whose
+`version.txt` matches the tag. A read-only job re-proves that peeled
+SHA around its build and tests that exact commit; only a separate
+`contents: write` job, fed solely by the verified artifacts from the
+same run, re-proves the peeled tag and proves (by a complete
+releases listing under its push token, which can see drafts) that
+no release for the tag exists, immediately before creating a
+**draft** release — it never
+publishes, deletes, or overwrites a release, or moves the tag, and if
+the tag moved while the draft was created it fails and leaves the
+unpublished draft for manual disposition. No check can make a movable
+tag atomic with release creation, so the draft stays unpublished until
+the hardware acceptance gate in the
+[release runbook](docs/releases/release-runbook.md) passes on a real
+board and the maintainer re-verifies the tag's SHA and the flashed
+build's hashes; publishing is then an explicit act in the GitHub UI.
 
 ## First flash
 

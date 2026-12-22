@@ -12,10 +12,31 @@ acceptance checklist in
 ./scripts/bootstrap-idf.sh          # one-time ESP-IDF install
 ./scripts/idf.sh build              # firmware (ESP-IDF 5.5.2, LVGL 9.3.0)
 
-cmake -S tests/host -B build-host   # pure-logic host tests, no hardware
-cmake --build build-host --parallel
-ctest --test-dir build-host --output-on-failure
+./scripts/run-host-tests.sh build-host   # host + OTA-engine tests, no hardware
 ```
+
+## Continuous integration
+
+Every push and pull request (forks included) runs `.github/workflows/ci.yml`
+with a read-only token and no secrets. The same steps CI runs are the
+shared scripts, so reproduce failures locally before pushing:
+
+```bash
+./scripts/run-host-tests.sh build-host
+./scripts/idf.sh -B build-public -DCMAKE_BUILD_TYPE=MinSizeRel build
+./scripts/verify-formal-config.sh build-public
+./scripts/package-release-assets.sh build-public
+./scripts/verify-release-assets.sh dist "$(tr -d '[:space:]' < version.txt)"
+./tests/ci/test_release_scripts.sh   # offline tests for those scripts
+```
+
+The firmware step must start from a tree with no `sdkconfig` (CI asserts
+this): a leftover local `sdkconfig` makes the build quietly different
+from the shipped one. The packaged output (`dist/`) is gitignored build
+output — never commit it, and never attach a flash dump, NVS image, or
+key file to a pull request, issue, or release. Releases are maintainer
+drafts built only from an existing strict `vX.Y.Z` tag; see
+[`docs/releases/release-runbook.md`](docs/releases/release-runbook.md).
 
 Before your first flash of a board, take a full backup and keep it private
 (see "Before you flash anything" in [README.md](README.md)). Never commit
