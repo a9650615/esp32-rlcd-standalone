@@ -560,10 +560,10 @@ lv_obj_t* render_page(UiContext& context,
   if (page_shows_dots(page.id)) {
     page_dots(replacement, page_index, page_count,
               page_dots_band(local_bounds));
-  } else if (page.id == app_core::PageId::Settings) {
+  } else if (page_shows_button_hints(page.id)) {
     // The hint band is not decoration here. It is the only thing telling
     // anyone that KEY has stopped turning pages and started moving a cursor.
-    button_hints(replacement, page_dots_band(local_bounds),
+    button_hints(replacement, button_hints_band(local_bounds),
                  input_hints(InputContext::Menu));
   }
 #ifndef NDEBUG

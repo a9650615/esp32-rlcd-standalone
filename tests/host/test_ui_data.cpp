@@ -371,6 +371,16 @@ HOST_TEST(settings_layout_fits_and_rows_do_not_overlap) {
   EXPECT_TRUE(layout.status.bottom() <= content.bottom());
 }
 
+// The line that says what the buttons do is a line of text, not a row of dots:
+// it was drawn in the dots' 5 px strip and lost its lower half to the edge of
+// the page. It needs a full text line, and the list above has to leave it one.
+HOST_TEST(settings_leaves_a_whole_line_for_the_button_hints) {
+  const ui::Rect canvas = ui::safe_canvas();
+  const ui::Rect content =
+      ui::content_bounds(canvas, app_core::PageId::Settings);
+  EXPECT_TRUE(content.bottom() + ui::kSetupLineHeight <= canvas.bottom());
+}
+
 // battery_percent_trustworthy() used to live here, gating whether any of
 // the three battery displays printed a number at all. It is gone - the
 // charger's contribution is measured and subtracted upstream now, so there

@@ -612,6 +612,16 @@ constexpr bool page_shows_dots(app_core::PageId page) {
          page != app_core::PageId::Settings && page != app_core::PageId::Ota;
 }
 
+// Which pages end in a line saying what the buttons do there. The menu gives
+// them another meaning than turning pages, and that line is all that says so.
+constexpr bool page_shows_button_hints(app_core::PageId page) {
+  return page == app_core::PageId::Settings;
+}
+
+// A line of font_small() text, so as high as any other such line.
+inline constexpr int kButtonHintsHeight = kSetupLineHeight;
+inline constexpr int kButtonHintsGap = 2;
+
 // Height reserved along the bottom for the page dots, matching the gap the
 // tray leaves below itself so content is inset by the same amount top and
 // bottom.
@@ -634,6 +644,9 @@ constexpr Rect content_bounds(const Rect bounds, app_core::PageId page) {
     height -= kSystemTrayReservedHeight;
   }
   if (page_shows_dots(page)) height -= kPageDotsReservedHeight;
+  if (page_shows_button_hints(page)) {
+    height -= kButtonHintsHeight + kButtonHintsGap;
+  }
   return {bounds.x, top, bounds.width, height};
 }
 
@@ -643,6 +656,12 @@ constexpr Rect content_bounds(const Rect bounds, app_core::PageId page) {
 constexpr Rect page_dots_band(const Rect bounds) {
   return {bounds.x, bounds.bottom() - kPageDotSize, bounds.width,
           kPageDotSize};
+}
+
+// The button hints' line, against the same edge as the dots.
+constexpr Rect button_hints_band(const Rect bounds) {
+  return {bounds.x, bounds.bottom() - kButtonHintsHeight, bounds.width,
+          kButtonHintsHeight};
 }
 
 // Builds a TrayIndicators with exactly one active entry (slot 0, the given
@@ -815,7 +834,7 @@ static_assert(
     settings_layout_fits(
         content_bounds(safe_canvas(), app_core::PageId::Settings)),
     "every settings rect, including the status line, fits entirely inside "
-    "the tray-reduced content bounds");
+    "the content bounds, clear of the tray and of the button hints");
 static_assert(
     setup_layout(content_bounds(safe_canvas(), app_core::PageId::Setup))
             .qr.width == kSetupQrSize &&
