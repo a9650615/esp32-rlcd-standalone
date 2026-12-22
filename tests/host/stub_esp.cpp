@@ -10,6 +10,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <csetjmp>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -64,6 +66,9 @@ esp_flash_t* esp_flash_default_chip = &g_fake_default_chip;
 namespace {
 
 std::vector<std::string> g_log;
+// Its own lock: device code logs from the real-thread timer callback too.
+std::mutex g_device_log_mutex;
+std::vector<std::string> g_device_log;
 thread_local int g_current_task = 0;
 int64_t g_now_us = 0;
 bool g_tick_frozen = false;
@@ -198,6 +203,7 @@ namespace fake {
 
 void reset() {
   g_log.clear();
+  g_device_log.clear();
   g_sem_violations = 0;
   g_current_task = 0;
   g_now_us = 0;
@@ -263,6 +269,14 @@ void reset() {
 }
 
 const std::vector<std::string>& log() { return g_log; }
+
+bool device_log_contains(const std::string& needle) {
+  std::lock_guard<std::mutex> lock(g_device_log_mutex);
+  for (const auto& line : g_device_log) {
+    if (line.find(needle) != std::string::npos) return true;
+  }
+  return false;
+}
 
 int index_of(const std::string& needle) {
   for (size_t i = 0; i < g_log.size(); ++i) {
@@ -744,6 +758,16 @@ extern "C" void esp_restart(void) {
   // Real esp_restart never returns; the fake unwinds to the test's run
   // wrapper instead of letting device code continue past the restart.
   throw RestartSignal();
+}
+
+extern "C" void fake_device_log(const char* fmt, ...) {
+  char line[256];
+  va_list args;
+  va_start(args, fmt);
+  std::vsnprintf(line, sizeof(line), fmt, args);
+  va_end(args);
+  std::lock_guard<std::mutex> lock(g_device_log_mutex);
+  g_device_log.push_back(line);
 }
 
 // ------------------------------------------------------------------ timers
@@ -1440,6 +1464,11 @@ void hold_for(HoldId id, uint32_t ms) {
 void hold_until(HoldId id, uint64_t until_ms) {
   g_stub_policy.hold(id, until_ms);
   log_event("link_hold");
+}
+
+void lapse_in(HoldId id, uint32_t ms) {
+  g_stub_policy.lapse(id, stub_now_ms() + ms);
+  log_event("link_lapse");
 }
 
 void release(HoldId id) {

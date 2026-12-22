@@ -13,6 +13,7 @@
 
 #include "internal.hpp"
 #include "peer_alive.hpp"
+#include "push_preamble.hpp"
 
 #include "esp_wifi.h"  // stub: WIFI_MODE_STA for selective SDK failures
 
@@ -27,6 +28,7 @@
 #include <netinet/in.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -502,8 +504,61 @@ HOST_TEST(ota_peer_rst_with_body) {
     }
   }
   EXPECT_TRUE(gone);
+  EXPECT_TRUE(!wifi_provision::ota_peer_link_lost(ctx));  // the peer reset it
   ::close(accepted);
   ::close(listener);
+}
+
+// lwIP aborts every connection when the station loses its address, and the
+// reset it sends cannot leave a radio with no association. That is not "the
+// peer left": the pusher is still there and has been told nothing.
+HOST_TEST(connection_aborted_on_the_board_side_is_not_the_peer_leaving) {
+  wifi_provision::OtaPeerCtx ctx;
+  EXPECT_TRUE(!wifi_provision::ota_peer_link_lost(ctx));  // still open
+  ctx.ended = true;  // orderly close
+  EXPECT_TRUE(!wifi_provision::ota_peer_link_lost(ctx));
+  ctx.end_errno = ECONNRESET;
+  EXPECT_TRUE(!wifi_provision::ota_peer_link_lost(ctx));
+  for (const int error : {ECONNABORTED, ENOTCONN, EHOSTUNREACH}) {
+    ctx.end_errno = error;
+    EXPECT_TRUE(wifi_provision::ota_peer_link_lost(ctx));
+  }
+}
+
+// Every byte used to restart the clock, so a sender dripping the first 112
+// bytes held the only HTTP task and the write permit for over half an hour
+// without a prompt ever appearing.
+HOST_TEST(push_header_read_is_bounded_in_total_not_per_byte) {
+  int64_t now_us = 0;
+  uint8_t header[112];
+  std::size_t got = 0;
+  const auto result = wifi_provision::read_push_preamble(
+      header, sizeof(header), got,
+      [&](uint8_t* out, std::size_t) {
+        now_us += 19'000'000;
+        *out = 0xE9;
+        return 1;
+      },
+      [&] { return now_us; });
+  EXPECT_TRUE(result == wifi_provision::PreambleRead::TooSlow);
+  EXPECT_TRUE(now_us <= 80'000'000);
+
+  got = 0;
+  const auto silent = wifi_provision::read_push_preamble(
+      header, sizeof(header), got,
+      [&](uint8_t*, std::size_t) { now_us += 20'000'000; return -3; },
+      [&] { return now_us; });
+  EXPECT_TRUE(silent == wifi_provision::PreambleRead::TooSlow);
+  const auto closed = wifi_provision::read_push_preamble(
+      header, sizeof(header), got, [](uint8_t*, std::size_t) { return 0; },
+      [&] { return now_us; });
+  EXPECT_TRUE(closed == wifi_provision::PreambleRead::Closed);
+  const auto whole = wifi_provision::read_push_preamble(
+      header, sizeof(header), got,
+      [](uint8_t*, std::size_t want) { return static_cast<int>(want); },
+      [&] { return now_us; });
+  EXPECT_TRUE(whole == wifi_provision::PreambleRead::Complete);
+  EXPECT_EQ(got, sizeof(header));
 }
 
 // Each case runs in a forked child: wifi_provision's globals (and

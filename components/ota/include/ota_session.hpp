@@ -44,6 +44,25 @@ inline constexpr unsigned kOtaHoldMs = 15 * 60 * 1000;
 void hold_link();
 void release_link();
 
+// A push has a second demand of its own, from the first byte of the request to
+// the reply, because it still owes somebody an answer when the transfer (or the
+// wait for a button) is over.
+//
+// It ends by lapsing, never by being dropped: httpd's send returns when the
+// reply is in the TCP buffer, not when the pusher has it. The boot window and
+// the setup session both last exactly as long as the confirm window, so at the
+// 300 s timeout nothing else holds the link, and a release there made the shell
+// stop the radio with the 403 still queued - after 300 idle seconds the board
+// even has to ask for the pusher's MAC address again before it can transmit.
+// The pusher got no bytes and no close, and the board vanished from the network.
+//
+// A minute also covers a Wi-Fi drop during the wait: the board re-associates
+// instead of switching off, so the pusher can ask GET /ota what happened.
+inline constexpr unsigned kReplyLingerMs = 60 * 1000;
+void hold_push_link();
+// The push is over: link lapses after kReplyLingerMs, write permit is back.
+void end_push();
+
 // The one firmware-write permit, shared by every route that writes flash:
 // the URL pull (manual and verified), and the browser upload. Claimed at
 // operation start - before a download, before the confirmation prompt -
@@ -68,10 +87,9 @@ void release_link();
 //   * Release ONLY after the operation has failed AND its Session has
 //     been cleaned up (aborted/destroyed). Whoever releases follows the
 //     cleanup, on whichever task that is. On a route that still owes the
-//     peer an HTTP response, the response goes out BEFORE the link hold
-//     and the permit are released (send_then_release below): releasing
-//     first can power the radio down with the refusal still unsent, which
-//     is how a pusher came to see 0 bytes until its own timeout.
+//     peer an HTTP response, the response goes out BEFORE the permit is
+//     released, and the link stays up for a while after it
+//     (send_then_release below).
 //   * On success the permit is never released: every success path
 //     reboots, and holding it to the restart closes the window where a
 //     second request could start writing while the first image is armed
@@ -86,17 +104,13 @@ void release_link();
 bool claim_write_lock();
 void release_write_lock();
 
-// Sends a failure response to the peer, THEN releases the link hold and the
-// write permit, in that order. The caller destroys/aborts its Session
-// first (the permit contract above); this helper owns only the ordering
-// from there: response while the radio is still held up, releases after.
-// Routes whose peer is already known gone skip the send entirely and
-// release directly - sending into a dead socket only stalls the cleanup.
+// Sends a failure response to the peer, THEN ends the push (end_push above).
+// The caller destroys/aborts its Session first (the permit contract above);
+// this helper owns only the ordering from there.
 template <typename SendResponse>
 void send_then_release(SendResponse&& send_response) {
   send_response();
-  release_link();
-  release_write_lock();
+  end_push();
 }
 
 // Schedules a reboot `delay_ms` from now, for callers that must answer an

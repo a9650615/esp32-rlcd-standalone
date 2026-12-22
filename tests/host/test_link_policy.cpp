@@ -152,6 +152,21 @@ HOST_TEST(a_renewal_extends_and_never_shortens) {
   EXPECT_TRUE(!p.decide(20 * 1000).link_up);
 }
 
+// Ending a demand without cutting it: unlike a renewal this may only shorten,
+// and it never creates a demand nobody has.
+HOST_TEST(a_lapse_shortens_a_hold_and_never_extends_or_creates_one) {
+  Policy p;
+  const int h = p.add_hold("x", Need::Online);
+  p.lapse(h, 60 * 1000);
+  EXPECT_TRUE(!p.held(h, 0));
+  p.hold(h, 900 * 1000);
+  p.lapse(h, 60 * 1000);
+  EXPECT_TRUE(p.held(h, 59 * 1000));
+  EXPECT_TRUE(!p.held(h, 60 * 1000));
+  p.lapse(h, 120 * 1000);
+  EXPECT_TRUE(!p.held(h, 60 * 1000));
+}
+
 HOST_TEST(streaming_is_only_asked_for_by_a_streaming_hold) {
   Policy p;
   const int online = p.add_hold("log", Need::Online);

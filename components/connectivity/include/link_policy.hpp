@@ -79,6 +79,10 @@ class Policy {
   // its own; a longer existing deadline is kept, so a short renewal never
   // shortens a hold that was asked to last.
   void hold(int hold, Ms until);
+  // The other way round: ends a live hold no later than `until`. Never extends
+  // it and never creates one. For an owner that is finished but whose last
+  // bytes still have to leave the board.
+  void lapse(int hold, Ms until);
   void release(int hold);
   bool held(int hold, Ms now) const;
   // Whether any hold other than `except` is in force. For a driver ending

@@ -28,10 +28,12 @@
 #include "ota_image.hpp"
 #include "ota_offer.hpp"
 #include "ota_pull.hpp"
+#include "ota_push_outcome.hpp"
 #include "ota_release_trust.hpp"
 #include "ota_release.hpp"
 #include "ota_session.hpp"
 #include "peer_alive.hpp"
+#include "push_preamble.hpp"
 #include "wifi_provision.hpp"
 
 #include <memory>
@@ -473,6 +475,16 @@ esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
 // The peer-liveness probe itself lives in peer_alive.cpp (shared with its
 // host socketpair test); portal only owns the socket it points at.
 
+// Every refusal of a push that holds the write permit leaves through here.
+void refuse_push(httpd_req_t* req, httpd_err_code_t status, const char* reason) {
+  ota::send_then_release([&] {
+    const esp_err_t sent = httpd_resp_send_err(req, status, reason);
+    if (sent != ESP_OK) {
+      ESP_LOGE(kTag, "POST /ota -> refusal not sent: %s", esp_err_to_name(sent));
+    }
+  });
+}
+
 // Streams the request body straight into the inactive OTA slot. No multipart
 // parsing and no staging file: this device has neither the RAM to hold a
 // 1.5 MB image nor a filesystem to spill it to, so the bytes go from socket to
@@ -486,25 +498,21 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
   // The shared firmware-write lock (ota_session.hpp), claimed at entry -
   // before the confirmation wait - so this upload can never run against
   // a pull (or a second upload) writing the same slot. Every failure
-  // return below releases it only after its Session is destroyed
-  // (ScopedSession::destroy - destructor, link hold and all) and, where a
-  // peer is still there to hear it, after the failure response is sent
-  // (ota::send_then_release); the success return deliberately does not
-  // release, because the scheduled restart reboots within moments and
-  // the permit is held to the reset.
+  // return below gives it back only after its Session is destroyed
+  // (ScopedSession::destroy - destructor, link hold and all) and after the
+  // failure response is sent (refuse_push); the success return deliberately
+  // does not, because the scheduled restart reboots within moments and the
+  // permit is held to the reset.
   if (!ota::claim_write_lock()) {
     ESP_LOGW(kTag, "POST /ota -> refused: a firmware write is in progress");
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                         "Device busy; a firmware write is in progress");
     return ESP_OK;
   }
-  // The link must survive the confirmation wait below (up to
-  // kOtaConfirmTimeoutMs) before any Session exists to hold it: without
-  // this, a linger/operator lapse during the wait radios off under a
-  // prompt the user is about to answer. Released on every failure exit
-  // below, after Session cleanup where one exists - the same slot the
-  // Session itself holds, so the releases compose idempotently.
-  ota::hold_link();
+  // The push's own link demand: it covers the confirmation wait, when no
+  // Session exists yet, and the reply, when none exists any more. Ended by
+  // ota::end_push() on every failure exit; on success it lasts to the reboot.
+  ota::hold_push_link();
   // Held across the confirmation so the bytes already off the wire are fed to
   // the Session once it exists. They must reach flash exactly once - the same
   // rule PrefixInspector follows internally.
@@ -553,27 +561,30 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     //
     // It also means a file that is not firmware at all is refused without
     // putting a prompt on the panel for someone to walk over and answer.
-    while (preamble_len < ota::kImagePrefixBytes &&
-           preamble_len < req->content_len) {
-      const int received = recv_with_bounded_retry(
-          req, reinterpret_cast<char*>(preamble) + preamble_len,
-          ota::kImagePrefixBytes - preamble_len);
-      if (received <= 0) {
-        ESP_LOGE(kTag, "POST /ota -> transfer died before the header arrived");
-        ota::release_link();
-        ota::release_write_lock();
-        return ESP_FAIL;
-      }
-      preamble_len += static_cast<std::size_t>(received);
+    const std::size_t declared = static_cast<std::size_t>(req->content_len);
+    const PreambleRead read = read_push_preamble(
+        preamble, std::min<std::size_t>(ota::kImagePrefixBytes, declared),
+        preamble_len,
+        [req](uint8_t* out, std::size_t want) {
+          return httpd_req_recv(req, reinterpret_cast<char*>(out), want);
+        },
+        [] { return esp_timer_get_time(); });
+    if (read == PreambleRead::TooSlow) {
+      ESP_LOGE(kTag, "POST /ota -> image header did not arrive in time");
+      refuse_push(req, HTTPD_408_REQ_TIMEOUT, "Image header arrived too slowly");
+      return ESP_FAIL;  // close: the rest of the body is still in flight
+    }
+    if (read == PreambleRead::Closed) {
+      ESP_LOGE(kTag, "POST /ota -> transfer died before the header arrived");
+      ota::end_push();
+      return ESP_FAIL;
     }
     const ota::ImageInfo info =
         ota::inspect_image_prefix(preamble, preamble_len);
     if (info.verdict != ota::ImageVerdict::Ok) {
       const char* reason = ota::image_verdict_message(info.verdict);
       ESP_LOGE(kTag, "POST /ota -> refused before prompting: %s", reason);
-      ota::send_then_release([&] {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
-      });
+      refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
     }
 
@@ -616,10 +627,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     // back into httpd's stream and would silently corrupt the upload.
     if (!peer_ctx.reserve_drained(128)) {
       ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
-      ota::send_then_release([&] {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                            "out of memory");
-      });
+      refuse_push(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
       return ESP_OK;
     }
     const int64_t pull_deadline_us = esp_timer_get_time() + 1000000;
@@ -634,10 +642,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       }
       if (!peer_ctx.append_drained(&byte, 1)) {
         ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
-        ota::send_then_release([&] {
-          httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                              "out of memory");
-        });
+        refuse_push(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
         return ESP_OK;
       }
     }
@@ -646,10 +651,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                "POST /ota -> peer sent more than the declared length "
                "(%zu staged of %zu drained)",
                peer_ctx.drained_len, peer_ctx.drained_total);
-      ota::send_then_release([&] {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "upload exceeds declared length");
-      });
+      refuse_push(req, HTTPD_400_BAD_REQUEST, "upload exceeds declared length");
       return ESP_OK;
     }
 
@@ -671,30 +673,25 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       notice.version = info.version;
       set_ota(notice);
     }
+    const uint32_t waited_ms = 0;
     const ota::ConfirmResult answer = ota::ConfirmResult::Accepted;
 #else
     peer_ctx.sock = sock;
-    const ota::ConfirmResult answer = ota::request_confirm(
-        peer, info.version, kOtaConfirmTimeoutMs, &ota_peer_alive, &peer_ctx);
+    uint32_t waited_ms = 0;
+    const ota::ConfirmResult answer =
+        ota::request_confirm(peer, info.version, kOtaConfirmTimeoutMs,
+                             &ota_peer_alive, &peer_ctx, &waited_ms);
 #endif
     if (answer != ota::ConfirmResult::Accepted) {
-      if (answer == ota::ConfirmResult::Disconnected) {
-        // The peer already went away mid-wait: nobody is left to send the
-        // refusal to, and sending into a dead socket only stalls cleanup.
-        // Release the hold, the permit and (inside request_confirm) the
-        // prompt at once, and let httpd close the request.
-        ESP_LOGW(kTag, "POST /ota -> peer left during confirmation; released");
-        ota::release_link();
-        ota::release_write_lock();
-        return ESP_OK;
-      }
-      ESP_LOGW(kTag, "POST /ota -> not confirmed at the board");
-      ota::send_then_release([&] {
-        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
-                            "Not confirmed on the device");
-      });
+      ota::finish_unaccepted_push(
+          answer, ota_peer_link_lost(peer_ctx), waited_ms, peer_ctx.end_errno,
+          [req](const char* reason) {
+            return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, reason) ==
+                   ESP_OK;
+          });
       return ESP_OK;
     }
+    ota::record_push({ota::PushOutcome::Accepted, waited_ms, false});
     // Accepted, but the probe counted more body bytes than the declared
     // length allows for during the wait: a protocol violation, not a
     // disconnect (the peer is still there to hear it). Reply first, then
@@ -705,10 +702,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                "POST /ota -> peer sent more than the declared length "
                "(%zu staged of %zu drained)",
                peer_ctx.drained_len, peer_ctx.drained_total);
-      ota::send_then_release([&] {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "upload exceeds declared length");
-      });
+      refuse_push(req, HTTPD_400_BAD_REQUEST, "upload exceeds declared length");
       return ESP_OK;
     }
   }
@@ -736,9 +730,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
-      ota::send_then_release([&] {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
-      });
+      refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
     }
     remaining -= preamble_len;
@@ -757,9 +749,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
-      ota::send_then_release([&] {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
-      });
+      refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
     }
     // Saturating: staged bytes are bounded by the stash limit (which the
@@ -776,13 +766,11 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> transfer died with %u bytes left",
                static_cast<unsigned>(remaining));
       // Destroy the Session before releasing the permit: the permit's
-      // contract is cleanup first (abort + destructor + link hold),
-      // then release - a destructor left to return-time would run
-      // after the permit is already back.
+      // contract is cleanup first, then release - a destructor left to
+      // return-time would run after the permit is already back.
       session.destroy();
       report_ota_failure("Upload interrupted");
-      ota::release_link();
-      ota::release_write_lock();
+      ota::end_push();
       return ESP_FAIL;
     }
     const esp_err_t written =
@@ -794,9 +782,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
       session.destroy();
-      ota::send_then_release([&] {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
-      });
+      refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
       return ESP_OK;
     }
     remaining -= static_cast<std::size_t>(received);
@@ -822,9 +808,7 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     ESP_LOGE(kTag, "POST /ota -> %s (%s)", reason, esp_err_to_name(finished));
     report_ota_failure(reason);
     session.destroy();
-    ota::send_then_release([&] {
-      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
-    });
+    refuse_push(req, HTTPD_400_BAD_REQUEST, reason);
     return ESP_OK;
   }
 
@@ -1043,6 +1027,20 @@ const httpd_uri_t kUpdateGet = {"/update", HTTP_GET, update_get_handler,
                                 nullptr};
 const httpd_uri_t kUpdatePost = {"/update", HTTP_POST, update_post_handler,
                                  nullptr};
+// What became of the last push, for a pusher whose connection did not survive
+// to carry the answer. No password: it names no network, address or secret.
+esp_err_t ota_status_get_handler(httpd_req_t* req) {
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_sendstr(
+      req, ota::push_report_text(
+               ota::last_push(),
+               static_cast<uint64_t>(esp_timer_get_time() / 1000),
+               static_cast<int>(esp_reset_reason()))
+               .c_str());
+  return ESP_OK;
+}
+
+const httpd_uri_t kOtaGet = {"/ota", HTTP_GET, ota_status_get_handler, nullptr};
 const httpd_uri_t kOtaPost = {"/ota", HTTP_POST, ota_post_handler, nullptr};
 const httpd_uri_t kOtaUrlPost = {"/ota-url", HTTP_POST, ota_url_post_handler,
                                  nullptr};
@@ -1388,7 +1386,7 @@ void portal_start() {
   // registration past the limit fails by returning an error rather than by
   // complaining, so a route added as the ninth would simply 404 with nothing
   // to explain why.
-  config.max_uri_handlers = 14;
+  config.max_uri_handlers = 16;
   // A firmware upload holds the socket for the length of the transfer, and a
   // release check waits on GitHub's TLS handshake.
   config.recv_wait_timeout = 20;
@@ -1410,6 +1408,7 @@ void portal_start() {
   }
 
   const httpd_uri_t* routes[] = {&kRootGet,    &kRootPost,  &kOtaPost,
+                                 &kOtaGet,
                                  &kOtaUrlPost, &kUpdateGet, &kUpdatePost,
                                  &kUpdateInstallPost,
 #ifndef NDEBUG

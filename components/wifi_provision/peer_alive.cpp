@@ -74,7 +74,9 @@ OtaPeerCtx::OtaPeerCtx(OtaPeerCtx&& other) noexcept
       drained_limit(std::exchange(other.drained_limit,
                                   std::numeric_limits<std::size_t>::max())),
       drained_total(std::exchange(other.drained_total, 0)),
-      discard_buf(std::exchange(other.discard_buf, nullptr)) {}
+      discard_buf(std::exchange(other.discard_buf, nullptr)),
+      ended(std::exchange(other.ended, false)),
+      end_errno(std::exchange(other.end_errno, 0)) {}
 
 OtaPeerCtx& OtaPeerCtx::operator=(OtaPeerCtx&& other) noexcept {
   if (this != &other) {
@@ -87,6 +89,8 @@ OtaPeerCtx& OtaPeerCtx::operator=(OtaPeerCtx&& other) noexcept {
                                   std::numeric_limits<std::size_t>::max());
     drained_total = std::exchange(other.drained_total, 0);
     discard_buf = std::exchange(other.discard_buf, nullptr);
+    ended = std::exchange(other.ended, false);
+    end_errno = std::exchange(other.end_errno, 0);
   }
   return *this;
 }
@@ -148,6 +152,8 @@ bool ota_peer_alive(void* ctx) {
   socklen_t error_len = sizeof(so_error);
   if (getsockopt(peer.sock, SOL_SOCKET, SO_ERROR, &so_error, &error_len) == 0 &&
       so_error != 0) {
+    peer.ended = true;
+    peer.end_errno = so_error;
     return false;
   }
   // Drain whatever is buffered, in wire order, until the socket has no
@@ -188,6 +194,7 @@ bool ota_peer_alive(void* ctx) {
       continue;
     }
     if (received == 0) {
+      peer.ended = true;
       return false;  // EOF: the peer closed its side (behind any body)
     }
     // EINTR must not read as a loss: a signal landed during the drain,
@@ -199,8 +206,14 @@ bool ota_peer_alive(void* ctx) {
         errno == EBADF || errno == ENOTSOCK) {
       return true;
     }
-    return false;  // hard socket error (ECONNRESET class): peer gone
+    peer.ended = true;
+    peer.end_errno = errno;
+    return false;  // hard socket error: the connection is gone
   }
+}
+
+bool ota_peer_link_lost(const OtaPeerCtx& peer) {
+  return peer.ended && peer.end_errno != 0 && peer.end_errno != ECONNRESET;
 }
 
 }  // namespace wifi_provision

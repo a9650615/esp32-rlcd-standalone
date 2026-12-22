@@ -62,6 +62,11 @@ void Policy::hold(int hold, Ms until) {
   h.active = true;
 }
 
+void Policy::lapse(int hold, Ms until) {
+  if (hold < 0 || hold >= hold_count_ || !holds_[hold].active) return;
+  holds_[hold].until_ms = std::min(holds_[hold].until_ms, until);
+}
+
 void Policy::release(int hold) {
   if (hold < 0 || hold >= hold_count_) return;
   holds_[hold].active = false;

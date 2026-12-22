@@ -41,6 +41,24 @@ void hold_link() { connectivity::hold_for(ota_hold_id(), kOtaHoldMs); }
 void release_link() { connectivity::release(ota_hold_id()); }
 
 namespace {
+connectivity::HoldId push_hold_id() {
+  static const connectivity::HoldId id =
+      connectivity::add_hold("ota_push", connectivity::Need::Online);
+  return id;
+}
+}  // namespace
+
+void hold_push_link() { connectivity::hold_for(push_hold_id(), kOtaHoldMs); }
+
+void end_push() {
+  // Re-taken first: a transfer longer than kOtaHoldMs has outlived the demand
+  // taken at the start, and a lapse cannot revive it.
+  connectivity::hold_for(push_hold_id(), kReplyLingerMs);
+  connectivity::lapse_in(push_hold_id(), kReplyLingerMs);
+  release_write_lock();
+}
+
+namespace {
 SemaphoreHandle_t write_permit() {
   // See claim_write_lock()'s contract in the header for why this is a
   // binary semaphore and not a mutex: the claiming and releasing tasks

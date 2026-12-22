@@ -324,6 +324,14 @@ void hold_until(HoldId id, uint64_t until_ms) {
   wake_task();
 }
 
+void lapse_in(HoldId id, uint32_t ms) {
+  {
+    Lock lock;
+    g_policy.lapse(id, now_ms() + ms);
+  }
+  wake_task();
+}
+
 void release(HoldId id) {
   {
     Lock lock;

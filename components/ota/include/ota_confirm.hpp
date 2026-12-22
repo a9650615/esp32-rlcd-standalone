@@ -19,10 +19,8 @@ enum class ConfirmResult : uint8_t {
   Accepted,
   Rejected,
   TimedOut,
-  // The peer went away mid-wait (its probe reported the connection gone).
-  // Distinct from TimedOut so the caller can skip sending a response into a
-  // dead socket and release the link hold and screen at once instead of
-  // parking for the rest of the window.
+  // The connection ended mid-wait (its probe reported it gone), from either
+  // side: the pusher closed it, or the board lost its Wi-Fi.
   Disconnected,
 };
 
@@ -47,13 +45,16 @@ using ConfirmPeerAlive = bool (*)(void* ctx);
 // reported gone, or the timeout elapses. `peer` is shown on the prompt so
 // the answer is about a specific request rather than an abstract one.
 //
+// `waited_ms`, when given, receives how long the wait really took.
+//
 // One at a time: a second call while another is pending is rejected outright
 // rather than queued, so two pushes cannot race for one confirmation.
 ConfirmResult request_confirm(const std::string& peer,
                               const std::string& version,
                               uint32_t timeout_ms,
                               ConfirmPeerAlive peer_alive = nullptr,
-                              void* peer_ctx = nullptr);
+                              void* peer_ctx = nullptr,
+                              uint32_t* waited_ms = nullptr);
 
 // True while a prompt is on screen. The input layer checks this to know that
 // the buttons currently mean yes and no.

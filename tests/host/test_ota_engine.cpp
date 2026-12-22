@@ -15,6 +15,7 @@
 #include "ota_image.hpp"
 #include "ota_offer.hpp"
 #include "ota_pull.hpp"
+#include "ota_push_outcome.hpp"
 #include "ota_release.hpp"
 #include "ota_release_trust.hpp"
 #include "ota_session.hpp"
@@ -1051,15 +1052,12 @@ void test_confirm_timeout_uses_elapsed_time_not_slice_count() {
   CHECK(!ota::confirm_pending(), "nothing pending after timeout");
 }
 
-// The window must be measured on the esp_timer monotonic clock, not on
-// FreeRTOS ticks: under tickless idle the kernel tick is suspended during
-// light sleep and only compensated when the idle task processes the wake,
-// so a tick-measured window can stretch indefinitely while the board
-// sleeps between slices - the field failure where an idle-open peer got
-// no answer at 400 s into a 300 s window. Freeze the tick counter (the
-// esp_timer clock keeps advancing through the takes): the wait must still
-// time out on the wall clock. flip_at bounds the probe calls so a
-// tick-bound wait terminates as Disconnected instead of looping forever.
+// The window is measured on esp_timer, not on FreeRTOS ticks. A guard on the
+// choice of clock only: the fake take returns while the tick is frozen, which
+// a real one cannot, and IDF makes up the ticks slept through on every wake.
+// This was not the cause of the unanswered 300 s pushes - see
+// radio_stays_up_long_enough_to_deliver_a_push_refusal for that. flip_at
+// bounds the probe calls so a tick-bound wait ends instead of looping forever.
 void test_confirm_timeout_uses_wall_clock_when_ticks_stall() {
   reset_confirm_test();
   fake::set_tick_frozen(true);
@@ -1087,6 +1085,94 @@ void test_confirm_reject_path() {
   CHECK(!ota::confirm_pending(), "nothing pending after the reject");
 }
 
+// Every way out of the wait says so with the time actually waited: "300 s and
+// no answer" could not be told apart from a stretched wait without it.
+void test_confirm_exits_log_and_report_the_time_waited() {
+  struct Case { int answer_at; bool answer; int flip_at; const char* line; };
+  const Case cases[] = {{3, true, -1, "accepted after 300 ms"},
+                        {3, false, -1, "rejected after 300 ms"},
+                        {-1, false, 5, "connection ended after 500 ms"},
+                        {-1, false, -1, "timed out unanswered after 2000 ms"}};
+  for (const Case& c : cases) {
+    reset_confirm_test();
+    AliveCtx ctx;
+    ctx.answer_at = c.answer_at;
+    ctx.answer_value = c.answer;
+    ctx.flip_at = c.flip_at;
+    uint32_t waited_ms = 0;
+    (void)ota::request_confirm("192.0.2.10", "0.1.63", 2'000, &alive_probe,
+                               &ctx, &waited_ms);
+    CHECK(fake::device_log_contains(c.line), c.line);
+    CHECK(waited_ms > 0, "the caller learns the time waited");
+  }
+}
+
+// The stretch line sat after the deadline check, so the one stretch that
+// mattered - past the deadline - left the loop without printing it.
+void test_confirm_logs_a_stretch_that_crosses_the_deadline() {
+  reset_confirm_test();
+  AliveCtx ctx;
+  ctx.clock_jump_at = 3;
+  ctx.clock_jump_to_us = 400'000'000;
+  const ota::ConfirmResult result =
+      ota::request_confirm("192.0.2.10", "0.1.63", 300'000, &alive_probe, &ctx);
+  CHECK(result == ota::ConfirmResult::TimedOut, "still ends as a timeout");
+  CHECK(fake::device_log_contains("confirm wait stalled"),
+        "a stall past the deadline is logged");
+}
+
+// No way out of the wait may be silent: each attempts the 403, says on the log
+// whether it went out, leaves a result GET /ota can return, keeps the link up
+// for delivery and gives the permit back.
+void test_every_unaccepted_push_answers_and_leaves_a_result() {
+  struct Case {
+    ota::ConfirmResult result; bool link_lost; bool send_ok;
+    ota::PushOutcome outcome; const char* text;
+  };
+  const Case cases[] = {
+      {ota::ConfirmResult::Rejected, false, true,
+       ota::PushOutcome::Rejected, "last_push=rejected"},
+      {ota::ConfirmResult::TimedOut, false, true,
+       ota::PushOutcome::TimedOut, "last_push=timed-out"},
+      {ota::ConfirmResult::Disconnected, false, false,
+       ota::PushOutcome::PeerClosed, "last_push=peer-closed"},
+      {ota::ConfirmResult::Disconnected, true, false,
+       ota::PushOutcome::LinkLost, "last_push=link-lost"}};
+  for (const Case& c : cases) {
+    fake::reset();
+    CHECK(ota::claim_write_lock(), "permit claimed");
+    ota::hold_push_link();
+    int sends = 0;
+    bool permit_held_during_send = false;
+    ota::finish_unaccepted_push(c.result, c.link_lost, 1234, 113,
+                                [&](const char* reason) {
+      ++sends;
+      permit_held_during_send = !ota::claim_write_lock();
+      CHECK(std::strstr(reason, "Not confirmed on the device") != nullptr,
+            "the refusal names the reason");
+      return c.send_ok;
+    });
+    CHECK(sends == 1, "every exit attempts exactly one reply");
+    CHECK(permit_held_during_send, "the permit is held until the reply is out");
+    const ota::PushReport report = ota::last_push();
+    CHECK(report.outcome == c.outcome, c.text);
+    CHECK(report.waited_ms == 1234 && report.reply_sent == c.send_ok,
+          "the result keeps the time and whether the reply went out");
+    const std::string text = ota::push_report_text(report, 61'000, 4);
+    CHECK(text.find(c.text) != std::string::npos, "the text names the outcome");
+    CHECK(text.find("uptime_s=61\n") != std::string::npos &&
+              text.find("reset_reason=4\n") != std::string::npos,
+          "a reboot during the wait is visible too");
+    CHECK(fake::device_log_contains(c.send_ok ? "403 sent" : "403 NOT sent"),
+          "the log says whether the reply went out");
+    CHECK(fake::log_count("link_lapse") == 1 &&
+              fake::log_count("link_release") == 0,
+          "the link lapses later instead of being dropped behind the reply");
+    CHECK(ota::claim_write_lock(), "permit is back");
+    ota::release_write_lock();
+  }
+}
+
 // Hardware failure this pins: every failure exit released the Wi-Fi hold
 // (and the write permit) BEFORE sending the HTTP response, so on an idle
 // radio the refusal could be queued to a link that had just powered down
@@ -1095,19 +1181,19 @@ void test_confirm_reject_path() {
 void test_send_then_release_sends_before_releasing() {
   fake::reset();
   CHECK(ota::claim_write_lock(), "permit claimed");
-  ota::hold_link();
-  const int releases_before = fake::log_count("link_release");
+  ota::hold_push_link();
+  const int lapses_before = fake::log_count("link_lapse");
   const int gives_before = fake::log_count("sem_give");
   bool released_during_send = false;
   ota::send_then_release([&] {
     released_during_send =
-        fake::log_count("link_release") > releases_before ||
+        fake::log_count("link_lapse") > lapses_before ||
         fake::log_count("sem_give") > gives_before;
   });
   CHECK(!released_during_send,
         "response is sent while the link hold and permit are still held");
-  CHECK(fake::log_count("link_release") == releases_before + 1,
-        "link hold released after the response");
+  CHECK(fake::log_count("link_lapse") == lapses_before + 1,
+        "link hold set to lapse after the response");
   CHECK(fake::log_count("sem_give") == gives_before + 1,
         "write permit released after the response");
   CHECK(fake::semaphore_violations() == 0, "no semaphore violations");
@@ -1153,6 +1239,9 @@ int main() {
   test_confirm_timeout_uses_elapsed_time_not_slice_count();
   test_confirm_timeout_uses_wall_clock_when_ticks_stall();
   test_confirm_reject_path();
+  test_confirm_exits_log_and_report_the_time_waited();
+  test_confirm_logs_a_stretch_that_crosses_the_deadline();
+  test_every_unaccepted_push_answers_and_leaves_a_result();
   test_send_then_release_sends_before_releasing();
   std::printf("ota_engine: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

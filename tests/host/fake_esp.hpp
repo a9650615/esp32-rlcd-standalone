@@ -14,6 +14,8 @@ void reset();  // Clears script, log, counters, failure injection. Semaphores re
 
 const std::vector<std::string>& log();
 bool log_contains(const std::string& needle);
+// ESP_LOGE/ESP_LOGW lines the device code printed since reset().
+bool device_log_contains(const std::string& needle);
 int log_count(const std::string& needle);
 int index_of(const std::string& needle);  // -1 when absent
 

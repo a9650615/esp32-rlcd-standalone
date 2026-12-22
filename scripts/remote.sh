@@ -160,10 +160,14 @@ case "${1:-}" in
     # eyes on the panel, that is indistinguishable from a deployment, and it is
     # how a caller ends up believing firmware is running that never left the
     # machine.
-    if ! curl --fail-with-body -sS --max-time 420 \
+    # Keepalive: if the board's Wi-Fi drops during the wait nothing is ever sent
+    # on this connection again; the probes are what find that out.
+    if ! curl --fail-with-body -sS --max-time 420 --keepalive-time 15 \
          -X POST --data-binary "@$bin" "http://$ip:$upload_port/ota"; then
       echo >&2
       echo "push did NOT install - the board is still on its previous firmware" >&2
+      echo "what the board says about it (GET /ota):" >&2
+      curl -sS -m 10 "http://$ip:$upload_port/ota" >&2 || true
       exit 1
     fi
     echo

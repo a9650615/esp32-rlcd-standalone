@@ -12,6 +12,7 @@ idf_component_register(
         "ota_release.cpp"
         "ota_device_profile.cpp"
         "ota_confirm.cpp"
+        "ota_push_outcome.cpp"
     INCLUDE_DIRS
         "include"
     REQUIRES

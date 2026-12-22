@@ -75,6 +75,7 @@ esp_err_t start(const LinkDriver& driver);
 //   hold()      - I need the link until I say otherwise.
 //   hold_for()  - I need it for this long; renewing extends, never shortens.
 //   release()   - I no longer need it; harmless if I never did.
+//   lapse_in()  - I am done, but let it go only after this long.
 // hold_for() is what a holder uses when "I no longer need it" might never be
 // said, so that a missed release costs a lapse and not a dead battery.
 void hold(HoldId id);
@@ -84,6 +85,7 @@ void hold_for(HoldId id, uint32_t ms);
 // now + TTL, so one deadline has exactly one expiry everywhere it is
 // mirrored. Policy semantics still apply: renewing never shortens.
 void hold_until(HoldId id, uint64_t until_ms);
+void lapse_in(HoldId id, uint32_t ms);
 void release(HoldId id);
 // Whether a hold is currently in force (taken and not yet lapsed/released).
 bool hold_active(HoldId id);

@@ -177,6 +177,15 @@ add_executable(test_connectivity_shell
     stub_esp.cpp
     ../../components/connectivity/connectivity.cpp
     ../../components/connectivity/link_policy.cpp
+    # The push's own link demand, so "the reply is out" and "the radio may go"
+    # are tested against the shell that actually switches the radio off.
+    ../../components/ota/ota_session.cpp
+    ../../components/ota/ota_device_profile.cpp
+    ../../components/ota/ota_image.cpp
+    ../../components/ota/ota_prefix.cpp
+    ../../components/ota/ota_quiesce.cpp
+    ../../components/ota/ota_version.cpp
+    ../../components/ota/ota_release_trust.cpp
 )
 target_compile_definitions(test_connectivity_shell PRIVATE
     HOST_NO_STUB_CONNECTIVITY
@@ -187,8 +196,11 @@ target_include_directories(test_connectivity_shell PRIVATE
     ../../components/connectivity
     ../../components/connectivity/include
     ../../components/wifi_config/include
+    ../../components/ota/include
+    ../../components/app_core/include
     ${CJSON_DIR}
 )
+target_compile_options(test_connectivity_shell PRIVATE -include sdkconfig.h)
 add_test(NAME connectivity_shell COMMAND test_connectivity_shell)
 
 add_executable(test_ota_engine
@@ -197,6 +209,7 @@ add_executable(test_ota_engine
     ../../components/connectivity/link_policy.cpp
     ../../components/ota/ota_session.cpp
     ../../components/ota/ota_confirm.cpp
+    ../../components/ota/ota_push_outcome.cpp
     ../../components/ota/ota_pull.cpp
     ../../components/ota/ota_release.cpp
     ../../components/ota/ota_offer.cpp

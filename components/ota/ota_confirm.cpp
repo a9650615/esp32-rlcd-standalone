@@ -1,6 +1,7 @@
 #include "ota_confirm.hpp"
 
 #include <atomic>
+#include <cinttypes>
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -20,6 +21,7 @@ constexpr char kTag[] = "ota";
 // panel state does not depend on a single publish surviving.
 constexpr uint32_t kSliceMs = 100;
 constexpr uint32_t kRepublishMs = 1000;
+constexpr int64_t kStallUs = 5'000'000;
 
 SemaphoreHandle_t g_answered = nullptr;
 std::atomic<bool> g_pending{false};
@@ -47,7 +49,8 @@ ConfirmResult request_confirm(const std::string& peer,
                               const std::string& version,
                               uint32_t timeout_ms,
                               ConfirmPeerAlive peer_alive,
-                              void* peer_ctx) {
+                              void* peer_ctx,
+                              uint32_t* waited_ms) {
   if (g_answered == nullptr) {
     // Binary rather than counting: an answer that arrives with nothing waiting
     // must not be banked and applied to the next request.
@@ -71,88 +74,63 @@ ConfirmResult request_confirm(const std::string& peer,
   ESP_LOGW(kTag, "update offered by %s (version %s); waiting for the board",
            peer.c_str(), version.empty() ? "unknown" : version.c_str());
 
+  // Measured on esp_timer, the clock every other deadline here uses, and never
+  // by counting slices: counting stretches the window by every late slice.
   ConfirmResult result = ConfirmResult::TimedOut;
-  if (timeout_ms == 0) {
-    // Zero-length window: one poll, as the old single take(0) did.
-    if (xSemaphoreTake(g_answered, 0) == pdTRUE) {
+  const int64_t start_us = esp_timer_get_time();
+  int64_t last_us = start_us;
+  uint32_t elapsed_ms = 0;
+  uint32_t next_republish_ms = kRepublishMs;
+  while (true) {
+    const bool answered =
+        xSemaphoreTake(g_answered, timeout_ms == 0
+                                       ? 0
+                                       : pdMS_TO_TICKS(kSliceMs)) == pdTRUE;
+    const int64_t now_us = esp_timer_get_time();
+    elapsed_ms = now_us <= start_us
+                     ? 0
+                     : static_cast<uint32_t>((now_us - start_us) / 1000);
+    // Before any way out of the loop: a stall that crosses the deadline is the
+    // one that matters. Covers the whole lap - prompt, probe and take.
+    if (now_us - last_us > kStallUs) {
+      ESP_LOGW(kTag, "confirm wait stalled for %" PRId64 " ms (elapsed %" PRIu32
+               " ms)", (now_us - last_us) / 1000, elapsed_ms);
+    }
+    last_us = now_us;
+    if (answered) {
       result = g_accepted.load(std::memory_order_acquire)
                    ? ConfirmResult::Accepted
                    : ConfirmResult::Rejected;
+      break;
     }
-  } else {
-    // Measure the window on the esp_timer monotonic clock - the same clock
-    // every other deadline in the system uses - never by counting slices
-    // and never on the FreeRTOS tick. Slice-counting stretches the
-    // deadline by every absorbed delay (the field failure where a 300 s
-    // window produced no answer at 420 s); the tick clock is suspended
-    // during tickless light sleep and only compensated when the idle task
-    // processes a wake, so a tick-measured window can stretch past its
-    // deadline while the board sleeps between slices (the field failure
-    // where an idle-open peer got no answer at 400 s). esp_timer is the
-    // light-sleep wake clock itself: it cannot be frozen by sleep.
-    const int64_t start_us = esp_timer_get_time();
-    uint32_t next_republish_ms = kRepublishMs;
-    while (true) {
-      const int64_t slice_start_us = esp_timer_get_time();
-      if (xSemaphoreTake(g_answered, pdMS_TO_TICKS(kSliceMs)) == pdTRUE) {
-        result = g_accepted.load(std::memory_order_acquire)
-                     ? ConfirmResult::Accepted
-                     : ConfirmResult::Rejected;
-        break;
-      }
-      const int64_t elapsed_us = esp_timer_get_time() - start_us;
-      const uint32_t elapsed_ms =
-          elapsed_us <= 0
-              ? 0
-              : static_cast<uint32_t>(elapsed_us / 1000);
-      if (elapsed_ms >= timeout_ms) {
-        result = ConfirmResult::TimedOut;
-        break;
-      }
-      if (peer_alive != nullptr && !peer_alive(peer_ctx)) {
-        result = ConfirmResult::Disconnected;
-        break;
-      }
-      if (elapsed_ms >= next_republish_ms) {
-        next_republish_ms += kRepublishMs;
-        if (g_prompt != nullptr) {
-          g_prompt(true, peer, version,
-                   remaining_s_for(timeout_ms, elapsed_ms));
-        }
-      }
-      // Observability for the field failures above: a slice that returns
-      // seconds late names which mechanism stretched (take, probe or
-      // prompt publish) on the next reproduction instead of leaving a
-      // silent stall. One line per stretched slice, never per slice.
-      const int64_t slice_us = esp_timer_get_time() - slice_start_us;
-      if (slice_us > 5'000'000) {
-        ESP_LOGW(kTag,
-                 "confirm slice stretched to %lld ms (elapsed %u ms)",
-                 static_cast<long long>(slice_us / 1000),
-                 static_cast<unsigned>(elapsed_ms));
+    if (elapsed_ms >= timeout_ms) break;
+    if (peer_alive != nullptr && !peer_alive(peer_ctx)) {
+      result = ConfirmResult::Disconnected;
+      break;
+    }
+    if (elapsed_ms >= next_republish_ms) {
+      next_republish_ms += kRepublishMs;
+      if (g_prompt != nullptr) {
+        g_prompt(true, peer, version, remaining_s_for(timeout_ms, elapsed_ms));
       }
     }
   }
+  if (waited_ms != nullptr) *waited_ms = elapsed_ms;
+
+  // Logged before the prompt is taken down, so that a publish that never
+  // returns cannot hide how the wait ended.
+  const char* how = "timed out unanswered";
+  switch (result) {
+    case ConfirmResult::Accepted: how = "accepted"; break;
+    case ConfirmResult::Rejected: how = "rejected"; break;
+    case ConfirmResult::Disconnected: how = "cancelled: connection ended"; break;
+    case ConfirmResult::TimedOut: break;
+  }
+  ESP_LOGW(kTag, "update offer from %s %s after %" PRIu32 " ms", peer.c_str(),
+           how, elapsed_ms);
 
   g_pending.store(false, std::memory_order_release);
   if (g_prompt != nullptr) g_prompt(false, {}, {}, 0);
-
-  switch (result) {
-    case ConfirmResult::Accepted:
-      ESP_LOGW(kTag, "update offer from %s accepted", peer.c_str());
-      break;
-    case ConfirmResult::Rejected:
-      ESP_LOGW(kTag, "update offer from %s rejected", peer.c_str());
-      break;
-    case ConfirmResult::Disconnected:
-      ESP_LOGW(kTag, "update offer from %s cancelled: peer went away",
-               peer.c_str());
-      break;
-    case ConfirmResult::TimedOut:
-      ESP_LOGW(kTag, "update offer from %s timed out unanswered",
-               peer.c_str());
-      break;
-  }
   return result;
 }
 

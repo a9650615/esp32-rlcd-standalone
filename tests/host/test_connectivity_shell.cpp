@@ -13,6 +13,7 @@
 #include "connectivity.hpp"
 #include "fake_esp.hpp"
 #include "internal.hpp"
+#include "ota_session.hpp"
 #include "test_support.hpp"
 
 namespace {
@@ -111,6 +112,49 @@ HOST_TEST(shell_failed_up_that_connected_does_not_call_down) {
   EXPECT_EQ(g_down_calls, 0);
   EXPECT_TRUE(state.online);
   EXPECT_TRUE(connectivity::wait_online(0));
+}
+
+// The field failure behind "300 s and no answer". httpd's send returns once
+// the reply is in the TCP buffer, not once the pusher has it. The boot window
+// and the setup session are both exactly as long as the confirm window, so
+// when a prompt times out nothing else is holding the link; letting go of it
+// right after the send made the shell stop the radio with the 403 still
+// queued. The pusher got no bytes and no close, and the board left the network.
+HOST_TEST(radio_stays_up_long_enough_to_deliver_a_push_refusal) {
+  begin_shell();
+  g_connected = true;
+  connectivity::ShellState state;
+  fake::advance_clock_ms(1000);
+  EXPECT_TRUE(ota::claim_write_lock());
+  ota::hold_push_link();
+  connectivity::shell_step(state, 1000);
+  EXPECT_EQ(g_down_calls, 0);
+
+  const uint64_t timed_out_ms = 1000 + 300'000;
+  fake::advance_clock_ms(300'000);  // boot window lapsed, nobody pressed
+  bool reply_queued = false;
+  ota::send_then_release([&] { reply_queued = true; });
+  EXPECT_TRUE(reply_queued);
+  connectivity::shell_step(state, timed_out_ms);  // the release wakes the shell
+  EXPECT_EQ(g_down_calls, 0);
+  // Bounded: the push is over, so the radio does go once the reply has had
+  // its time. 15 minutes of the upload's own demand must not outlive it.
+  connectivity::shell_step(state, timed_out_ms + ota::kReplyLingerMs);
+  EXPECT_EQ(g_down_calls, 1);
+}
+
+// A refusal after the Session was already destroyed (its destructor drops the
+// transfer's own demand) must not leave a moment with nobody holding the link.
+HOST_TEST(push_demand_survives_its_session) {
+  begin_shell();
+  g_connected = true;
+  connectivity::ShellState state;
+  EXPECT_TRUE(ota::claim_write_lock());
+  ota::hold_push_link();
+  { ota::Session session(1000); }
+  fake::advance_clock_ms(300'000);
+  connectivity::shell_step(state, 300'000);
+  EXPECT_EQ(g_down_calls, 0);
 }
 
 // Fork-per-case runner (same pattern as test_provision): shell globals

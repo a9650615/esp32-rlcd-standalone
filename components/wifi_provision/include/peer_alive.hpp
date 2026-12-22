@@ -31,6 +31,10 @@ struct OtaPeerCtx {
   // reach a real EOF behind a flood.
   std::size_t drained_total = 0;
   uint8_t* discard_buf = nullptr;
+  // How the connection ended, once the probe has seen it end: 0 for an
+  // orderly close by the peer, otherwise the socket error.
+  bool ended = false;
+  int end_errno = 0;
 
   OtaPeerCtx() = default;
   explicit OtaPeerCtx(int sock_) : sock(sock_) {}
@@ -105,5 +109,11 @@ std::size_t ota_remaining_after_stash(std::size_t remaining,
 // socket error - counts as gone; the confirm deadline remains the bound
 // on the wait.
 bool ota_peer_alive(void* ctx);
+
+// Whether a connection the probe reported gone died on the board's side rather
+// than being closed or reset by the peer. When the station loses its address
+// lwIP aborts every connection (ECONNABORTED), and the reset it sends cannot
+// leave an unassociated radio - so the peer is still waiting, uninformed.
+bool ota_peer_link_lost(const OtaPeerCtx& peer);
 
 }  // namespace wifi_provision
