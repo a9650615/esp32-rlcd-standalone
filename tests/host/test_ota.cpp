@@ -682,6 +682,19 @@ HOST_TEST(ota_prompt_render_is_persistent_while_awaiting_confirm) {
 // whose ONLY change is confirm_remaining_s dropping by one second has to
 // count as a snapshot change, or the one-second re-render cadence depends
 // entirely on the UI-side timer instead of the published state.
+// Two pushes of the same image from the same machine differ in nothing else the
+// panel shows, but the second still needs its own frame before it can be
+// answered.
+HOST_TEST(ota_snapshot_changed_includes_the_confirm_request) {
+  app_core::OtaData before;
+  before.phase = app_core::OtaPhase::AwaitingConfirm;
+  before.confirm_request = 1;
+  app_core::OtaData after = before;
+  EXPECT_TRUE(!app_core::ota_snapshot_changed(before, after));
+  after.confirm_request = 2;
+  EXPECT_TRUE(app_core::ota_snapshot_changed(before, after));
+}
+
 HOST_TEST(ota_snapshot_changed_includes_confirm_countdown) {
   app_core::OtaData before;
   before.phase = app_core::OtaPhase::AwaitingConfirm;

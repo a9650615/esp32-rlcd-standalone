@@ -921,12 +921,14 @@ struct PromptEntry {
   std::string peer;
   std::string version;
   uint32_t remaining_s;
+  uint32_t request;
 };
 std::vector<PromptEntry> g_prompt_entries;
 
 void recording_prompt(bool showing, const std::string& peer,
-                      const std::string& version, uint32_t remaining_s) {
-  g_prompt_entries.push_back({showing, peer, version, remaining_s});
+                      const std::string& version, uint32_t remaining_s,
+                      uint32_t request) {
+  g_prompt_entries.push_back({showing, peer, version, remaining_s, request});
 }
 
 struct AliveCtx {
@@ -934,6 +936,9 @@ struct AliveCtx {
   int flip_at = -1;    // peer reported gone from this call on
   int answer_at = -1;  // answer_confirm(answer_value) on this call
   bool answer_value = true;
+  // Answers for this request instead of the one on the prompt, when nonzero.
+  uint32_t answer_request = 0;
+  bool then_opposite = false;  // the other button right behind it
   int clock_jump_at = -1;  // set the fake clock on this call
   int64_t clock_jump_to_us = 0;
 };
@@ -945,7 +950,11 @@ bool alive_probe(void* ctx) {
     fake::set_now_us(c->clock_jump_to_us);
   }
   if (c->answer_at >= 0 && c->calls == c->answer_at) {
-    ota::answer_confirm(c->answer_value);
+    const uint32_t request = c->answer_request != 0
+                                 ? c->answer_request
+                                 : g_prompt_entries.back().request;
+    ota::answer_confirm(request, c->answer_value);
+    if (c->then_opposite) ota::answer_confirm(request, !c->answer_value);
   }
   return c->flip_at < 0 || c->calls < c->flip_at;
 }
@@ -1083,6 +1092,35 @@ void test_confirm_reject_path() {
   CHECK(result == ota::ConfirmResult::Rejected, "KEY at the prompt rejects");
   CHECK(prompt_hides() == 1, "prompt hidden exactly once on reject");
   CHECK(!ota::confirm_pending(), "nothing pending after the reject");
+}
+
+// An answer belongs to the request it was given for, and the first one stands:
+// a BOOT meant for an earlier prompt, or right behind a KEY, installs nothing.
+void test_confirm_answer_is_bound_to_its_request() {
+  reset_confirm_test();
+  AliveCtx first;
+  (void)ota::request_confirm("192.0.2.10", "0.1.63", 1'000, &alive_probe, &first);
+  const uint32_t old_request = g_prompt_entries.front().request;
+  CHECK(old_request != 0, "a prompt carries its request");
+
+  reset_confirm_test();
+  AliveCtx stale;
+  stale.answer_at = 3;
+  stale.answer_request = old_request;
+  CHECK(ota::request_confirm("192.0.2.11", "0.1.64", 1'000, &alive_probe,
+                             &stale) == ota::ConfirmResult::TimedOut,
+        "an answer to an earlier request is not consent to this one");
+  CHECK(g_prompt_entries.front().request != old_request,
+        "each request is distinct");
+
+  reset_confirm_test();
+  AliveCtx both;
+  both.answer_at = 3;
+  both.answer_value = false;
+  both.then_opposite = true;
+  CHECK(ota::request_confirm("192.0.2.10", "0.1.63", 1'000, &alive_probe,
+                             &both) == ota::ConfirmResult::Rejected,
+        "KEY then BOOT stays a rejection");
 }
 
 // Every way out of the wait says so with the time actually waited: "300 s and
@@ -1239,6 +1277,7 @@ int main() {
   test_confirm_timeout_uses_elapsed_time_not_slice_count();
   test_confirm_timeout_uses_wall_clock_when_ticks_stall();
   test_confirm_reject_path();
+  test_confirm_answer_is_bound_to_its_request();
   test_confirm_exits_log_and_report_the_time_waited();
   test_confirm_logs_a_stretch_that_crosses_the_deadline();
   test_every_unaccepted_push_answers_and_leaves_a_result();

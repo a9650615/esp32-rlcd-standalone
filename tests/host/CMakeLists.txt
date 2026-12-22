@@ -70,6 +70,7 @@ add_executable(host_tests
     test_ota.cpp
     test_ota_quiesce.cpp
     test_settings_menu.cpp
+    test_confirm_gate.cpp
     test_history.cpp
     test_audio_drain.cpp
     test_artwork.cpp

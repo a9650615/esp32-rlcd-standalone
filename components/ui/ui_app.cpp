@@ -18,6 +18,7 @@
 #include <lvgl.h>
 
 #include "board_buttons.hpp"
+#include "confirm_gate.hpp"
 #include "ota_confirm.hpp"
 #include "ota_offer.hpp"
 #include "ota_pull.hpp"
@@ -78,6 +79,8 @@ struct Runtime {
   // (and re-flushes) at least once a second while it awaits an answer even
   // if no fresh snapshot arrives - see app_core::ota_prompt_needs_render.
   uint32_t last_ota_render_ms = 0;
+  // Which presses may answer the confirm prompt; see ConfirmGate.
+  ConfirmGate confirm_gate;
   // Same role as showing_setup, for the settings menu.
   bool showing_settings = false;
   SettingsMenu settings;
@@ -487,12 +490,22 @@ void timer_callback(lv_timer_t* timer) {
       // The confirm prompt takes the buttons before anything else can: while
       // it is up they mean yes and no, and the screen says so.
       if (app_core::ota_awaits_confirm(runtime->snapshot.ota)) {
-        if (event == board::ButtonEvent::Next) {
-          ESP_LOGI(kTag, "button event=BOOT action=accept-update");
-          ota::answer_confirm(true);
-        } else if (event == board::ButtonEvent::Previous) {
-          ESP_LOGI(kTag, "button event=KEY action=reject-update");
-          ota::answer_confirm(false);
+        const uint32_t request = runtime->snapshot.ota.confirm_request;
+        switch (runtime->confirm_gate.judge(queued, request)) {
+          case ConfirmPress::Accept:
+            ESP_LOGI(kTag, "button event=BOOT action=accept-update");
+            ota::answer_confirm(request, true);
+            break;
+          case ConfirmPress::Reject:
+            ESP_LOGI(kTag, "button event=KEY action=reject-update");
+            ota::answer_confirm(request, false);
+            break;
+          case ConfirmPress::Ignore:
+            ESP_LOGW(kTag,
+                     "button event=%d ignored by the update prompt: a long "
+                     "press, or begun before the prompt was on the panel",
+                     static_cast<int>(event));
+            break;
         }
         continue;
       }
@@ -752,6 +765,13 @@ void timer_callback(lv_timer_t* timer) {
           render_page(runtime->context, runtime->snapshot,
                       app_core::PageKey{app_core::PageId::Ota, 0}, safe_canvas(), 0, 0);
       if (rendered == nullptr) ESP_LOGE(kTag, "renderer failure page=Ota");
+      // Flushed here rather than on LVGL's own schedule, once per request: the
+      // gate needs the moment the prompt was really on the panel.
+      const uint32_t request = runtime->snapshot.ota.confirm_request;
+      if (rendered != nullptr && request != 0 &&
+          !runtime->confirm_gate.is_presented(request)) {
+        runtime->confirm_gate.presented(request, board::lvgl_present_now());
+      }
 #ifndef NDEBUG
       // This page takes the screen and returns early, so it never reached the
       // carousel's own arming below - the one screen that most wants looking

@@ -449,6 +449,11 @@ struct OtaData {
   // second instead of relying on one publish surviving an hour of ticks.
   uint32_t confirm_remaining_s = 0;
 
+  // Which request the prompt is for, nonzero while phase == AwaitingConfirm.
+  // The UI hands it back with the answer, so a press can only ever answer the
+  // prompt it was made on.
+  uint32_t confirm_request = 0;
+
   // Deliberately no `notes` field here. This struct is what a LAN push's
   // confirm prompt renders (ota_confirm.cpp's request_confirm(), driven from
   // components/wifi_provision/portal.cpp, via main/app_main.cpp's
@@ -502,7 +507,8 @@ constexpr bool ota_snapshot_changed(const OtaData& a, const OtaData& b) {
   return a.phase != b.phase || a.percent != b.percent ||
          a.percent_known != b.percent_known || a.detail != b.detail ||
          a.version != b.version ||
-         a.confirm_remaining_s != b.confirm_remaining_s;
+         a.confirm_remaining_s != b.confirm_remaining_s ||
+         a.confirm_request != b.confirm_request;
 }
 
 // ASCII only - see the OtaPhase comment above.

@@ -30,10 +30,11 @@ enum class ConfirmResult : uint8_t {
 // the wait re-invokes the handler with `showing == true` once a second with
 // a decreasing value so the prompt (and its countdown) is re-asserted for
 // the whole window instead of depending on one publish surviving. It is 0
-// when hiding.
+// when hiding. `request` identifies this wait and goes back into
+// answer_confirm(); 0 when hiding.
 using ConfirmPromptHandler = void (*)(bool showing, const std::string& peer,
                                       const std::string& version,
-                                      uint32_t remaining_s);
+                                      uint32_t remaining_s, uint32_t request);
 
 // Liveness probe for the peer, consulted every wait slice (100 ms). Return
 // false to cancel the wait as Disconnected. `ctx` is handed back verbatim.
@@ -60,9 +61,10 @@ ConfirmResult request_confirm(const std::string& peer,
 // the buttons currently mean yes and no.
 bool confirm_pending();
 
-// Answers the pending prompt. Called from the LVGL thread on a button event;
-// a no-op when nothing is pending.
-void answer_confirm(bool accepted);
+// Answers the prompt for `request`. Called from the LVGL thread on a button
+// event. The first answer stands; one for any other request, or with nothing
+// pending, does nothing.
+void answer_confirm(uint32_t request, bool accepted);
 
 // Set once at startup, to whatever puts the prompt on the panel and takes it
 // away again. Same indirection as the progress handler: the ota component must

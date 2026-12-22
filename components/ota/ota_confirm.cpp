@@ -26,6 +26,9 @@ constexpr int64_t kStallUs = 5'000'000;
 SemaphoreHandle_t g_answered = nullptr;
 std::atomic<bool> g_pending{false};
 std::atomic<bool> g_accepted{false};
+// The request still waiting for its answer, 0 once it has one or has ended.
+std::atomic<uint32_t> g_unanswered{0};
+uint32_t g_last_request = 0;  // only the holder of g_pending touches it
 ConfirmPromptHandler g_prompt = nullptr;
 
 // Whole seconds of window left at `elapsed_ms`, rounded up: the first
@@ -68,8 +71,11 @@ ConfirmResult request_confirm(const std::string& peer,
   // that raced with its own answer cannot satisfy this one instantly.
   xSemaphoreTake(g_answered, 0);
   g_accepted.store(false, std::memory_order_release);
+  if (++g_last_request == 0) ++g_last_request;
+  const uint32_t request = g_last_request;
+  g_unanswered.store(request, std::memory_order_release);
   if (g_prompt != nullptr) {
-    g_prompt(true, peer, version, remaining_s_for(timeout_ms, 0));
+    g_prompt(true, peer, version, remaining_s_for(timeout_ms, 0), request);
   }
   ESP_LOGW(kTag, "update offered by %s (version %s); waiting for the board",
            peer.c_str(), version.empty() ? "unknown" : version.c_str());
@@ -111,7 +117,8 @@ ConfirmResult request_confirm(const std::string& peer,
     if (elapsed_ms >= next_republish_ms) {
       next_republish_ms += kRepublishMs;
       if (g_prompt != nullptr) {
-        g_prompt(true, peer, version, remaining_s_for(timeout_ms, elapsed_ms));
+        g_prompt(true, peer, version, remaining_s_for(timeout_ms, elapsed_ms),
+                 request);
       }
     }
   }
@@ -129,15 +136,16 @@ ConfirmResult request_confirm(const std::string& peer,
   ESP_LOGW(kTag, "update offer from %s %s after %" PRIu32 " ms", peer.c_str(),
            how, elapsed_ms);
 
+  g_unanswered.store(0, std::memory_order_release);
   g_pending.store(false, std::memory_order_release);
-  if (g_prompt != nullptr) g_prompt(false, {}, {}, 0);
+  if (g_prompt != nullptr) g_prompt(false, {}, {}, 0, 0);
   return result;
 }
 
-void answer_confirm(bool accepted) {
-  if (!g_pending.load(std::memory_order_acquire) || g_answered == nullptr) {
-    return;
-  }
+void answer_confirm(uint32_t request, bool accepted) {
+  // Claiming the request is what makes the first answer final: g_accepted has
+  // exactly one writer per request, before the give that publishes it.
+  if (request == 0 || !g_unanswered.compare_exchange_strong(request, 0)) return;
   g_accepted.store(accepted, std::memory_order_release);
   xSemaphoreGive(g_answered);
 }
