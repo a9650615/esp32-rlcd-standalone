@@ -3,6 +3,7 @@
 // fake transport/OTA/timer behaviour here and assert on the recorded
 // call log — the device code under test is always the real .cpp.
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,6 +48,11 @@ void fire_timer_by_name(const char* name);
 // blocking in the fake mutex until join_dispatched_callback().
 void set_dispatch_callback_on_arm(bool on);
 void join_dispatched_callback();
+// Real-thread blocking in the fake mutex without the timer dispatch above.
+void set_real_thread_mode(bool on);
+// One-shot: runs in a blocked take after it has seen the mutex held and
+// before it sleeps - the window in which an unsynchronised give is lost.
+void set_before_semaphore_wait_hook(std::function<void()> hook);
 
 // --- Fake Wi-Fi / provisioning --------------------------------------------
 // Mode and start outcomes are observable/scriptable; STA/IP events reach the

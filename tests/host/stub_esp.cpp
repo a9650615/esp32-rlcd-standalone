@@ -12,12 +12,14 @@
 #include <csetjmp>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <new>
 #include <memory>
 #include <set>
 #include <thread>
+#include <utility>
 
 #include <esp_app_desc.h>
 #include <esp_crt_bundle.h>
@@ -756,6 +758,7 @@ namespace {
 std::mutex g_sem_cv_mutex;
 std::condition_variable g_sem_cv;
 bool g_take_blocked = false;
+std::function<void()> g_before_wait_hook;
 bool g_real_thread_mode = false;
 bool g_dispatch_on_arm = false;
 std::thread g_arm_thread;
@@ -884,6 +887,12 @@ void set_dispatch_callback_on_arm(bool on) {
   }
 }
 
+void set_real_thread_mode(bool on) { g_real_thread_mode = on; }
+
+void set_before_semaphore_wait_hook(std::function<void()> hook) {
+  g_before_wait_hook = std::move(hook);
+}
+
 void join_dispatched_callback() {
   if (g_arm_thread.joinable()) g_arm_thread.join();
   g_real_thread_mode = false;
@@ -932,7 +941,10 @@ extern "C" SemaphoreHandle_t xSemaphoreCreateBinary(void) {
 }
 
 extern "C" BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks) {
-  (void)ticks;
+  // One lock from the state check through to the sleep, shared with give:
+  // checking outside it lets a give land in between, change the state and
+  // notify nobody, after which the take sleeps forever.
+  std::unique_lock<std::mutex> lock(g_sem_cv_mutex);
   auto it = g_semaphores.find(sem);
   if (it == g_semaphores.end()) {
     ++g_sem_violations;
@@ -949,13 +961,12 @@ extern "C" BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks) {
   if (state.taken) {
     if (g_real_thread_mode && state.is_mutex &&
         state.owner != g_current_task) {
-      {
-        std::lock_guard<std::mutex> lock(g_sem_cv_mutex);
-        g_take_blocked = true;
-      }
+      g_take_blocked = true;
       g_sem_cv.notify_all();
-      std::unique_lock<std::mutex> lock(g_sem_cv_mutex);
-      while (state.taken) g_sem_cv.wait(lock);
+      while (state.taken) {
+        if (g_before_wait_hook) std::exchange(g_before_wait_hook, nullptr)();
+        g_sem_cv.wait(lock);
+      }
     } else {
       // A take that times out really does let its ticks pass on the fake
       // clock (as ulTaskNotifyTakeImpl already does for notify waits), so
@@ -974,6 +985,7 @@ extern "C" BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks) {
 }
 
 extern "C" BaseType_t xSemaphoreGive(SemaphoreHandle_t sem) {
+  std::lock_guard<std::mutex> lock(g_sem_cv_mutex);
   auto it = g_semaphores.find(sem);
   if (it == g_semaphores.end()) {
     ++g_sem_violations;

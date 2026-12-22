@@ -20,13 +20,19 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <thread>
 #include <vector>
 #include <string>
 
@@ -1021,4 +1027,47 @@ HOST_TEST(genuine_timeout_dispatched_during_arm_is_counted_once) {
   EXPECT_TRUE(!g_last_snapshot.setup.connected);
   fake::fire_timer_by_name("wifi_connect_timeout");  // late duplicate fire
   EXPECT_EQ(fake::wifi_connect_count(), kicks + 1);  // still exactly once
+}
+
+// The occasional permanent hang of this binary was the fake's, not the
+// device code's: a give landing after a blocked take had seen the mutex held
+// but before it slept changed the state and notified nobody. The hook puts a
+// give exactly there; a give and a take's check-then-sleep must exclude each
+// other, so it cannot complete until the taker is really asleep.
+HOST_TEST(fake_semaphore_give_cannot_slip_between_check_and_wait) {
+  fake::reset();
+  fake::set_real_thread_mode(true);
+  const SemaphoreHandle_t contended = xSemaphoreCreateMutex();
+  const SemaphoreHandle_t other = xSemaphoreCreateMutex();
+  EXPECT_EQ(xSemaphoreTake(contended, portMAX_DELAY), pdTRUE);
+  EXPECT_EQ(xSemaphoreTake(other, portMAX_DELAY), pdTRUE);
+
+  std::atomic<bool> in_window{false};
+  std::atomic<bool> given{false};
+  bool slipped = false;
+  fake::set_before_semaphore_wait_hook([&] {
+    in_window = true;
+    for (int i = 0; i < 50 && !given; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    slipped = given;
+  });
+
+  std::atomic<bool> taken{false};
+  std::thread taker([&] {
+    fake::set_current_task(7);
+    taken = xSemaphoreTake(contended, portMAX_DELAY) == pdTRUE;
+  });
+  while (!in_window) std::this_thread::yield();
+  xSemaphoreGive(contended);
+  given = true;
+  // Every give notifies the one shared condition variable, so this second one
+  // ends the taker even when the first was lost: a regression reports a
+  // failure here instead of hanging the suite.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  xSemaphoreGive(other);
+  taker.join();
+  fake::set_real_thread_mode(false);
+  EXPECT_TRUE(taken);
+  EXPECT_TRUE(!slipped);
 }
