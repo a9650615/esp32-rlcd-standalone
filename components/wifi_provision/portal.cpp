@@ -513,9 +513,9 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       }
     }
     // Read the descriptor before asking. The prompt is where someone decides
-    // whether to replace the firmware, and "something is being pushed from
-    // 192.168.3.111" is not enough to decide with - the version is, and the
-    // image carries it in its first 112 bytes.
+    // whether to replace the firmware, and the sender's address is not
+    // enough to decide with - the version is, and the image carries it in
+    // its first 112 bytes.
     //
     // Safe to do before the answer: nothing is erased and nothing is written
     // until a Session exists, and none exists yet. Reading is not committing.
