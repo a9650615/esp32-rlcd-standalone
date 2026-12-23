@@ -1,0 +1,943 @@
+// Host-test fakes for the ESP-IDF surface the OTA components use.
+//
+// The fake semaphore models just enough of FreeRTOS semantics to catch
+// the bug class the round-2 design exists to prevent: a mutex released
+// by a task that does not own it. Ownership is checked against the
+// "current task" the test sets, mirroring tasks.c's owner assert.
+#include "fake_esp.hpp"
+
+#include <csetjmp>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <new>
+#include <memory>
+#include <set>
+
+#include <esp_app_desc.h>
+#include <esp_crt_bundle.h>
+#include <esp_err.h>
+#include <esp_flash.h>
+#include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_psram.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <mbedtls/sha256.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+
+#include "connectivity.hpp"
+
+extern "C" void reset_semaphores();
+extern "C" void fake_reset_task_flags();
+
+// Live-allocation counter for leak assertions (engine binary only): every
+// C++ allocation in this process routes through these replacements.
+int g_live_allocations = 0;
+
+struct esp_flash_t {};
+static esp_flash_t g_fake_default_chip;
+esp_flash_t* esp_flash_default_chip = &g_fake_default_chip;
+
+namespace {
+
+std::vector<std::string> g_log;
+int g_current_task = 0;
+int64_t g_now_us = 0;
+int g_sem_violations = 0;
+uint32_t g_flash_bytes = 16u << 20;
+size_t g_psram_bytes = 8u << 20;
+uint32_t g_physical_flash_bytes = 16u << 20;
+size_t g_psram_chip_bytes = 8u << 20;
+const char* g_override_next_slot = nullptr;
+unsigned g_override_after_reads = 0;
+unsigned g_next_slot_reads = 0;
+
+void log_event(std::string event) { g_log.push_back(std::move(event)); }
+
+// ---------------------------------------------------------------- SHA-256
+// Straightforward FIPS 180-4 implementation; validated against known
+// vectors in the harness itself before anything trusts it.
+
+const uint32_t kK[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+    0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+};
+
+uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+void sha256_block(mbedtls_sha256_context* ctx, const uint8_t* block) {
+  uint32_t w[64];
+  for (int i = 0; i < 16; ++i) {
+    w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+           (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+           (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+           static_cast<uint32_t>(block[i * 4 + 3]);
+  }
+  for (int i = 16; i < 64; ++i) {
+    const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2],
+           d = ctx->state[3], e = ctx->state[4], f = ctx->state[5],
+           g = ctx->state[6], h = ctx->state[7];
+  for (int i = 0; i < 64; ++i) {
+    const uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+    const uint32_t ch = (e & f) ^ (~e & g);
+    const uint32_t t1 = h + s1 + ch + kK[i] + w[i];
+    const uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+    const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    const uint32_t t2 = s0 + maj;
+    h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+  }
+  ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+  ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+int g_sha_fail_at = 0;
+
+// ------------------------------------------------------------------ OTA fake
+struct PartitionDef {
+  const char* label;
+  uint32_t offset;
+  uint32_t size;
+  esp_partition_subtype_t subtype;
+};
+const PartitionDef kPartitions[] = {
+    {"nvs", 0x9000, 0x6000, ESP_PARTITION_SUBTYPE_DATA_NVS},
+    {"otadata", 0x10000, 0x2000, ESP_PARTITION_SUBTYPE_DATA_OTA},
+    {"factory", 0x20000, 0x300000, ESP_PARTITION_SUBTYPE_APP_FACTORY},
+    {"ota_0", 0x320000, 0x300000, ESP_PARTITION_SUBTYPE_APP_OTA_0},
+    {"ota_1", 0x620000, 0x300000, ESP_PARTITION_SUBTYPE_APP_OTA_1},
+    {"storage", 0x920000, 0x100000, static_cast<esp_partition_subtype_t>(0x20)},
+};
+esp_partition_t g_partition_storage[6];
+const esp_partition_t* g_running = nullptr;
+fake::BeginMode g_begin_mode = fake::BeginMode::kOk;
+int g_end_result = ESP_OK;
+esp_ota_handle_t g_next_handle = 100;
+std::set<esp_ota_handle_t> g_live_handles;
+std::vector<uint8_t> g_written;
+std::string g_armed_slot;
+const char* g_running_version = "0.1.56";
+esp_app_desc_t g_desc = {"0.1.56", "esp32-rlcd-standalone"};
+
+const esp_partition_t* find_partition(const std::string& label) {
+  for (const auto& p : g_partition_storage) {
+    if (label == p.label) return &p;
+  }
+  return nullptr;
+}
+
+// ---------------------------------------------------------------- HTTP fake
+std::vector<fake::Hop> g_script;
+size_t g_hop_index = 0;
+int g_hops_consumed = 0;
+std::string g_last_url;
+
+struct FakeClient {
+  esp_http_client_config_t config = {};
+  std::string url;
+  const fake::Hop* hop = nullptr;
+  size_t body_pos = 0;
+  bool opened = false;
+  bool closed = false;
+};
+
+bool g_timer_create_fails = false;
+bool g_timer_start_fails = false;
+bool g_restart_requested = false;
+int g_delayed_restart_tasks = 0;
+int g_task_fails_remaining = 0;
+
+}  // namespace
+
+namespace fake {
+
+void reset() {
+  g_log.clear();
+  g_sem_violations = 0;
+  g_current_task = 0;
+  g_now_us = 0;
+  for (auto& p : g_partition_storage) {
+    const PartitionDef* def = nullptr;
+    for (const auto& candidate : kPartitions) {
+      if (std::string(candidate.label) == p.label) def = &candidate;
+    }
+    (void)def;
+  }
+  // Rebuild storage deterministically (labels are how tests address it).
+  for (size_t i = 0; i < sizeof(kPartitions) / sizeof(kPartitions[0]); ++i) {
+    auto& out = g_partition_storage[i];
+    out.flash_chip = esp_flash_default_chip;
+    out.readonly = false;
+    out.type = (i == 0 || i == 1 || i == 5) ? ESP_PARTITION_TYPE_DATA
+                                             : ESP_PARTITION_TYPE_APP;
+    out.subtype = kPartitions[i].subtype;
+    out.address = kPartitions[i].offset;
+    out.size = kPartitions[i].size;
+    std::strncpy(out.label, kPartitions[i].label, sizeof(out.label) - 1);
+    out.encrypted = 0;
+  }
+  g_running = find_partition("ota_0");
+  g_begin_mode = BeginMode::kOk;
+  g_end_result = ESP_OK;
+  g_next_handle = 100;
+  g_live_handles.clear();
+  g_written.clear();
+  g_armed_slot.clear();
+  g_running_version = "0.1.56";
+  g_desc.version = g_running_version;
+  g_desc.project_name = "esp32-rlcd-standalone";
+  g_script.clear();
+  g_hop_index = 0;
+  g_hops_consumed = 0;
+  g_last_url.clear();
+  g_sha_fail_at = 0;
+  g_timer_create_fails = false;
+  g_timer_start_fails = false;
+  g_flash_bytes = 16u << 20;
+  g_psram_bytes = 8u << 20;
+  g_physical_flash_bytes = 16u << 20;
+  g_psram_chip_bytes = 8u << 20;
+  g_override_next_slot = nullptr;
+  g_override_after_reads = 0;
+  g_next_slot_reads = 0;
+  g_restart_requested = false;
+  g_delayed_restart_tasks = 0;
+  g_task_fails_remaining = 0;
+  reset_semaphores();
+  fake_reset_task_flags();
+}
+
+const std::vector<std::string>& log() { return g_log; }
+
+int index_of(const std::string& needle) {
+  for (size_t i = 0; i < g_log.size(); ++i) {
+    if (g_log[i].find(needle) != std::string::npos) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+bool log_contains(const std::string& needle) { return index_of(needle) >= 0; }
+
+int log_count(const std::string& needle) {
+  int count = 0;
+  for (const auto& entry : g_log) {
+    if (entry.find(needle) != std::string::npos) ++count;
+  }
+  return count;
+}
+
+void set_current_task(int task_id) { g_current_task = task_id; }
+int live_allocations() { return g_live_allocations; }
+int semaphore_violations() { return g_sem_violations; }
+void set_now_us(int64_t now_us) { g_now_us = now_us; }
+
+void set_running_slot(const std::string& label) { g_running = find_partition(label); }
+void set_begin_mode(BeginMode mode) { g_begin_mode = mode; }
+void set_end_result(int esp_err) { g_end_result = esp_err; }
+std::string armed_slot() { return g_armed_slot; }
+std::vector<uint8_t> written_bytes() { return g_written; }
+
+void script_hops(std::vector<Hop> hops) {
+  g_script = std::move(hops);
+  g_hop_index = 0;
+  g_hops_consumed = 0;
+}
+int hops_consumed() { return g_hops_consumed; }
+std::string last_client_url() { return g_last_url; }
+
+void set_timer_create_fails(bool fails) { g_timer_create_fails = fails; }
+void set_timer_start_fails(bool fails) { g_timer_start_fails = fails; }
+bool restart_requested() { return g_restart_requested; }
+int delayed_restart_tasks() { return g_delayed_restart_tasks; }
+
+void set_sha_fails_at(int stage) { g_sha_fail_at = stage; }
+void set_running_version(const char* version) {
+  g_running_version = version;
+  g_desc.version = version;
+}
+void set_flash_bytes(uint32_t bytes) { g_flash_bytes = g_physical_flash_bytes = bytes; }
+void set_psram_bytes(size_t bytes) { g_psram_bytes = g_psram_chip_bytes = bytes; }
+void set_physical_flash_bytes(uint32_t bytes) { g_physical_flash_bytes = bytes; }
+void set_psram_chip_bytes(size_t bytes) { g_psram_chip_bytes = bytes; }
+void set_psram_heap_bytes(size_t bytes) { g_psram_bytes = bytes; }
+void override_next_slot(const char* label, unsigned after_reads) {
+  g_override_next_slot = label;
+  g_override_after_reads = after_reads;
+}
+void corrupt_partition(const char* label, PartitionField field, uint32_t value) {
+  for (auto& p : g_partition_storage) {
+    if (std::string(label) != p.label) continue;
+    switch (field) {
+      case PartitionField::kOffset: p.address = value; break;
+      case PartitionField::kSize: p.size = value; break;
+      case PartitionField::kSubtype:
+        p.subtype = static_cast<esp_partition_subtype_t>(value);
+        break;
+      case PartitionField::kType:
+        p.type = static_cast<esp_partition_type_t>(value);
+        break;
+    }
+    return;
+  }
+}
+void remove_partition(const char* label) {
+  for (auto& p : g_partition_storage) {
+    if (std::string(label) == p.label) {
+      p.label[0] = '\0';
+      return;
+    }
+  }
+}
+
+}  // namespace fake
+
+// ------------------------------------------------- allocation counting
+void* operator new(std::size_t size) {
+  ++g_live_allocations;
+  void* p = std::malloc(size == 0 ? 1 : size);
+  if (p == nullptr) throw std::bad_alloc();
+  return p;
+}
+void* operator new[](std::size_t size) {
+  ++g_live_allocations;
+  void* p = std::malloc(size == 0 ? 1 : size);
+  if (p == nullptr) throw std::bad_alloc();
+  return p;
+}
+void operator delete(void* p) noexcept {
+  if (p != nullptr) --g_live_allocations;
+  std::free(p);
+}
+void operator delete[](void* p) noexcept {
+  if (p != nullptr) --g_live_allocations;
+  std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept {
+  if (p != nullptr) --g_live_allocations;
+  std::free(p);
+}
+void operator delete[](void* p, std::size_t) noexcept {
+  if (p != nullptr) --g_live_allocations;
+  std::free(p);
+}
+
+// --------------------------------------------------------------- esp_err/libc
+extern "C" const char* esp_err_to_name(esp_err_t err) {
+  (void)err;
+  return "ESP_ERR";
+}
+
+// ------------------------------------------------------------- SHA-256 (fake)
+extern "C" void mbedtls_sha256_init(mbedtls_sha256_context* ctx) {
+  std::memset(ctx, 0, sizeof(*ctx));
+}
+
+extern "C" void mbedtls_sha256_free(mbedtls_sha256_context* ctx) {
+  std::memset(ctx, 0, sizeof(*ctx));
+}
+
+extern "C" int mbedtls_sha256_starts(mbedtls_sha256_context* ctx, int is224) {
+  if (g_sha_fail_at == 1) return -1;
+  if (is224 != 0) return -1;  // device code only ever uses SHA-256
+  ctx->state[0] = 0x6a09e667; ctx->state[1] = 0xbb67ae85;
+  ctx->state[2] = 0x3c6ef372; ctx->state[3] = 0xa54ff53a;
+  ctx->state[4] = 0x510e527f; ctx->state[5] = 0x9b05688c;
+  ctx->state[6] = 0x1f83d9ab; ctx->state[7] = 0x5be0cd19;
+  ctx->totalyness = 0;
+  ctx->buffer_len = 0;
+  ctx->started = 1;
+  return 0;
+}
+
+extern "C" int mbedtls_sha256_update(mbedtls_sha256_context* ctx,
+                                     const unsigned char* input, size_t ilen) {
+  if (g_sha_fail_at == 2) return -1;
+  if (!ctx->started) return -1;
+  ctx->totalyness += ilen;
+  while (ilen > 0) {
+    const size_t room = 64 - ctx->buffer_len;
+    const size_t take = ilen < room ? ilen : room;
+    std::memcpy(ctx->buffer + ctx->buffer_len, input, take);
+    ctx->buffer_len += take;
+    input += take;
+    ilen -= take;
+    if (ctx->buffer_len == 64) {
+      sha256_block(ctx, ctx->buffer);
+      ctx->buffer_len = 0;
+    }
+  }
+  return 0;
+}
+
+extern "C" int mbedtls_sha256_finish(mbedtls_sha256_context* ctx,
+                                     unsigned char* output) {
+  if (g_sha_fail_at == 3) return -1;
+  if (!ctx->started) return -1;
+  const uint64_t bits = ctx->totalyness * 8;
+  uint8_t pad = 0x80;
+  // Append padding through update-shaped buffering without recursion:
+  // totalyness no longer matters once bits is captured.
+  auto feed = [&](const uint8_t* p, size_t n) {
+    while (n > 0) {
+      const size_t room = 64 - ctx->buffer_len;
+      const size_t take = n < room ? n : room;
+      std::memcpy(ctx->buffer + ctx->buffer_len, p, take);
+      ctx->buffer_len += take;
+      p += take;
+      n -= take;
+      if (ctx->buffer_len == 64) {
+        sha256_block(ctx, ctx->buffer);
+        ctx->buffer_len = 0;
+      }
+    }
+  };
+  feed(&pad, 1);
+  const uint8_t zero = 0;
+  while (ctx->buffer_len != 56) feed(&zero, 1);
+  uint8_t len_bytes[8];
+  for (int i = 0; i < 8; ++i) {
+    len_bytes[i] = static_cast<uint8_t>(bits >> (56 - i * 8));
+  }
+  feed(len_bytes, 8);
+  for (int i = 0; i < 8; ++i) {
+    output[i * 4] = static_cast<uint8_t>(ctx->state[i] >> 24);
+    output[i * 4 + 1] = static_cast<uint8_t>(ctx->state[i] >> 16);
+    output[i * 4 + 2] = static_cast<uint8_t>(ctx->state[i] >> 8);
+    output[i * 4 + 3] = static_cast<uint8_t>(ctx->state[i]);
+  }
+  ctx->started = 0;
+  return 0;
+}
+
+// --------------------------------------------------------------- OTA (fake)
+extern "C" const esp_partition_t* esp_partition_find_first(
+    esp_partition_type_t type, esp_partition_subtype_t subtype,
+    const char* label) {
+  for (const auto& p : g_partition_storage) {
+    if (type != ESP_PARTITION_TYPE_ANY && p.type != type) continue;
+    if (subtype != ESP_PARTITION_SUBTYPE_ANY &&
+        p.subtype != subtype) {
+      continue;
+    }
+    if (label != nullptr && label[0] != '\0' && std::string(label) != p.label) {
+      continue;
+    }
+    return &p;
+  }
+  return nullptr;
+}
+
+extern "C" esp_err_t esp_partition_erase_range(const esp_partition_t* partition,
+                                               uint32_t offset, uint32_t size) {
+  (void)partition; (void)offset; (void)size;
+  log_event("partition_erase");
+  return ESP_OK;
+}
+
+extern "C" const esp_partition_t* esp_ota_get_next_update_partition(
+    const esp_partition_t* start_from) {
+  (void)start_from;
+  if (++g_next_slot_reads > g_override_after_reads && g_override_next_slot != nullptr) {
+    return find_partition(g_override_next_slot);
+  }
+  if (g_running != nullptr && g_running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY) {
+    return find_partition("ota_0");
+  }
+  if (g_running != nullptr && g_running->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) {
+    return find_partition("ota_1");
+  }
+  return find_partition("ota_0");
+}
+
+extern "C" const esp_partition_t* esp_ota_get_running_partition(void) {
+  return g_running;
+}
+
+extern "C" const esp_partition_t* esp_ota_get_boot_partition(void) {
+  return g_running;
+}
+
+extern "C" esp_err_t esp_ota_get_state_partition(const esp_partition_t* partition,
+                                                 esp_ota_img_states_t* out_state) {
+  (void)partition;
+  *out_state = ESP_OTA_IMG_VALID;
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_ota_begin(const esp_partition_t* partition, size_t image_size,
+                                   esp_ota_handle_t* out_handle) {
+  log_event(std::string("ota_begin:") + (partition ? partition->label : "?"));
+  if (g_begin_mode == fake::BeginMode::kFailAfterHandle) {
+    *out_handle = g_next_handle++;
+    g_live_handles.insert(*out_handle);
+    log_event("ota_begin_failed_handle_leaked");
+    return ESP_FAIL;
+  }
+  if (g_begin_mode == fake::BeginMode::kFailBeforeHandle) {
+    return ESP_FAIL;
+  }
+  (void)image_size;
+  *out_handle = g_next_handle++;
+  g_live_handles.insert(*out_handle);
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_ota_write(esp_ota_handle_t handle, const void* data,
+                                   size_t size) {
+  if (g_live_handles.count(handle) == 0) {
+    log_event("ota_write_bad_handle");
+    return ESP_ERR_INVALID_STATE;
+  }
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  g_written.insert(g_written.end(), bytes, bytes + size);
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_ota_end(esp_ota_handle_t handle) {
+  log_event("ota_end");
+  g_live_handles.erase(handle);
+  return g_end_result;
+}
+
+extern "C" esp_err_t esp_ota_abort(esp_ota_handle_t handle) {
+  log_event("ota_abort");
+  g_live_handles.erase(handle);
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_ota_set_boot_partition(const esp_partition_t* partition) {
+  log_event(std::string("ota_set_boot:") + (partition ? partition->label : "?"));
+  g_armed_slot = partition ? partition->label : "";
+  return ESP_OK;
+}
+
+extern "C" const esp_app_desc_t* esp_app_get_description(void) { return &g_desc; }
+
+// ---------------------------------------------------------------- HTTP (fake)
+extern "C" esp_http_client_handle_t esp_http_client_init(
+    const esp_http_client_config_t* config) {
+  auto* client = new FakeClient();
+  if (config != nullptr) {
+    client->config = *config;
+    if (config->url != nullptr) client->url = config->url;
+  }
+  g_last_url = client->url;
+  log_event("http_init:" + client->url);
+  return client;
+}
+
+extern "C" esp_err_t esp_http_client_cleanup(esp_http_client_handle_t client) {
+  delete reinterpret_cast<FakeClient*>(client);
+  log_event("http_cleanup");
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_http_client_open(esp_http_client_handle_t client, int write_len) {
+  (void)write_len;
+  auto* fake_client = reinterpret_cast<FakeClient*>(client);
+  if (g_hop_index >= g_script.size()) {
+    log_event("http_open_no_script");
+    return ESP_FAIL;
+  }
+  fake_client->hop = &g_script[g_hop_index++];
+  ++g_hops_consumed;
+  fake_client->body_pos = 0;
+  fake_client->opened = true;
+  log_event("http_open:" + std::to_string(fake_client->hop->status));
+  if (fake_client->config.event_handler != nullptr) {
+    for (auto& header : fake_client->hop->headers) {
+      esp_http_client_event_t evt = {};
+      evt.event_id = HTTP_EVENT_ON_HEADER;
+      evt.client = client;
+      evt.user_data = fake_client->config.user_data;
+      evt.header_key = const_cast<char*>(header.first.c_str());
+      evt.header_value = const_cast<char*>(header.second.c_str());
+      fake_client->config.event_handler(&evt);
+    }
+  }
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_http_client_close(esp_http_client_handle_t client) {
+  auto* fake_client = reinterpret_cast<FakeClient*>(client);
+  fake_client->opened = false;
+  fake_client->closed = true;
+  log_event("http_close");
+  return ESP_OK;
+}
+
+extern "C" int esp_http_client_fetch_headers(esp_http_client_handle_t client) {
+  auto* fake_client = reinterpret_cast<FakeClient*>(client);
+  return fake_client->hop != nullptr ? fake_client->hop->status : -1;
+}
+
+extern "C" int esp_http_client_get_status_code(esp_http_client_handle_t client) {
+  auto* fake_client = reinterpret_cast<FakeClient*>(client);
+  return fake_client->hop != nullptr ? fake_client->hop->status : -1;
+}
+
+extern "C" int64_t esp_http_client_get_content_length(esp_http_client_handle_t client) {
+  auto* fake_client = reinterpret_cast<FakeClient*>(client);
+  return fake_client->hop != nullptr ? fake_client->hop->content_length : -1;
+}
+
+extern "C" int esp_http_client_read(esp_http_client_handle_t client, char* buffer,
+                                    int len) {
+  auto* fake_client = reinterpret_cast<FakeClient*>(client);
+  if (fake_client->hop == nullptr) return -1;
+  const auto& hop = *fake_client->hop;
+  if (hop.truncate_at >= 0 &&
+      static_cast<int>(fake_client->body_pos) >= hop.truncate_at) {
+    return -1;
+  }
+  size_t limit = hop.body.size();
+  if (hop.truncate_at >= 0 &&
+      limit > static_cast<size_t>(hop.truncate_at)) {
+    limit = static_cast<size_t>(hop.truncate_at);
+  }
+  if (fake_client->body_pos >= limit) return 0;
+  const size_t available = limit - fake_client->body_pos;
+  const size_t take = available < static_cast<size_t>(len)
+                          ? available
+                          : static_cast<size_t>(len);
+  std::memcpy(buffer, hop.body.data() + fake_client->body_pos, take);
+  fake_client->body_pos += take;
+  return static_cast<int>(take);
+}
+
+extern "C" bool esp_http_client_is_complete_data_received(
+    esp_http_client_handle_t client) {
+  auto* fake_client = reinterpret_cast<FakeClient*>(client);
+  if (fake_client->hop == nullptr) return false;
+  if (fake_client->hop->truncate_at >= 0) return false;
+  return fake_client->body_pos >= fake_client->hop->body.size();
+}
+
+extern "C" esp_err_t esp_http_client_set_url(esp_http_client_handle_t client,
+                                             const char* url) {
+  auto* fake_client = reinterpret_cast<FakeClient*>(client);
+  fake_client->url = url;
+  g_last_url = url;
+  log_event(std::string("http_set_url:") + url);
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_http_client_set_header(esp_http_client_handle_t client,
+                                                const char* key,
+                                                const char* value) {
+  (void)client; (void)key; (void)value;
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_http_client_perform(esp_http_client_handle_t client) {
+  return esp_http_client_open(client, 0);
+}
+
+extern "C" esp_err_t esp_crt_bundle_attach(void* tls) {
+  (void)tls;
+  return ESP_OK;
+}
+
+extern "C" size_t heap_caps_get_free_size(uint32_t caps) {
+  (void)caps;
+  return 1u << 20;
+}
+
+extern "C" size_t heap_caps_get_largest_free_block(uint32_t caps) {
+  (void)caps;
+  return 1u << 20;
+}
+
+extern "C" size_t heap_caps_get_total_size(uint32_t caps) {
+  if (caps != MALLOC_CAP_SPIRAM) return 1u << 20;
+  return g_psram_bytes;
+}
+
+extern "C" esp_err_t esp_flash_get_size(esp_flash_t* chip, uint32_t* out_size) {
+  (void)chip;
+  if (g_flash_bytes == 0 || out_size == nullptr) return ESP_FAIL;
+  *out_size = g_flash_bytes;
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_flash_get_physical_size(esp_flash_t*, uint32_t* size) {
+  if (g_physical_flash_bytes == 0) return ESP_FAIL;
+  *size = g_physical_flash_bytes;
+  return ESP_OK;
+}
+
+extern "C" size_t esp_psram_get_size() { return g_psram_chip_bytes; }
+
+struct RestartSignal {};
+// vTaskDelete(nullptr) must skip stack destructors exactly like the real
+// call (the task vanishes; nothing unwinds). A longjmp out of the task
+// body reproduces that; a C++ exception would not (unwinding runs them).
+sigjmp_buf g_task_exit_jump;
+bool g_task_exit_armed = false;
+
+extern "C" void esp_restart(void) {
+  g_restart_requested = true;
+  log_event("esp_restart");
+  // Real esp_restart never returns; the fake unwinds to the test's run
+  // wrapper instead of letting device code continue past the restart.
+  throw RestartSignal();
+}
+
+// ------------------------------------------------------------------ timers
+extern "C" int64_t esp_timer_get_time(void) { return g_now_us; }
+
+namespace {
+struct FakeTimer {
+  esp_timer_cb_t callback = nullptr;
+  void* arg = nullptr;
+};
+}  // namespace
+
+extern "C" esp_err_t esp_timer_create(const esp_timer_create_args_t* args,
+                                      esp_timer_handle_t* out_handle) {
+  if (g_timer_create_fails) return ESP_ERR_NO_MEM;
+  auto* timer = new FakeTimer();
+  timer->callback = args->callback;
+  timer->arg = args->arg;
+  *out_handle = timer;
+  log_event("timer_create");
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_timer_start_once(esp_timer_handle_t handle,
+                                          uint64_t timeout_us) {
+  (void)timeout_us;
+  if (g_timer_start_fails) return ESP_FAIL;
+  log_event("timer_start_once");
+  (void)handle;
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_timer_stop(esp_timer_handle_t handle) {
+  (void)handle;
+  log_event("timer_stop");
+  return ESP_OK;
+}
+
+extern "C" esp_err_t esp_timer_delete(esp_timer_handle_t handle) {
+  delete reinterpret_cast<FakeTimer*>(handle);
+  log_event("timer_delete");
+  return ESP_OK;
+}
+
+// --------------------------------------------------------------- FreeRTOS
+struct FakeSemaphore {
+  bool is_mutex;
+  bool taken;
+  int owner;
+  int queued_takes = 0;
+};
+
+namespace {
+std::map<SemaphoreHandle_t, std::unique_ptr<FakeSemaphore>> g_semaphores;
+}  // namespace
+
+extern "C" void reset_semaphores() {
+  for (auto& entry : g_semaphores) {
+    entry.second->taken = false;
+    entry.second->owner = -1;
+  }
+}
+
+extern "C" SemaphoreHandle_t xSemaphoreCreateMutex(void) {
+  auto* sem = new FakeSemaphore{true, false, -1, 0};
+  SemaphoreHandle_t handle = reinterpret_cast<SemaphoreHandle_t>(sem);
+  g_semaphores[handle] = std::unique_ptr<FakeSemaphore>(sem);
+  log_event("sem_create_mutex");
+  return handle;
+}
+
+extern "C" SemaphoreHandle_t xSemaphoreCreateBinary(void) {
+  auto* sem = new FakeSemaphore{false, true, -1, 0};
+  SemaphoreHandle_t handle = reinterpret_cast<SemaphoreHandle_t>(sem);
+  g_semaphores[handle] = std::unique_ptr<FakeSemaphore>(sem);
+  log_event("sem_create_binary");
+  return handle;
+}
+
+extern "C" BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks) {
+  (void)ticks;
+  auto it = g_semaphores.find(sem);
+  if (it == g_semaphores.end()) {
+    ++g_sem_violations;
+    log_event("sem_take_unknown");
+    return pdFALSE;
+  }
+  FakeSemaphore& state = *it->second;
+  if (state.is_mutex && state.taken && state.owner == g_current_task) {
+    // Recursive take: real FreeRTOS would deadlock/assert in this build.
+    ++g_sem_violations;
+    log_event("sem_take_recursive");
+    return pdFALSE;
+  }
+  if (state.taken) {
+    log_event("sem_take_blocked");
+    return pdFALSE;
+  }
+  state.taken = true;
+  state.owner = state.is_mutex ? g_current_task : -1;
+  log_event("sem_take");
+  return pdTRUE;
+}
+
+extern "C" BaseType_t xSemaphoreGive(SemaphoreHandle_t sem) {
+  auto it = g_semaphores.find(sem);
+  if (it == g_semaphores.end()) {
+    ++g_sem_violations;
+    log_event("sem_give_unknown");
+    return pdFALSE;
+  }
+  FakeSemaphore& state = *it->second;
+  if (!state.taken) {
+    ++g_sem_violations;
+    log_event("sem_give_unheld");
+    return pdFALSE;
+  }
+  if (state.is_mutex && state.owner != -1 && state.owner != g_current_task) {
+    ++g_sem_violations;
+    log_event("sem_give_wrong_task");
+    return pdFALSE;
+  }
+  state.taken = false;
+  state.owner = -1;
+  log_event("sem_give");
+  return pdTRUE;
+}
+
+namespace {
+TaskFunction_t g_last_task_fn = nullptr;
+void* g_last_task_param = nullptr;
+bool g_task_create_fails = false;
+}  // namespace
+
+extern "C" void fake_reset_task_flags() {
+  g_last_task_fn = nullptr;
+  g_last_task_param = nullptr;
+  g_task_create_fails = false;
+}
+
+extern "C" BaseType_t xTaskCreate(TaskFunction_t fn, const char* name,
+                                  uint32_t stack, void* param,
+                                  uint32_t priority, TaskHandle_t* handle) {
+  (void)name; (void)stack; (void)priority;
+  if (g_task_create_fails) {
+    log_event("task_create_failed");
+    return pdFAIL;
+  }
+  if (handle != nullptr) *handle = reinterpret_cast<TaskHandle_t>(0x1);
+  ++g_delayed_restart_tasks;
+  g_last_task_fn = fn;
+  g_last_task_param = param;
+  log_event("task_create");
+  return pdPASS;
+}
+
+extern "C" BaseType_t xTaskCreateWithCaps(TaskFunction_t fn, const char* name,
+                                          uint32_t stack, void* param,
+                                          uint32_t priority,
+                                          TaskHandle_t* handle, uint32_t caps) {
+  (void)fn; (void)name; (void)stack; (void)param; (void)priority; (void)caps;
+  if (g_task_fails_remaining > 0) {
+    --g_task_fails_remaining;
+    log_event("task_create_failed");
+    return pdFAIL;
+  }
+  if (handle != nullptr) *handle = reinterpret_cast<TaskHandle_t>(0x2);
+  g_last_task_fn = fn;
+  g_last_task_param = param;
+  log_event("task_create_caps");
+  return pdPASS;
+}
+
+namespace fake {
+void set_task_create_fails(bool fails) { g_task_create_fails = fails; }
+bool has_last_task() { return g_last_task_fn != nullptr; }
+void run_last_task(int task_id) {
+  set_current_task(task_id);
+  TaskFunction_t fn = g_last_task_fn;
+  void* param = g_last_task_param;
+  g_last_task_fn = nullptr;
+  g_last_task_param = nullptr;
+  if (fn == nullptr) return;
+  g_task_exit_armed = true;
+  if (sigsetjmp(g_task_exit_jump, 1) == 0) {
+    try {
+      fn(param);
+    } catch (const RestartSignal&) {
+      // esp_restart unwind: the simulated reboot happened here.
+    }
+  }
+  g_task_exit_armed = false;
+}
+}  // namespace fake
+
+extern "C" void vTaskDelete(TaskHandle_t handle) {
+  log_event("task_delete");
+  // Self-deletion never returns on device - and therefore never runs
+  // stack destructors. Longjmp out of the task body so the fake
+  // matches: any cleanup the task owed had to happen explicitly
+  // before this call.
+  if (handle == nullptr && g_task_exit_armed) {
+    siglongjmp(g_task_exit_jump, 1);
+  }
+}
+
+extern "C" void vTaskDelay(TickType_t ticks) {
+  (void)ticks;
+  log_event("task_delay");
+}
+
+// ------------------------------------------------------------ connectivity
+namespace connectivity {
+
+int add_hold(const char* name, Need need) {
+  (void)name; (void)need;
+  static int next_id = 1;
+  return next_id++;
+}
+
+void hold_for(HoldId id, uint32_t ms) {
+  (void)id; (void)ms;
+  log_event("link_hold");
+}
+
+void release(HoldId id) {
+  (void)id;
+  log_event("link_release");
+}
+
+void hold(HoldId id) {
+  (void)id;
+  log_event("link_hold");
+}
+
+bool wait_online(uint32_t timeout_ms) {
+  (void)timeout_ms;
+  log_event("wait_online");
+  return true;
+}
+
+}  // namespace connectivity

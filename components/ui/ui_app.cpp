@@ -19,8 +19,8 @@
 
 #include "board_buttons.hpp"
 #include "ota_confirm.hpp"
-#ifndef NDEBUG
-#endif
+#include "ota_offer.hpp"
+#include "ota_pull.hpp"
 #include "lvgl_port.hpp"
 
 namespace ui {
@@ -77,6 +77,7 @@ struct Runtime {
   // Same role as showing_setup, for the settings menu.
   bool showing_settings = false;
   SettingsMenu settings;
+  uint64_t update_epoch = 0;
   // Tracks whether the Setup page (rather than a carousel page) is the last
   // thing rendered, so entering/leaving setup mode triggers exactly one
   // atomic page replacement instead of one every 100 ms tick.
@@ -95,12 +96,8 @@ Runtime g_runtime;
 SemaphoreHandle_t g_publish_mutex = nullptr;
 app_core::AppSnapshot g_published_snapshot;
 bool g_published_dirty = false;
-std::string g_pending_update_status;
-bool g_pending_update_status_dirty = false;
-bool g_pending_update_available = false;
 #ifndef NDEBUG
-// Same mutex-guarded handoff as g_pending_update_status_dirty above, for
-// GET /dither-card (wifi_provision/portal.cpp) requesting the debug test
+// Mutex-guarded handoff for GET /dither-card requesting the debug test
 // card - a one-shot signal, cleared the tick it is observed.
 bool g_dither_card_requested = false;
 // LVGL-thread-only, unlike the flag above: never touched under
@@ -114,11 +111,7 @@ lv_obj_t* g_dither_card_screen = nullptr;
 #endif
 
 void (*g_setup_gesture_handler)() = nullptr;
-// Runs the release check off the LVGL thread; the result comes back through
-// set_update_status. Null until main registers it, in which case selecting the
-// row simply reports nothing rather than blocking the render loop on a network
-// call.
-void (*g_update_handler)(bool install) = nullptr;
+void (*g_update_check_handler)(uint64_t epoch) = nullptr;
 // Null until main registers it (see set_volume_changed_handler's own
 // comment for why this is separate from the preset's store handler), in
 // which case cycling the Volume row simply reports nothing rather than
@@ -305,6 +298,61 @@ bool initialize_runtime(Runtime& runtime, uint64_t now_ms) {
   return true;
 }
 
+void leave_settings(Runtime& runtime) {
+  runtime.showing_settings = false;
+  runtime.settings.hide_update_frame();
+  ota::cancel_check(runtime.update_epoch);
+  runtime.update_epoch = 0;
+}
+
+bool select_settings_item(Runtime& runtime, const board::QueuedButtonEvent& press) {
+  switch (runtime.settings.activate(press)) {
+    case SettingsAction::StartUpdateCheck:
+      if (g_update_check_handler == nullptr) return false;
+      runtime.update_epoch = ota::begin_check();
+      if (runtime.update_epoch != 0) {
+        runtime.context.settings_status = text(Text::SettingsChecking);
+        g_update_check_handler(runtime.update_epoch);
+      } else {
+        runtime.context.settings_status = "Device busy";
+      }
+      break;
+    case SettingsAction::StartUpdateInstall: {
+      if (runtime.update_epoch == 0) return false;  // Already answered.
+      const auto offer =
+          ota::consume_offer(runtime.settings.update_offer_generation());
+      runtime.update_epoch = 0;
+      if (offer.generation == 0) {
+        runtime.context.settings_status = "Check again before installing";
+      } else if (!ota::start_pull(offer.url, offer.sha256_hex, offer.size,
+                                  offer.tag)) {
+        runtime.context.settings_status = "Device busy";
+      } else {
+        runtime.context.settings_status = text(Text::SettingsChecking);
+      }
+      break;
+    }
+    case SettingsAction::EnterWifiSetup:
+      leave_settings(runtime);
+      if (g_setup_gesture_handler != nullptr) g_setup_gesture_handler();
+      break;
+    case SettingsAction::VolumeChanged:
+      if (g_volume_changed_handler != nullptr) g_volume_changed_handler();
+      break;
+    case SettingsAction::AirplayChanged:
+      if (g_airplay_changed_handler != nullptr) {
+        g_airplay_changed_handler(ui::airplay_enabled());
+      }
+      break;
+    case SettingsAction::None:
+    case SettingsAction::Exit:
+      return false;
+    case SettingsAction::LanguageChanged:
+      break;
+  }
+  return true;
+}
+
 void timer_callback(lv_timer_t* timer) {
   auto* runtime = static_cast<Runtime*>(lv_timer_get_user_data(timer));
   if (runtime == nullptr) return;
@@ -312,34 +360,21 @@ void timer_callback(lv_timer_t* timer) {
 
   if (!runtime->initialized) return;
 
-
   // Set when the settings page needs redrawing - the cursor moved, a value
   // changed, or it was just opened.
   bool settings_dirty = false;
-  SettingsAction settings_action = SettingsAction::None;
-
-  // Drained here rather than written directly by the checking task: this is
-  // the LVGL thread, and settings_status is read while rendering.
+#ifndef NDEBUG
   if (g_publish_mutex != nullptr &&
       xSemaphoreTake(g_publish_mutex, 0) == pdTRUE) {
-    if (g_pending_update_status_dirty) {
-      runtime->context.settings_status = g_pending_update_status;
-      runtime->settings.set_update_offered(g_pending_update_available);
-      g_pending_update_status_dirty = false;
-      settings_dirty = true;
-    }
-#ifndef NDEBUG
     if (g_dither_card_requested) {
       // Sticky, not one-shot: see the block below for why this is asserted
       // every tick rather than loaded once and left alone.
       g_dither_card_active = true;
       g_dither_card_requested = false;
     }
-#endif
     xSemaphoreGive(g_publish_mutex);
   }
 
-#ifndef NDEBUG
   // Owns the display until POST /restart, the same way OTA/Setup/Settings
   // own it below for their own reasons - a test card that loses a race
   // with the carousel is not usable for the thing it exists for.
@@ -360,6 +395,7 @@ void timer_callback(lv_timer_t* timer) {
   // it here every tick costs nothing on all the ticks it was not actually
   // needed.
   if (g_dither_card_active) {
+    if (runtime->showing_settings) leave_settings(*runtime);
     if (g_dither_card_screen == nullptr) {
       g_dither_card_screen = build_dither_card_screen();
     }
@@ -432,8 +468,9 @@ void timer_callback(lv_timer_t* timer) {
   bool page_rebuilt = false;
   QueueHandle_t queue = board::button_event_queue();
   if (queue != nullptr) {
-    board::ButtonEvent event;
-    while (xQueueReceive(queue, &event, 0) == pdTRUE) {
+    board::QueuedButtonEvent queued;
+    while (xQueueReceive(queue, &queued, 0) == pdTRUE) {
+      const board::ButtonEvent event = queued.event;
       // The confirm prompt takes the buttons before anything else can: while
       // it is up they mean yes and no, and the screen says so.
       if (app_core::ota_awaits_confirm(runtime->snapshot.ota)) {
@@ -458,7 +495,7 @@ void timer_callback(lv_timer_t* timer) {
       if (runtime->showing_settings) {
         if (event == board::ButtonEvent::EnterSetup) {
           ESP_LOGI(kTag, "button event=KEY-LONG action=leave-settings");
-          runtime->showing_settings = false;
+          leave_settings(*runtime);
           runtime->carousel.page_started_ms = now_ms;
           (void)render_current(*runtime, "settings-exit", false);
           page_rebuilt = true;
@@ -467,8 +504,9 @@ void timer_callback(lv_timer_t* timer) {
           runtime->context.settings_focus = runtime->settings.focused_index();
           settings_dirty = true;
         } else if (event == board::ButtonEvent::Next) {
-          settings_action = runtime->settings.activate();
-          settings_dirty = true;
+          if (select_settings_item(*runtime, queued)) {
+            settings_dirty = true;
+          }
         }
         continue;
       }
@@ -704,6 +742,7 @@ void timer_callback(lv_timer_t* timer) {
 #endif
     }
     runtime->showing_ota = true;
+    runtime->settings.hide_update_frame();
     // Not setup.active: Setup may still be logically active underneath, but it
     // is not what is on the screen. Leaving this true would make the Setup
     // block below skip its rebuild once the write finishes, stranding the OTA
@@ -722,38 +761,34 @@ void timer_callback(lv_timer_t* timer) {
     page_rebuilt = true;
   }
 
-  if (settings_action == SettingsAction::VolumeChanged) {
-    if (g_volume_changed_handler != nullptr) g_volume_changed_handler();
-  } else if (settings_action == SettingsAction::AirplayChanged) {
-    if (g_airplay_changed_handler != nullptr) {
-      g_airplay_changed_handler(ui::airplay_enabled());
-    }
-  } else if (settings_action == SettingsAction::StartUpdateCheck) {
-    runtime->context.settings_status = text(Text::SettingsChecking);
-    if (g_update_handler != nullptr) g_update_handler(false);
-  } else if (settings_action == SettingsAction::StartUpdateInstall) {
-    // No confirmation prompt here, unlike a push from the network. That prompt
-    // exists because a push has no other authorisation - anyone on the LAN can
-    // send one. This install was started by someone holding the board and
-    //选ing the row; asking them to confirm the button they just pressed is a
-    // second press for no added assurance.
-    runtime->context.settings_status = text(Text::SettingsChecking);
-    runtime->settings.set_update_offered(false);
-    if (g_update_handler != nullptr) g_update_handler(true);
-  } else if (settings_action == SettingsAction::EnterWifiSetup) {
-    // Leaves the menu first: Wi-Fi setup is its own page, and the two must not
-    // both believe they own the screen.
-    runtime->showing_settings = false;
-    settings_dirty = false;
-    if (g_setup_gesture_handler != nullptr) g_setup_gesture_handler();
-  }
-
   if (runtime->showing_settings) {
-    if (settings_dirty) {
-      const lv_obj_t* rendered =
-          render_page(runtime->context, runtime->snapshot,
-                      app_core::PageKey{app_core::PageId::Settings, 0}, safe_canvas(), 0, 0);
-      if (rendered == nullptr) ESP_LOGE(kTag, "renderer failure page=Settings");
+    // Read the paired status and token only after processing queued keys.
+    // Keep using the last presented frame until this replacement flushes.
+    uint64_t display_generation = 0;
+    if (runtime->update_epoch != 0) {
+      const auto check = ota::read_check(runtime->update_epoch);
+      if (!check) {
+        runtime->update_epoch = 0;
+        runtime->context.settings_status = "Check again before installing";
+        settings_dirty = true;
+      } else if (!check->pending) {
+        display_generation = check->offer_generation;
+        if (runtime->context.settings_status != check->status) {
+          runtime->context.settings_status = check->status;
+          settings_dirty = true;
+        }
+      }
+    }
+    if (settings_dirty || !runtime->settings.frame_presented() ||
+        display_generation != runtime->settings.update_offer_generation()) {
+      if (!runtime->settings.render_update_frame(display_generation, [&] {
+            const auto* page = render_page(runtime->context, runtime->snapshot,
+                                           {app_core::PageId::Settings, 0},
+                                           safe_canvas(), 0, 0);
+            return page != nullptr ? board::lvgl_present_now() : int64_t{0};
+          })) {
+        ESP_LOGE(kTag, "renderer failure page=Settings");
+      }
     }
     // Returns before the tray and label paths: this page carries neither.
     runtime->showing_setup = false;
@@ -862,24 +897,12 @@ void set_setup_gesture_handler(void (*handler)()) {
   g_setup_gesture_handler = handler;
 }
 
-void set_update_handler(void (*handler)(bool install)) {
-  g_update_handler = handler;
+void set_update_check_handler(void (*handler)(uint64_t epoch)) {
+  g_update_check_handler = handler;
 }
 
 void set_volume_changed_handler(void (*handler)()) {
   g_volume_changed_handler = handler;
-}
-
-void set_update_status(const std::string& status, bool install_available) {
-  // Written from whatever task ran the check. It is read on the LVGL thread on
-  // the next tick, and a torn read of a std::string would be a crash, so the
-  // publish goes through the same mutex the snapshot handoff uses.
-  if (g_publish_mutex == nullptr) return;
-  if (xSemaphoreTake(g_publish_mutex, portMAX_DELAY) != pdTRUE) return;
-  g_pending_update_status = status;
-  g_pending_update_available = install_available;
-  g_pending_update_status_dirty = true;
-  xSemaphoreGive(g_publish_mutex);
 }
 
 #ifndef NDEBUG

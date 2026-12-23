@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace ota {
@@ -10,8 +11,21 @@ struct ReleaseInfo {
   std::string version;
   // Download URL of the release's firmware asset.
   std::string firmware_url;
-  // True only when `version` parsed and is strictly newer than the running
-  // image. Never inferred from "the tag differs" - see ota_version.hpp.
+  // Size in bytes of that asset as published in the release metadata, and
+  // its SHA-256 hex (bare, lowercase) from the asset's "digest" field.
+  // Both stay empty/zero when the metadata did not carry them - which is
+  // exactly the case `verified` exists to refuse.
+  uint64_t firmware_size = 0;
+  std::string firmware_sha256;
+  // True only when every trust gate passed (ota_release_trust.hpp): stable
+  // (not draft, not prerelease), the exact expected app asset name, a
+  // download URL under the configured repository, and a size + SHA-256
+  // from the release metadata that are present and plausible. An
+  // unverified release is reported, never offered for install.
+  bool verified = false;
+  // True only when `version` parsed, is strictly newer than the running
+  // image, and `verified` holds. Never inferred from "the tag differs" -
+  // see ota_version.hpp. Downgrades and same-version offers are false.
   bool update_available = false;
   // ASCII, safe for the panel and the settings page.
   std::string message;

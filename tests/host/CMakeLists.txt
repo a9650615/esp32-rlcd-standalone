@@ -91,6 +91,7 @@ add_executable(host_tests
     ../../components/ota/ota_quiesce.cpp
     ../../components/ota/ota_prefix.cpp
     ../../components/ota/ota_version.cpp
+    ../../components/ota/ota_release_trust.cpp
     ../../components/ui/ui_strings.cpp
     ../../components/ui/settings_menu.cpp
     ../../modules/airplay/artwork.cpp
@@ -125,6 +126,37 @@ endif()
 
 enable_testing()
 add_test(NAME host_tests COMMAND host_tests)
+
+# OTA engine harness: drives the real ota_session / ota_pull / ota_release /
+# ota_offer translation units against a fully fake ESP-IDF layer
+# (tests/host/stubs + stub_esp.cpp), so cross-task ownership, redirect and
+# offer sequencing can be tested on the host with synthetic responses.
+add_executable(test_ota_engine
+    test_ota_engine.cpp
+    stub_esp.cpp
+    ../../components/ota/ota_session.cpp
+    ../../components/ota/ota_pull.cpp
+    ../../components/ota/ota_release.cpp
+    ../../components/ota/ota_offer.cpp
+    ../../components/ota/ota_device_profile.cpp
+    ../../components/ota/ota_image.cpp
+    ../../components/ota/ota_prefix.cpp
+    ../../components/ota/ota_version.cpp
+    ../../components/ota/ota_release_trust.cpp
+    ../../components/ota/ota_quiesce.cpp
+    ${CJSON_DIR}/cJSON.c
+)
+target_include_directories(test_ota_engine PRIVATE
+    stubs
+    ../../components/ota/include
+    ../../components/app_core/include
+    ../../components/connectivity/include
+    ${CJSON_DIR}
+)
+add_test(NAME ota_engine COMMAND test_ota_engine)
+# Device TUs read CONFIG_* macros from sdkconfig.h, force-included by the
+# IDF build; mirror that here so the same sources compile unchanged.
+target_compile_options(test_ota_engine PRIVATE -include sdkconfig.h)
 
 # Regression coverage for bind_i1_canvas()'s background-opacity parameter
 # (components/ui/ui_theme.cpp). host_tests above deliberately never links
