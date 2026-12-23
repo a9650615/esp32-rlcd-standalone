@@ -71,10 +71,9 @@ owns AirPlay volume and multiplying by a second local scale would be wrong.
 **The device name has one imperfect source, and one better one nobody has
 fetched.** What ships reads the sender's mDNS hostname through
 `raop_get_remote_hostname()` and swaps hyphens for spaces. That value is the
-mDNS-normalised form - a real iPhone came through as
-`yuu-matosho-iPhone-16-ha`: spaces hyphenated, non-ASCII transliterated, and
-truncated. It is better than a literal `AIRPLAY` and it is not the name the
-owner set.
+mDNS-normalised form - on hardware, a real iPhone's name came through with its
+spaces hyphenated, non-ASCII transliterated, and the end truncated. It
+is better than a literal `AIRPLAY` and it is not the name the owner set.
 
 The name the owner set is in the DACP service's TXT record, under `CtlN`
 (Controller Name), in UTF-8 and untruncated. It is reachable:

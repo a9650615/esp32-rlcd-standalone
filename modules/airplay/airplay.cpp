@@ -76,10 +76,10 @@ std::mutex g_state_mutex;
 // before this existed.
 //
 // mDNS hostnames are already ASCII-normalised with spaces turned into
-// hyphens (observed on hardware: "yuu-matosho-iPhone-16-ha" for a phone
-// actually named with spaces) - turning them back is a cheap, good-enough
-// undo, not an exact inverse (a name with a genuine hyphen in it loses that
-// hyphen too), and it was the option chosen over the alternatives: parsing
+// hyphens (observed on hardware, with a phone actually named with
+// spaces) - turning them back is a cheap, good-enough undo, not
+// an exact inverse (a name with a genuine hyphen in it loses that hyphen
+// too), and it was the option chosen over the alternatives: parsing
 // the DACP TXT record's CtlN field is not guaranteed present on every
 // sender, and a full mDNS TXT parser for one display string was judged more
 // machinery than this is worth.
