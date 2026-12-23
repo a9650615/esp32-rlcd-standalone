@@ -59,9 +59,9 @@ void render_ota(lv_obj_t* parent, const app_core::AppSnapshot& snapshot,
 
   // While the prompt is up the percentage row is free, and what belongs in it
   // is the thing the decision is actually about: which version replaces which.
-  // "Something is being pushed from 192.168.3.111" is not enough to answer
-  // with. The offered version comes out of the image's own descriptor, never
-  // from whoever sent it - see OtaData::version.
+  // The address of whoever is pushing is not enough to answer with. The
+  // offered version comes out of the image's own descriptor, never from
+  // whoever sent it - see OtaData::version.
   if (app_core::ota_awaits_confirm(ota)) {
     const esp_app_desc_t* running = esp_app_get_description();
     char line[48];

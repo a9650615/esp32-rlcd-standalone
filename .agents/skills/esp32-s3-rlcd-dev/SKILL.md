@@ -7,6 +7,10 @@ description: Develop, build, flash, diagnose, and recover projects for the Waves
 
 Develop this board from measured hardware facts and pinned first-party sources. Preserve a verified full-Flash backup before the first write.
 
+## Keep private values out of the repo
+
+This repository is public. Never write real device names, IP addresses, or personal data into files or commit messages; describe them in words, or use an obviously fake name or a documentation address (`192.0.2.0/24`).
+
 ## Start safely
 
 1. Confirm the target says `ESP32-S3-RLCD-4.2`; do not reuse this pin map for similarly named Touch-LCD boards.
