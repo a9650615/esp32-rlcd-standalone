@@ -45,14 +45,18 @@ account, or private feed name is visible before publishing.
 
 ## Status: what is released, what is not
 
-- **Public release: `v0.1.2`** (git tag `v0.1.2`). This is the version to
-  install if you want the published build.
-- **Candidate, not released: `0.2.1`** (this tree). See the
-  [0.2.1 release notes](docs/releases/0.2.1-ota-release.md); it includes the
-  standby-power work from the
-  [0.1.56 draft](docs/releases/0.1.56-release-notes-draft.md). It has not
-  passed its hardware gate. Do not treat it as a release, and do not quote
-  battery-life figures for it.
+- **Public release: `v0.1.2`** (git tag `v0.1.2`). Until the `v0.2.1`
+  release is published, this is the version to install if you want the
+  published build.
+- **Final standalone release: `0.2.1`** (this tree's `version.txt`).
+  Maintainer decision 2027-01-02: `0.2.1` is the last standalone
+  release. After it, this line is frozen and receives security fixes
+  only; new features move to the EdgeWeave board package for this
+  board. See the [0.2.1 release notes](docs/releases/0.2.1-ota-release.md)
+  for what changed, what was verified (host tests and the QEMU
+  emulator suite), and what was not (the real-board hardware gate has
+  not been run on this binary). Do not quote battery-life figures for
+  it: none are claimed.
 
 ## Supported hardware — and its limits
 
@@ -184,14 +188,16 @@ release to that repository could publish a matching pair — the image
 header checks above and the rollback guard remain the backstops. A
 newer-but-unverified offer is reported and refused, never silently
 installed. Downgrades are refused too (strictly-newer only), so e.g.
-candidate `0.2.1` will not accept the older published `v0.1.2`.
+`0.2.1` will not accept the older published `v0.1.2`.
 
 Honest status: this path is implemented and covered by host tests and
-synthetic release metadata, but the candidate has **not** yet been
-verified end to end on hardware — first USB flash, then a GitHub check,
-install, and rollback are still to be exercised on a real board (see
-the release-notes draft's pending list). Until that passes, treat
-GitHub-release update as available-but-unproven and keep the upload
+by the QEMU emulator suite (fake GitHub, simulated presses): install,
+wrong-digest and truncated-download refusals, and rollback of a broken
+image all pass there. It has **not** been verified end to end on real
+hardware for `0.2.1` — first USB flash, a check against the real
+GitHub release, install, and rollback on a physical board are still
+open (see the release notes' hardware-gate list). Treat GitHub-release
+update as emulator-verified but hardware-unproven, and keep the upload
 routes above as your fallback.
 
 Every route refuses a wrong file before erasing anything. The first 112
