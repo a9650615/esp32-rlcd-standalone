@@ -2,10 +2,12 @@
 
 #include <esp_app_desc.h>
 #include <esp_http_server.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_timer.h>
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_system.h>
-#include <esp_timer.h>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
 #include <esp_heap_caps.h>
@@ -14,6 +16,7 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,9 +26,15 @@
 #include "ui_app.hpp"
 #include "ota_confirm.hpp"
 #include "ota_image.hpp"
+#include "ota_offer.hpp"
 #include "ota_pull.hpp"
+#include "ota_push_outcome.hpp"
+#include "ota_release_trust.hpp"
 #include "ota_release.hpp"
 #include "ota_session.hpp"
+#include "peer_alive.hpp"
+#include "push_reply.hpp"
+#include "push_preamble.hpp"
 #include "wifi_provision.hpp"
 
 #include <memory>
@@ -135,23 +144,21 @@ void report_ota_failure(const char* reason) {
   set_ota(data);
 }
 
-void restart_timer_fired(void*) { esp_restart(); }
-
 // Rebooting inside the request handler drops the socket mid-response, so the
 // phone reports a network error for an update that in fact succeeded. Answer
-// first, give the response time to drain, then restart.
-void schedule_restart() {
-  static esp_timer_handle_t timer = nullptr;
-  if (timer != nullptr) return;
-  esp_timer_create_args_t args{};
-  args.callback = &restart_timer_fired;
-  args.name = "ota_restart";
-  if (esp_timer_create(&args, &timer) != ESP_OK) {
-    ESP_LOGE(kTag, "restart timer unavailable; restarting immediately");
-    esp_restart();
-  }
-  (void)esp_timer_start_once(timer, 1'500'000);
-}
+// first (the 1.5 s delay gives the response time to drain), then restart.
+// Scheduling itself lives in ota::schedule_restart_after_response
+// (ota_session.hpp): a one-shot timer, a dedicated one-shot task if the
+// timer cannot be created/started, and never a synchronous restart here.
+// When it reports false the caller must say so in its response - the user
+// then restarts manually, and the write permit stays held until that
+// reboot so no second write can start against an armed slot.
+constexpr uint32_t kRestartDelayMs = 1500;
+
+constexpr const char* kManualRestartNotice =
+    " The device could not schedule its own restart: please restart it "
+    "manually (power cycle or reset button) now. Until the new firmware "
+    "has booted, do not start another update.";
 
 std::string error_text(wifi_config::CredentialError error) {
   switch (error) {
@@ -203,7 +210,7 @@ std::string render_form_page(const std::string& error, const std::string& pw) {
 // nothing is fetched just because the page was opened.
 std::string render_update_page(const std::string& pw,
                                const std::string& release_message,
-                               const std::string& release_url,
+                               uint64_t offer_generation,
                                const std::string& error) {
   std::string html =
       "<!DOCTYPE html><html><head><title>RLCD Firmware</title>"
@@ -223,11 +230,20 @@ std::string render_update_page(const std::string& pw,
       "<input type=\"submit\" value=\"Check now\"></form>";
   // Only offered once a check actually found a newer build with an asset, so
   // the install button cannot be pressed on a guess.
-  if (!release_url.empty()) {
+  if (offer_generation != 0) {
+    // The install form carries only the offer's generation. Everything
+    // worth trusting - tag, asset, URL, size, SHA-256 - lives in the
+    // board-side offer store (ota_offer.hpp), deposited there by this
+    // device's own check. A browser echoing URL/size/digest back would
+    // prove nothing (old pages, edited forms), and an empty echo must
+    // never silently become a manual pull; so the form proves only
+    // "I am answering the current offer", and the device decides the
+    // rest. The password above remains the authorisation to be here.
     html +=
-        "<form method=\"POST\" action=\"/ota-url\">"
+        "<form method=\"POST\" action=\"/update-install\">"
         "<input type=\"hidden\" name=\"pw\" value=\"" + pw + "\">"
-        "<input type=\"hidden\" name=\"url\" value=\"" + release_url + "\">"
+        "<input type=\"hidden\" name=\"gen\" value=\"" +
+        std::to_string(offer_generation) + "\">"
         "<input type=\"submit\" value=\"Install this release\"></form>";
   }
 
@@ -359,6 +375,7 @@ int recv_with_bounded_retry(httpd_req_t* req, char* buffer, size_t max_len) {
 }
 
 esp_err_t root_get_handler(httpd_req_t* req) {
+  renew_setup_demand();
   const std::string pw = query_pw(req);
   if (portal_password_ok(pw)) {
     ESP_LOGI(kTag, "GET / -> setup form shown");
@@ -371,6 +388,7 @@ esp_err_t root_get_handler(httpd_req_t* req) {
 }
 
 esp_err_t root_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
   // The spec allows the password as a ?pw= query parameter too, not just
   // the hidden form field, so check that first.
   const std::string query_password = query_pw(req);
@@ -436,6 +454,9 @@ esp_err_t root_post_handler(httpd_req_t* req) {
 // iOS's captive-portal webview requires response content to recognize a
 // redirect; an empty 30x is not sufficient.
 esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
+  // A candidate joined the AP: that is exactly the activity between the
+  // phone and the board the idle bound measures, captive probes included.
+  renew_setup_demand();
   // Captive-portal probing hits this constantly (every associated client,
   // repeatedly); debug level keeps it out of the way while still available.
   // This handler fires for paths other than "/", so unlike the root routes
@@ -452,6 +473,18 @@ esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
   return ESP_OK;
 }
 
+// The peer-liveness probe itself lives in peer_alive.cpp (shared with its
+// host socketpair test); portal only owns the socket it points at.
+
+// Every refusal of a push that holds the write permit leaves through here.
+void refuse_push(httpd_req_t* req, const char* status, const char* reason) {
+  ota::send_then_release([&] {
+    const bool sent = send_refusal(req, status, reason);
+    ESP_LOGW(kTag, "POST /ota -> %s: %s%s", status, reason,
+             sent ? "" : " (NOT sent)");
+  });
+}
+
 // Streams the request body straight into the inactive OTA slot. No multipart
 // parsing and no staging file: this device has neither the RAM to hold a
 // 1.5 MB image nor a filesystem to spill it to, so the bytes go from socket to
@@ -461,11 +494,38 @@ esp_err_t redirect_404_handler(httpd_req_t* req, httpd_err_code_t) {
 // is ota::Session's problem - it refuses to erase anything until the header
 // proves the upload is this project's firmware.
 esp_err_t ota_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
+  // The shared firmware-write lock (ota_session.hpp), claimed at entry -
+  // before the confirmation wait - so this upload can never run against
+  // a pull (or a second upload) writing the same slot. Every failure
+  // return below gives it back only after its Session is destroyed
+  // (ScopedSession::destroy - destructor, link hold and all) and after the
+  // failure response is sent (refuse_push); the success return deliberately
+  // does not, because the scheduled restart reboots within moments and the
+  // permit is held to the reset.
+  if (!ota::claim_write_lock()) {
+    ESP_LOGW(kTag, "POST /ota -> refused: a firmware write is in progress");
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                        "Device busy; a firmware write is in progress");
+    return ESP_OK;
+  }
+  // The push's own link demand: it covers the confirmation wait, when no
+  // Session exists yet, and the reply, when none exists any more. Ended by
+  // ota::end_push() on every failure exit; on success it lasts to the reboot.
+  ota::hold_push_link();
   // Held across the confirmation so the bytes already off the wire are fed to
   // the Session once it exists. They must reach flash exactly once - the same
   // rule PrefixInspector follows internally.
   uint8_t preamble[ota::kImagePrefixBytes];
   std::size_t preamble_len = 0;
+  // The liveness probe's context lives at handler scope, not inside the
+  // confirmation branch: ota_peer_alive() drains buffered body bytes into
+  // it while waiting for the answer, and those bytes must still be here
+  // after the branch closes, to be written to the Session (in wire order,
+  // after the preamble) before more is read from the socket. On every
+  // non-accepted exit the context simply frees them: nothing was written
+  // to flash, exactly as before.
+  OtaPeerCtx peer_ctx;
   // Either the setup page's session password, or - when there is no session,
   // which is the normal state on the home network - somebody at the board
   // saying yes. The endpoint listens whenever the board is online so nothing
@@ -501,23 +561,97 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     //
     // It also means a file that is not firmware at all is refused without
     // putting a prompt on the panel for someone to walk over and answer.
-    while (preamble_len < ota::kImagePrefixBytes &&
-           preamble_len < req->content_len) {
-      const int received = recv_with_bounded_retry(
-          req, reinterpret_cast<char*>(preamble) + preamble_len,
-          ota::kImagePrefixBytes - preamble_len);
-      if (received <= 0) {
-        ESP_LOGE(kTag, "POST /ota -> transfer died before the header arrived");
-        return ESP_FAIL;
-      }
-      preamble_len += static_cast<std::size_t>(received);
+    const std::size_t declared = static_cast<std::size_t>(req->content_len);
+    const PreambleRead read = read_push_preamble(
+        preamble, std::min<std::size_t>(ota::kImagePrefixBytes, declared),
+        preamble_len,
+        [req](uint8_t* out, std::size_t want) {
+          return httpd_req_recv(req, reinterpret_cast<char*>(out), want);
+        },
+        [] { return esp_timer_get_time(); });
+    if (read == PreambleRead::TooSlow) {
+      ESP_LOGE(kTag, "POST /ota -> image header did not arrive in time");
+      refuse_push(req, HTTPD_408, "Image header arrived too slowly");
+      return ESP_FAIL;  // close: the rest of the body is still in flight
+    }
+    if (read == PreambleRead::Closed) {
+      ESP_LOGE(kTag, "POST /ota -> transfer died before the header arrived");
+      ota::end_push();
+      return ESP_FAIL;
     }
     const ota::ImageInfo info =
         ota::inspect_image_prefix(preamble, preamble_len);
     if (info.verdict != ota::ImageVerdict::Ok) {
       const char* reason = ota::image_verdict_message(info.verdict);
       ESP_LOGE(kTag, "POST /ota -> refused before prompting: %s", reason);
-      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      refuse_push(req, HTTPD_400, reason);
+      return ESP_OK;
+    }
+
+    // Bound the probe stash before anything is staged: at most the
+    // declared body past the preamble, and never more than the OTA slot
+    // the image would land in. Past the bound the probe drains and
+    // counts without storing (see peer_alive.hpp), so a peer flooding
+    // the confirm window cannot pin the memory the countdown display
+    // shares this wait with, and excess bytes surface as a protocol
+    // violation for the failure exits below.
+    {
+      const esp_partition_t* next_slot =
+          esp_ota_get_next_update_partition(nullptr);
+      const std::size_t slot_size =
+          next_slot != nullptr ? static_cast<std::size_t>(next_slot->size) : 0;
+      peer_ctx.drained_limit = ota_upload_stash_limit(
+          static_cast<std::size_t>(req->content_len), preamble_len,
+          slot_size);
+    }
+
+    // Move esp_http_server's internally buffered body bytes into the
+    // probe stash, in wire order, before the probe starts draining the
+    // raw socket. httpd's pending buffer (PARSER_BLOCK_SIZE = 128 bytes
+    // in ESP-IDF 5.5.2's esp_httpd_priv.h) can hold body bytes that
+    // arrived with the headers, past the preamble; a raw socket drain
+    // would skip over them and write the upload out of order. One-byte
+    // httpd_req_recv calls return pending bytes without touching the
+    // socket, and once pending is exhausted they return wire-next
+    // socket bytes, which are equally in order at the head of the
+    // stash - so pulling a bounded run is safe either way, and reaching
+    // a timeout proves pending is drained however large it ever grows.
+    // The 1 s deadline bounds how many pull calls are attempted, not
+    // how long the first one can block: a single httpd_req_recv may
+    // wait out httpd's recv timeout (20 s in the formal config), so
+    // the worst case is one such timeout before the deadline check
+    // stops further pulls - at most one timeout of prompt delay in
+    // total, not one per byte. Capacity for the whole run is reserved
+    // first, so no pulled byte can be lost to allocation; the append
+    // result is still checked, because a lost byte cannot be pushed
+    // back into httpd's stream and would silently corrupt the upload.
+    if (!peer_ctx.reserve_drained(128)) {
+      ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
+      refuse_push(req, HTTPD_500, "out of memory");
+      return ESP_OK;
+    }
+    const int64_t pull_deadline_us = esp_timer_get_time() + 1000000;
+    for (int pulled = 0; pulled < 128; ++pulled) {
+      if (esp_timer_get_time() >= pull_deadline_us) {
+        break;
+      }
+      uint8_t byte = 0;
+      const int received = httpd_req_recv(req, reinterpret_cast<char*>(&byte), 1);
+      if (received <= 0) {
+        break;
+      }
+      if (!peer_ctx.append_drained(&byte, 1)) {
+        ESP_LOGE(kTag, "POST /ota -> no memory to stage the upload prompt");
+        refuse_push(req, HTTPD_500, "out of memory");
+        return ESP_OK;
+      }
+    }
+    if (peer_ctx.protocol_violation()) {
+      ESP_LOGE(kTag,
+               "POST /ota -> peer sent more than the declared length "
+               "(%zu staged of %zu drained)",
+               peer_ctx.drained_len, peer_ctx.drained_total);
+      refuse_push(req, HTTPD_400, "upload exceeds declared length");
       return ESP_OK;
     }
 
@@ -539,22 +673,42 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
       notice.version = info.version;
       set_ota(notice);
     }
+    const uint32_t waited_ms = 0;
     const ota::ConfirmResult answer = ota::ConfirmResult::Accepted;
 #else
+    peer_ctx.sock = sock;
+    uint32_t waited_ms = 0;
     const ota::ConfirmResult answer =
-        ota::request_confirm(peer, info.version, kOtaConfirmTimeoutMs);
+        ota::request_confirm(peer, info.version, kOtaConfirmTimeoutMs,
+                             &ota_peer_alive, &peer_ctx, &waited_ms);
 #endif
     if (answer != ota::ConfirmResult::Accepted) {
-      ESP_LOGW(kTag, "POST /ota -> not confirmed at the board");
-      httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
-                          "Not confirmed on the device");
+      ota::finish_unaccepted_push(
+          answer, ota_peer_link_lost(peer_ctx), waited_ms, peer_ctx.end_errno,
+          [req](const char* reason) {
+            return send_refusal(req, "403 Forbidden", reason);
+          });
+      return ESP_OK;
+    }
+    ota::record_push({ota::PushOutcome::Accepted, waited_ms, false});
+    // Accepted, but the probe counted more body bytes than the declared
+    // length allows for during the wait: a protocol violation, not a
+    // disconnect (the peer is still there to hear it). Reply first, then
+    // release, through the same failure exit as every other refusal -
+    // and before any Session exists, so nothing was written to flash.
+    if (peer_ctx.protocol_violation()) {
+      ESP_LOGE(kTag,
+               "POST /ota -> peer sent more than the declared length "
+               "(%zu staged of %zu drained)",
+               peer_ctx.drained_len, peer_ctx.drained_total);
+      refuse_push(req, HTTPD_400, "upload exceeds declared length");
       return ESP_OK;
     }
   }
 
   // content_len of 0 means the client sent no length, in which case the panel
   // shows WORKING rather than a fabricated percentage.
-  ota::Session session(static_cast<std::size_t>(req->content_len));
+  ota::ScopedSession session(static_cast<std::size_t>(req->content_len));
   ESP_LOGW(kTag, "POST /ota -> firmware upload starting, %u bytes declared",
            static_cast<unsigned>(req->content_len));
 
@@ -567,17 +721,41 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
   // Whatever was read to identify the image goes in first, in order, before
   // anything still on the wire.
   if (preamble_len > 0) {
-    const esp_err_t written = session.write(preamble, preamble_len);
+    const esp_err_t written = session->write(preamble, preamble_len);
     if (written != ESP_OK) {
       const char* reason = written == ESP_ERR_INVALID_VERSION
-                               ? ota::image_verdict_message(session.verdict())
+                               ? ota::image_verdict_message(session->verdict())
                                : esp_err_to_name(written);
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
-      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      session.destroy();
+      refuse_push(req, HTTPD_400, reason);
       return ESP_OK;
     }
     remaining -= preamble_len;
+  }
+  // Next in wire order: whatever the liveness probe drained out of the
+  // socket into its stash while the confirmation was being answered.
+  // Those bytes are body the pusher already sent; they reach flash now,
+  // exactly once, before anything still on the wire is read.
+  if (peer_ctx.drained_len > 0) {
+    const esp_err_t written =
+        session->write(peer_ctx.drained, peer_ctx.drained_len);
+    if (written != ESP_OK) {
+      const char* reason = written == ESP_ERR_INVALID_VERSION
+                               ? ota::image_verdict_message(session->verdict())
+                               : esp_err_to_name(written);
+      ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
+      report_ota_failure(reason);
+      session.destroy();
+      refuse_push(req, HTTPD_400, reason);
+      return ESP_OK;
+    }
+    // Saturating: staged bytes are bounded by the stash limit (which the
+    // violation checks above already enforced against the declared
+    // length), and this clamp keeps the arithmetic safe regardless.
+    remaining = ota_remaining_after_stash(remaining, peer_ctx.drained_len);
+    peer_ctx.reset_drained();
   }
   while (remaining > 0) {
     const int received = recv_with_bounded_retry(
@@ -586,25 +764,30 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
     if (received <= 0) {
       ESP_LOGE(kTag, "POST /ota -> transfer died with %u bytes left",
                static_cast<unsigned>(remaining));
-      // Session's destructor aborts, so the half-written slot is released.
+      // Destroy the Session before releasing the permit: the permit's
+      // contract is cleanup first, then release - a destructor left to
+      // return-time would run after the permit is already back.
+      session.destroy();
       report_ota_failure("Upload interrupted");
+      ota::end_push();
       return ESP_FAIL;
     }
     const esp_err_t written =
-        session.write(buffer.get(), static_cast<std::size_t>(received));
+        session->write(buffer.get(), static_cast<std::size_t>(received));
     if (written != ESP_OK) {
       const char* reason = written == ESP_ERR_INVALID_VERSION
-                               ? ota::image_verdict_message(session.verdict())
+                               ? ota::image_verdict_message(session->verdict())
                                : esp_err_to_name(written);
       ESP_LOGE(kTag, "POST /ota -> rejected: %s", reason);
       report_ota_failure(reason);
-      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+      session.destroy();
+      refuse_push(req, HTTPD_400, reason);
       return ESP_OK;
     }
     remaining -= static_cast<std::size_t>(received);
   }
 
-  const esp_err_t finished = session.finish();
+  const esp_err_t finished = session->finish();
   // Right after esp_ota_end()'s esp_image_verify() - the path that actually
   // overflowed the old 4 KiB default - regardless of whether it passed, since
   // a rejected image still ran the same verification code on this stack.
@@ -623,21 +806,35 @@ esp_err_t ota_post_handler(httpd_req_t* req) {
                              : "Image failed its own integrity check";
     ESP_LOGE(kTag, "POST /ota -> %s (%s)", reason, esp_err_to_name(finished));
     report_ota_failure(reason);
-    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
+    session.destroy();
+    refuse_push(req, HTTPD_400, reason);
     return ESP_OK;
   }
 
+  // Success: destroy the Session now (its abort is a no-op after
+  // finish(); the link hold drops here) - the permit itself is never
+  // released on this path, it is held to the reboot below.
+  session.destroy();
+
+  // Schedule first, then answer: the delay leaves the response time to
+  // drain, and scheduling first lets a failure be reported in this very
+  // response instead of leaving the user watching a board that never
+  // restarts. The permit stays held on the failure path too (see
+  // kManualRestartNotice), so nothing else can write until that reboot.
+  const bool restart_scheduled =
+      ota::schedule_restart_after_response(kRestartDelayMs);
   httpd_resp_sendstr(req,
-                     "Firmware accepted. The device is restarting and will "
-                     "verify the new image; if it fails, it rolls back on its "
-                     "own. Watch the display.");
-  // Answer first, then restart: rebooting inside the handler drops the socket
-  // and the phone shows a network error for an update that actually worked.
-  schedule_restart();
+                     (std::string("Firmware accepted. The device is "
+                                  "restarting and will verify the new "
+                                  "image; if it fails, it rolls back on "
+                                  "its own. Watch the display.") +
+                      (restart_scheduled ? "" : kManualRestartNotice))
+                         .c_str());
   return ESP_OK;
 }
 
 esp_err_t ota_url_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
   if (req->content_len == 0 || req->content_len >= kMaxFormBody) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
     return ESP_OK;
@@ -669,8 +866,29 @@ esp_err_t ota_url_post_handler(httpd_req_t* req) {
     return ESP_OK;
   }
 
+  // This route is the manual path only, and it stays independent of the
+  // release path on purpose. A release install must never be assembled
+  // from browser-sent fields (see render_update_page), so the old
+  // sha256/size fields are refused outright here rather than honoured or
+  // ignored: presence means a stale or edited page is trying to drive a
+  // verified install through the manual door, and the correct response
+  // is "check again from the update page", not a silent demotion to an
+  // ungated pull of the same URL.
+  // By field NAME, not value: `sha256=` (present but empty) is still the
+  // legacy field and still refused.
+  if (ota::form_field_present(body, "sha256") ||
+      ota::form_field_present(body, "size")) {
+    ESP_LOGW(kTag, "POST /ota-url -> verified fields on the manual route");
+    send_html(req, render_form_page(
+                       "Release installs go through Check now on the "
+                       "Firmware page. This form is for a manual URL only.",
+                       pw));
+    return ESP_OK;
+  }
+
   // Same downloader the settings row runs, so the two cannot drift.
-  if (!ota::start_pull(url)) {
+  const bool started = ota::start_pull(url);
+  if (!started) {
     ESP_LOGE(kTag, "POST /ota-url -> could not start the download task");
     send_html(req, render_form_page("Device busy; try again.", pw));
     return ESP_OK;
@@ -685,6 +903,7 @@ esp_err_t ota_url_post_handler(httpd_req_t* req) {
 }
 
 esp_err_t update_get_handler(httpd_req_t* req) {
+  renew_setup_demand();
   const std::string pw = query_pw(req);
   if (!portal_password_ok(pw)) {
     send_html(req, render_password_page(false));
@@ -693,7 +912,65 @@ esp_err_t update_get_handler(httpd_req_t* req) {
   // No check is run on load: opening the page should not reach out to the
   // network, and a rate-limited API answer would be a confusing thing to greet
   // someone with.
-  send_html(req, render_update_page(pw, {}, {}, {}));
+  send_html(req, render_update_page(pw, {}, 0, {}));
+  return ESP_OK;
+}
+
+// The release install, as its own route: password-gated like the check,
+// then it consumes the board-side offer by generation and installs
+// exactly what that offer bound - tag, asset, URL, size, SHA-256 - all
+// deposited by this device's own check_latest_release(). Nothing else in
+// the request body is consulted, so a stale tab, a replayed form, or an
+// edited hidden field can at worst spend the offer (one-time, expiring);
+// it cannot aim the download anywhere the check did not verify.
+esp_err_t update_install_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
+  if (req->content_len == 0 || req->content_len >= kMaxFormBody) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
+    return ESP_OK;
+  }
+  char buffer[kMaxFormBody];
+  size_t received = 0;
+  while (received < req->content_len) {
+    const int chunk = recv_with_bounded_retry(req, buffer + received,
+                                              req->content_len - received);
+    if (chunk <= 0) return ESP_FAIL;
+    received += static_cast<size_t>(chunk);
+  }
+  const std::string_view body(buffer, received);
+
+  std::string body_pw;
+  wifi_config::find_form_value(body, "pw", body_pw);
+  const std::string query_password = query_pw(req);
+  const std::string& pw = !query_password.empty() ? query_password : body_pw;
+  if (!portal_password_ok(pw)) {
+    ESP_LOGW(kTag, "POST /update-install -> wrong page password");
+    send_html(req, render_password_page(true));
+    return ESP_OK;
+  }
+
+  const ota::Offer offer = ota::consume_portal_offer(body);
+  if (offer.generation == 0) {
+    ESP_LOGW(kTag, "POST /update-install -> no live offer for generation");
+    send_html(req, render_update_page(pw, "Offer expired; check again.", 0,
+                                      {}));
+    return ESP_OK;
+  }
+
+  if (!ota::start_pull(offer.url, offer.sha256_hex, offer.size, offer.tag)) {
+    ESP_LOGW(kTag, "POST /update-install -> could not start the download");
+    send_html(req, render_update_page(pw, "Device busy; try again.", 0,
+                                      {}));
+    return ESP_OK;
+  }
+
+  ESP_LOGW(kTag, "POST /update-install -> verified download of %s started",
+           offer.tag.c_str());
+  httpd_resp_sendstr(req,
+                     "Downloading the verified release. Watch the display "
+                     "for progress. The device restarts on its own if the "
+                     "image is good, and stays on the current firmware if "
+                     "it is not.");
   return ESP_OK;
 }
 
@@ -701,6 +978,7 @@ esp_err_t update_get_handler(httpd_req_t* req) {
 // download: this is one small HTTPS GET, and the answer is what the page is
 // being re-rendered to show.
 esp_err_t update_post_handler(httpd_req_t* req) {
+  renew_setup_demand();
   if (req->content_len == 0 || req->content_len >= kMaxFormBody) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad request");
     return ESP_OK;
@@ -725,13 +1003,22 @@ esp_err_t update_post_handler(httpd_req_t* req) {
     return ESP_OK;
   }
 
-  const ota::ReleaseInfo release = ota::check_latest_release();
-  // The install button is offered only for a release that both parsed as newer
-  // and actually carries firmware; check_latest_release decides that, and this
-  // does not second-guess it.
-  const std::string url =
-      release.update_available ? release.firmware_url : std::string();
-  send_html(req, render_update_page(pw, release.message, url, {}));
+  // The check needs the station (internet), which from sleep is the part
+  // of setup that has to come up first: wait bounded for the background
+  // APSTA address instead of firing TLS at a stack with no route. The
+  // bound is connectivity's existing association+DHCP window.
+  if (!wait_for_sta_ip(connectivity::kLinkUpTimeoutMs)) {
+    ESP_LOGW(kTag, "POST /update -> no station address; check not run");
+    send_html(req, render_update_page(
+                       pw, "No network reachable yet. If Wi-Fi is not set "
+                           "up, finish setup first, then check again.",
+                       0, {}));
+    return ESP_OK;
+  }
+
+  const auto result = ota::check_portal_offer(&ota::check_latest_release);
+  send_html(req, render_update_page(pw, result.status, result.offer_generation,
+                                    {}));
   return ESP_OK;
 }
 
@@ -739,9 +1026,25 @@ const httpd_uri_t kUpdateGet = {"/update", HTTP_GET, update_get_handler,
                                 nullptr};
 const httpd_uri_t kUpdatePost = {"/update", HTTP_POST, update_post_handler,
                                  nullptr};
+// What became of the last push, for a pusher whose connection did not survive
+// to carry the answer. No password: it names no network, address or secret.
+esp_err_t ota_status_get_handler(httpd_req_t* req) {
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_sendstr(
+      req, ota::push_report_text(
+               ota::last_push(),
+               static_cast<uint64_t>(esp_timer_get_time() / 1000),
+               static_cast<int>(esp_reset_reason()))
+               .c_str());
+  return ESP_OK;
+}
+
+const httpd_uri_t kOtaGet = {"/ota", HTTP_GET, ota_status_get_handler, nullptr};
 const httpd_uri_t kOtaPost = {"/ota", HTTP_POST, ota_post_handler, nullptr};
 const httpd_uri_t kOtaUrlPost = {"/ota-url", HTTP_POST, ota_url_post_handler,
                                  nullptr};
+const httpd_uri_t kUpdateInstallPost = {"/update-install", HTTP_POST,
+                                        update_install_post_handler, nullptr};
 #ifndef NDEBUG
 // 400x300, 1 bit per pixel. Static rather than stack: this runs on the HTTP
 // task, and 15 KiB is more than it has.
@@ -838,11 +1141,15 @@ const httpd_uri_t kForceChargingGet = {"/force-charging", HTTP_GET,
 // press would only mean the cable stays.
 esp_err_t restart_post_handler(httpd_req_t* req) {
   ESP_LOGW(kTag, "POST /restart -> restarting on request");
-  // Answer first, then restart: rebooting inside the handler drops the socket
-  // and the caller sees a network error for a reboot that worked. Same reason
-  // the OTA handler does it in this order.
-  httpd_resp_sendstr(req, "Restarting.\n");
-  schedule_restart();
+  // Schedule first, then answer (same reasoning as the OTA handlers): if
+  // no restart mechanism could be created, this response must say a
+  // manual restart is needed rather than claim a reboot is coming.
+  const bool restart_scheduled =
+      ota::schedule_restart_after_response(kRestartDelayMs);
+  httpd_resp_sendstr(
+      req, (std::string("Restarting.\n") +
+            (restart_scheduled ? "" : kManualRestartNotice))
+               .c_str());
   return ESP_OK;
 }
 
@@ -1078,7 +1385,7 @@ void portal_start() {
   // registration past the limit fails by returning an error rather than by
   // complaining, so a route added as the ninth would simply 404 with nothing
   // to explain why.
-  config.max_uri_handlers = 14;
+  config.max_uri_handlers = 16;
   // A firmware upload holds the socket for the length of the transfer, and a
   // release check waits on GitHub's TLS handshake.
   config.recv_wait_timeout = 20;
@@ -1100,7 +1407,9 @@ void portal_start() {
   }
 
   const httpd_uri_t* routes[] = {&kRootGet,    &kRootPost,  &kOtaPost,
+                                 &kOtaGet,
                                  &kOtaUrlPost, &kUpdateGet, &kUpdatePost,
+                                 &kUpdateInstallPost,
 #ifndef NDEBUG
                                  &kShotGet,    &kRestartPost, &kBeepPost,
                                  &kBeepSweepPost, &kDitherCardGet,

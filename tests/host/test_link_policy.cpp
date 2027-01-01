@@ -152,6 +152,21 @@ HOST_TEST(a_renewal_extends_and_never_shortens) {
   EXPECT_TRUE(!p.decide(20 * 1000).link_up);
 }
 
+// Ending a demand without cutting it: unlike a renewal this may only shorten,
+// and it never creates a demand nobody has.
+HOST_TEST(a_lapse_shortens_a_hold_and_never_extends_or_creates_one) {
+  Policy p;
+  const int h = p.add_hold("x", Need::Online);
+  p.lapse(h, 60 * 1000);
+  EXPECT_TRUE(!p.held(h, 0));
+  p.hold(h, 900 * 1000);
+  p.lapse(h, 60 * 1000);
+  EXPECT_TRUE(p.held(h, 59 * 1000));
+  EXPECT_TRUE(!p.held(h, 60 * 1000));
+  p.lapse(h, 120 * 1000);
+  EXPECT_TRUE(!p.held(h, 60 * 1000));
+}
+
 HOST_TEST(streaming_is_only_asked_for_by_a_streaming_hold) {
   Policy p;
   const int online = p.add_hold("log", Need::Online);
@@ -199,6 +214,94 @@ HOST_TEST(the_backoff_doubles_up_to_its_cap_and_a_success_clears_it) {
   EXPECT_EQ(p.decide(0).wake_ms, connectivity::kLinkBackoffMaxMs);
   p.link_ok();
   EXPECT_TRUE(p.decide(0).batch_due);
+}
+
+// The Setup demand lifecycle, at the policy level with a fake clock: from
+// sleep (nothing due, nothing held) entering setup takes a timed hold that
+// brings the radio up and wakes the shell at its lapse; at the lapse the
+// radio goes back to sleep and the next wake is the next scheduled source.
+HOST_TEST(setup_demand_wakes_radio_from_sleep_and_lapses_back_to_sleep) {
+  Policy p;
+  const int weather = p.add_source("weather");
+  p.set_due(weather, 60 * kMin);
+  const int setup = p.add_hold("setup", Need::Online);
+  // Sleeping: radio off, next wake is the scheduled batch.
+  auto d = p.decide(10 * kMin);
+  EXPECT_TRUE(!d.link_up);
+  // KEY long-press enters setup: the demand comes up at once.
+  const connectivity::Ms entered = 10 * kMin;
+  const connectivity::Ms lapse = entered + 5 * kMin;
+  p.hold(setup, lapse);
+  d = p.decide(entered);
+  EXPECT_TRUE(d.link_up);
+  EXPECT_EQ(d.wake_ms, lapse);
+  EXPECT_TRUE(p.decide(lapse - 1).link_up);
+  // Idle past the lapse with no renewal: back to the original schedule.
+  d = p.decide(lapse);
+  EXPECT_TRUE(!d.link_up);
+  EXPECT_EQ(d.wake_ms, 60 * kMin);
+}
+
+// Portal activity and transfer progress renew the same demand; a renewal
+// extends the lapse instead of moving it earlier, so active work is never
+// cut by a timer set when the operation merely started.
+HOST_TEST(demand_renewal_extends_past_the_original_lapse) {
+  Policy p;
+  const int setup = p.add_hold("setup", Need::Online);
+  p.hold(setup, 100 * 1000);
+  // Activity at t=90s renews for another 100s.
+  p.hold(setup, 90 * 1000 + 100 * 1000);
+  EXPECT_TRUE(p.decide(150 * 1000).link_up);
+  EXPECT_TRUE(!p.decide(190 * 1000).link_up);
+}
+
+// Two explicit operations at once: leaving one (releasing its demand) must
+// not drop the link under the other.
+HOST_TEST(releasing_one_operations_demand_keeps_the_other) {
+  Policy p;
+  const int setup = p.add_hold("setup", Need::Online);
+  const int ota = p.add_hold("ota", Need::Online);
+  p.hold(setup, kForever);
+  p.hold(ota, kForever);
+  p.release(setup);
+  EXPECT_TRUE(p.decide(1000).link_up);
+  p.release(ota);
+  EXPECT_TRUE(!p.decide(1000).link_up);
+}
+
+HOST_TEST(any_held_except_sees_other_demands_only) {
+  Policy p;
+  const int setup = p.add_hold("setup", Need::Online);
+  const int ota = p.add_hold("ota", Need::Online);
+  EXPECT_TRUE(!p.any_held_except(setup, 0));
+  p.hold(setup, 1000);
+  EXPECT_TRUE(!p.any_held_except(setup, 500));  // only itself
+  EXPECT_TRUE(p.any_held_except(ota, 500));
+  p.hold(ota, kForever);
+  EXPECT_TRUE(p.any_held_except(setup, 500));
+  // Setup's own lapse at 1000 does not affect the other hold's presence.
+  EXPECT_TRUE(p.any_held_except(setup, 2000));
+  p.release(ota);
+  EXPECT_TRUE(!p.any_held_except(setup, 500));
+}
+
+HOST_TEST(retry_pause_never_sleeps_through_the_next_policy_wake) {
+  Policy::Decision d;
+  // No future wake: the caller's default pause stands.
+  d.wake_ms = kForever;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 30000u);
+  // Wake sooner than the default: pause only until the wake (a hold lapse
+  // must be acted on at its deadline, not a fixed cooldown later).
+  d.wake_ms = 25000;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 15000u);
+  // Wake later than the default: the default stands.
+  d.wake_ms = 100000;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 30000u);
+  // Wake already passed: re-decide now.
+  d.wake_ms = 9000;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 0u);
+  d.wake_ms = 10000;
+  EXPECT_EQ(connectivity::retry_pause_ms(d, 10000, 30000), 0u);
 }
 
 HOST_TEST(tables_refuse_a_ninth_source_rather_than_overrun) {

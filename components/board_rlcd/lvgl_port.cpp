@@ -91,6 +91,10 @@ void shadow_set_pixel(int x, int y, bool black) {
 }
 #endif
 
+// Accessed only by the LVGL thread while rendering.
+uint32_t successful_flushes = 0;
+uint32_t failed_flushes = 0;
+
 void flush_display(lv_display_t* display_handle, const lv_area_t* area,
                    uint8_t* color_p) {
   Display& display = board::display();
@@ -151,6 +155,7 @@ void flush_display(lv_display_t* display_handle, const lv_area_t* area,
     }
   }
   if (flush_result != ESP_OK) {
+    ++failed_flushes;
     // Rate limited hard: this fires once per refresh when it fires at all,
     // and 1,392 of 1,455 captured log lines were the unrated version.
     static uint32_t failures = 0;
@@ -164,6 +169,8 @@ void flush_display(lv_display_t* display_handle, const lv_area_t* area,
                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     }
+  } else {
+    ++successful_flushes;
   }
 #ifndef NDEBUG
   if (area->x2 >= kWidth - 1 && area->y2 >= kHeight - 1) {
@@ -308,6 +315,16 @@ void lvgl_unlock() {
   if (lvgl_mutex != nullptr) {
     (void)xSemaphoreGive(lvgl_mutex);
   }
+}
+
+int64_t lvgl_present_now() {
+  const uint32_t successes_before = successful_flushes;
+  const uint32_t failures_before = failed_flushes;
+  lv_refr_now(lv_display_get_default());
+  if (successful_flushes == successes_before || failed_flushes != failures_before) {
+    return 0;
+  }
+  return esp_timer_get_time();
 }
 
 #ifndef NDEBUG

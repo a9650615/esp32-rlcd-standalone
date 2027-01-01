@@ -127,36 +127,14 @@ Also require a clean boot with no reset loop. Block the write or acceptance if Q
 Gitignored and untracked files belong to a physical worktree; a linked worktree does not materialize a sibling checkout's ignored backup. Before any write, choose one setup and record it in the verification output:
 
 1. Keep the sensitive full dump at a canonical **absolute** path outside disposable worktree state, or explicitly copy/link it into an ignored backup path in the active worktree without tracking it.
-2. The repository verifier applies only after the binary has been explicitly copied or linked into its documented expected **relative** path inside the active worktree: `firmware/backups/waveshare-factory-full-flash-2026-08-15.bin`. From that active worktree root, prefer the verifier when present:
+2. Copy or link the dump into an ignored path inside the active worktree (for example under `firmware/backups/`) and run the repository verifier with that exact path and its manifest. The verifier names no default backup and no built-in expected hash: the manifest written when the dump was taken is the source of the expected SHA-256 and length, and a bare invocation fails closed.
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
-./scripts/verify-factory-backup.sh
+./scripts/verify-factory-backup.sh <your-backup.bin> --manifest <your-backup.bin>.json
 ```
 
-3. For a canonical external absolute path, use this separate fully fail-closed check (replace the syntactically valid example path before running):
-
-```bash
-BACKUP=/absolute/path/to/waveshare-factory-full-flash.bin
-EXPECTED_SHA256=68db31b92d8a37bd321101d9ffb093bf2f3213d3e0bf111368e9a8f59919650f
-
-test -f "$BACKUP" || { echo "missing backup: $BACKUP" >&2; exit 1; }
-BYTES="$(wc -c < "$BACKUP" | tr -d '[:space:]')"
-test "$BYTES" = 16777216 || { echo "wrong backup size: $BYTES" >&2; exit 1; }
-
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA256="$(sha256sum "$BACKUP" | awk '{print $1}')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA256="$(shasum -a 256 "$BACKUP" | awk '{print $1}')"
-else
-  echo "need sha256sum or shasum" >&2
-  exit 1
-fi
-test "$ACTUAL_SHA256" = "$EXPECTED_SHA256" || {
-  echo "backup SHA-256 mismatch: $ACTUAL_SHA256" >&2
-  exit 1
-}
-```
+3. For a canonical external absolute path outside the worktree, pass that absolute path the same way (`RLCD_FACTORY_BACKUP` and `RLCD_FACTORY_BACKUP_MANIFEST` carry the same two values as environment variables). Do not substitute a hash you computed just now for the manifest's: verification means the file still matches the sourced length and SHA-256.
 
 The expected digest must be compared to the bytes that will be restored; a manifest does not imply that its `.bin` exists. Treat the dump and manifest as sensitive because NVS can contain credentials, device identity, and user data.
 

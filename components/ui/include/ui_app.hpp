@@ -34,17 +34,8 @@ void publish_snapshot(const app_core::AppSnapshot& snapshot);
 // Invoked on the LVGL thread when board::ButtonEvent::EnterSetup arrives.
 // Pass nullptr to unregister; the button drain is null-safe either way.
 void set_setup_gesture_handler(void (*handler)());
-// Registers what the settings menu's update row runs: a check when nothing has
-// been found yet, an install of what the last check found once something has.
-// The handler is expected to return immediately and do the work on its own
-// task, then report through set_update_status - it is called on the LVGL
-// thread, where a blocking network call would freeze the panel.
-void set_update_handler(void (*handler)(bool install));
-// Callable from any task. The text lands on the settings page's status line on
-// the next LVGL tick. `install_available` turns the update row from asking
-// into offering, so the same row installs what it just found.
-void set_update_status(const std::string& status,
-                       bool install_available = false);
+// Starts the request off the LVGL thread for the epoch allocated at selection.
+void set_update_check_handler(void (*handler)(uint64_t epoch));
 
 // Runs on the LVGL thread, only when the Volume row is actually cycled -
 // never at boot, and never from ui::set_volume_preset() itself, on purpose:
@@ -231,7 +222,7 @@ lv_obj_t* navigation_overlay(UiContext& context, Rect bounds);
 //
 // request_dither_card() is callable from any FreeRTOS task (wifi_provision's
 // GET /dither-card handler calls it) - same mutex-guarded handoff to the
-// LVGL thread's own timer that set_update_status() above uses, so no lv_*
+// LVGL thread's own timer, so no lv_*
 // call ever happens off the LVGL thread. Sticky once requested: the card
 // then owns the display until POST /restart, the same way OTA/Setup/
 // Settings own it for their own reasons - ui_app.cpp's timer_callback

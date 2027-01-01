@@ -79,8 +79,17 @@ class Policy {
   // its own; a longer existing deadline is kept, so a short renewal never
   // shortens a hold that was asked to last.
   void hold(int hold, Ms until);
+  // The other way round: ends a live hold no later than `until`. Never extends
+  // it and never creates one. For an owner that is finished but whose last
+  // bytes still have to leave the board.
+  void lapse(int hold, Ms until);
   void release(int hold);
   bool held(int hold, Ms now) const;
+  // Whether any hold other than `except` is in force. For a driver ending
+  // its own session while other demands may still need the radio: releasing
+  // its own hold must not be read as permission to switch the radio off
+  // under somebody else's work.
+  bool any_held_except(int except, Ms now) const;
 
   struct Decision {
     // The radio should be up.
@@ -127,5 +136,13 @@ class Policy {
   Ms backoff_until_ms_ = 0;
   int consecutive_failures_ = 0;
 };
+
+// How long the shell pauses after a failed bring-up before re-deciding:
+// the caller's default pause, capped by the time remaining to the decision's
+// next wake (a hold lapse, a source due time, the backoff end). A fixed
+// pause longer than that sleeps straight through the wake — a setup expiry
+// was ~30 s late exactly that way — so the pause never outlasts the wake.
+Ms retry_pause_ms(const Policy::Decision& decision, Ms failed_at,
+                  Ms default_pause_ms);
 
 }  // namespace connectivity

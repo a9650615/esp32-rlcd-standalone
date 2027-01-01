@@ -70,6 +70,7 @@ add_executable(host_tests
     test_ota.cpp
     test_ota_quiesce.cpp
     test_settings_menu.cpp
+    test_confirm_gate.cpp
     test_history.cpp
     test_audio_drain.cpp
     test_artwork.cpp
@@ -91,6 +92,7 @@ add_executable(host_tests
     ../../components/ota/ota_quiesce.cpp
     ../../components/ota/ota_prefix.cpp
     ../../components/ota/ota_version.cpp
+    ../../components/ota/ota_release_trust.cpp
     ../../components/ui/ui_strings.cpp
     ../../components/ui/settings_menu.cpp
     ../../modules/airplay/artwork.cpp
@@ -125,6 +127,114 @@ endif()
 
 enable_testing()
 add_test(NAME host_tests COMMAND host_tests)
+
+# OTA engine harness: drives the real ota_session / ota_pull / ota_release /
+# ota_offer translation units against a fully fake ESP-IDF layer
+# (tests/host/stubs + stub_esp.cpp), so cross-task ownership, redirect and
+# offer sequencing can be tested on the host with synthetic responses.
+# Provision harness: drives the real wifi_provision / wifi_manager /
+# nvs_store entry points (toggle_setup, link_up/link_down, credentials
+# saved, Wi-Fi/IP events) against the fake ESP-IDF layer in stub_esp.cpp,
+# with the real connectivity Policy behind the hold stubs and a monotonic
+# fake clock whose timers fire on advance. Portal HTTP handlers are not
+# linked; their user-activity entry renew_setup_demand() is called directly,
+# and portal_start/stop are stubbed in the test file.
+add_executable(test_provision
+    test_main.cpp
+    test_provision.cpp
+    test_push_reply.cpp
+    stub_esp.cpp
+    ../../components/wifi_provision/wifi_provision.cpp
+    ../../components/wifi_provision/wifi_manager.cpp
+    ../../components/wifi_provision/nvs_store.cpp
+    ../../components/wifi_provision/peer_alive.cpp
+    ../../components/wifi_provision/push_reply.cpp
+    ../../components/wifi_config/wifi_config.cpp
+    ../../components/connectivity/link_policy.cpp
+)
+target_compile_definitions(test_provision PRIVATE
+    HOST_TEST_LIBRARY_ONLY
+    UI_THEME_GEOMETRY_ONLY
+    GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
+target_include_directories(test_provision PRIVATE
+    stubs
+    ../../components/app_core/include
+    ../../components/board_rlcd/include
+    ../../components/ui/include
+    ../../components/wifi_config/include
+    ../../components/wifi_provision/include
+    ../../components/wifi_provision
+    ../../components/connectivity/include
+    ../../components/ota/include
+    ${CJSON_DIR}
+)
+add_test(NAME provision COMMAND test_provision)
+
+# Connectivity shell harness: steps the real connectivity_task iteration
+# (shell_step) against a scripted fake LinkDriver. Links the real
+# connectivity.cpp, so stub_esp.cpp's connectivity stubs are compiled out
+# for this target only (HOST_NO_STUB_CONNECTIVITY).
+add_executable(test_connectivity_shell
+    test_main.cpp
+    test_connectivity_shell.cpp
+    stub_esp.cpp
+    ../../components/connectivity/connectivity.cpp
+    ../../components/connectivity/link_policy.cpp
+    # The push's own link demand, so "the reply is out" and "the radio may go"
+    # are tested against the shell that actually switches the radio off.
+    ../../components/ota/ota_session.cpp
+    ../../components/ota/ota_device_profile.cpp
+    ../../components/ota/ota_image.cpp
+    ../../components/ota/ota_prefix.cpp
+    ../../components/ota/ota_quiesce.cpp
+    ../../components/ota/ota_version.cpp
+    ../../components/ota/ota_release_trust.cpp
+)
+target_compile_definitions(test_connectivity_shell PRIVATE
+    HOST_NO_STUB_CONNECTIVITY
+    HOST_TEST_LIBRARY_ONLY
+)
+target_include_directories(test_connectivity_shell PRIVATE
+    stubs
+    ../../components/connectivity
+    ../../components/connectivity/include
+    ../../components/wifi_config/include
+    ../../components/ota/include
+    ../../components/app_core/include
+    ${CJSON_DIR}
+)
+target_compile_options(test_connectivity_shell PRIVATE -include sdkconfig.h)
+add_test(NAME connectivity_shell COMMAND test_connectivity_shell)
+
+add_executable(test_ota_engine
+    test_ota_engine.cpp
+    stub_esp.cpp
+    ../../components/connectivity/link_policy.cpp
+    ../../components/ota/ota_session.cpp
+    ../../components/ota/ota_confirm.cpp
+    ../../components/ota/ota_push_outcome.cpp
+    ../../components/ota/ota_pull.cpp
+    ../../components/ota/ota_release.cpp
+    ../../components/ota/ota_offer.cpp
+    ../../components/ota/ota_device_profile.cpp
+    ../../components/ota/ota_image.cpp
+    ../../components/ota/ota_prefix.cpp
+    ../../components/ota/ota_version.cpp
+    ../../components/ota/ota_release_trust.cpp
+    ../../components/ota/ota_quiesce.cpp
+    ${CJSON_DIR}/cJSON.c
+)
+target_include_directories(test_ota_engine PRIVATE
+    stubs
+    ../../components/ota/include
+    ../../components/app_core/include
+    ../../components/connectivity/include
+    ${CJSON_DIR}
+)
+add_test(NAME ota_engine COMMAND test_ota_engine)
+# Device TUs read CONFIG_* macros from sdkconfig.h, force-included by the
+# IDF build; mirror that here so the same sources compile unchanged.
+target_compile_options(test_ota_engine PRIVATE -include sdkconfig.h)
 
 # Regression coverage for bind_i1_canvas()'s background-opacity parameter
 # (components/ui/ui_theme.cpp). host_tests above deliberately never links

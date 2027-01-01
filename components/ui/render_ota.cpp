@@ -104,8 +104,16 @@ void render_ota(lv_obj_t* parent, const app_core::AppSnapshot& snapshot,
   }
 
   // During the write the version is what says the right thing is going on;
-  // afterwards `detail` carries the failure reason and outranks it.
-  if (!ota.detail.empty()) {
+  // afterwards `detail` carries the failure reason and outranks it. While
+  // the prompt is up, `detail` is the pushing peer and the row also carries
+  // the countdown, re-published every second, so the time left to answer is
+  // visible without anyone counting in their head.
+  if (app_core::ota_awaits_confirm(ota)) {
+    char line[48];
+    confirm_countdown_text(ota.detail.c_str(), ota.confirm_remaining_s, line,
+                           sizeof(line));
+    label(parent, line, layout.detail, small_font(), LV_TEXT_ALIGN_CENTER);
+  } else if (!ota.detail.empty()) {
     label_wrapped(parent, ota.detail.c_str(), layout.detail, small_font(),
                   LV_TEXT_ALIGN_CENTER);
   } else if (!ota.version.empty() && app_core::ota_owns_screen(ota)) {

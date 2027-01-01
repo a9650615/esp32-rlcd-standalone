@@ -1,0 +1,11 @@
+CONFIG_RLCD_TEST_QEMU=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../partitions.csv"
+# QEMU emulates UART0, not USB-Serial-JTAG.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+# QEMU has no Wi-Fi; its OpenCores Ethernet MAC carries the station netif.
+CONFIG_ETH_USE_OPENETH=y
+CONFIG_ETH_OPENETH_DMA_RX_BUFFER_NUM=32
+CONFIG_ETH_OPENETH_DMA_TX_BUFFER_NUM=8
+# Adds the throwaway CA that tests/device/acceptance.py signs its fake GitHub with.
+CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH="work/ca.pem"

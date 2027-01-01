@@ -18,6 +18,24 @@ constexpr std::size_t kVersionOffset = 48;        // esp_app_desc_t.version
 constexpr std::size_t kVersionBytes = 32;
 constexpr std::size_t kProjectOffset = 80;        // esp_app_desc_t.project_name
 constexpr std::size_t kProjectBytes = 32;
+// esp_image_header_t byte 3 packs spi_mode (low nibble), spi_speed and
+// spi_size (high nibble, esp_image_flash_size_t): 0=1 MiB, 1=2, 2=4, 3=8,
+// 4=16, 5=32, 6=64 MiB. Confirmed on this project's own build: byte 3 is
+// 0x4F - class 4 (16 MiB, the target board's flash) over speed DIV_1 (0xF).
+constexpr std::size_t kSpiSizeByteOffset = 3;
+
+uint32_t flash_class_mib(uint8_t header_byte_3) {
+  switch (header_byte_3 >> 4) {
+    case 0: return 1;
+    case 1: return 2;
+    case 2: return 4;
+    case 3: return 8;
+    case 4: return 16;
+    case 5: return 32;
+    case 6: return 64;
+    default: return 0;  // 7..15 name no class this project builds
+  }
+}
 
 // Must match the CMake project() name; it is what ends up in the descriptor.
 constexpr char kExpectedProject[] = "layout_carousel";
@@ -70,6 +88,7 @@ ImageInfo inspect_image_prefix(const uint8_t* data, std::size_t length) {
 
   // Read before the project check so a rejected image can still say what it
   // actually was, which is the difference between "wrong file" and a mystery.
+  info.flash_size_mib = flash_class_mib(data[kSpiSizeByteOffset]);
   info.version = read_fixed_string(data, kVersionOffset, kVersionBytes);
   info.project_name = read_fixed_string(data, kProjectOffset, kProjectBytes);
 

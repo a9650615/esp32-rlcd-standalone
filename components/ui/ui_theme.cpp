@@ -661,11 +661,11 @@ void button_hints(lv_obj_t* parent, Rect bounds, InputHints hints) {
   const int half = bounds.width / 2;
   const std::string key = std::string("KEY ") + text(hints.key);
   const std::string boot = std::string(text(hints.boot)) + " BOOT";
-  label(parent, key.c_str(), {bounds.x, bounds.y - 6, half, bounds.height + 6},
-        &lv_font_montserrat_14, LV_TEXT_ALIGN_LEFT);
+  label(parent, key.c_str(), {bounds.x, bounds.y, half, bounds.height},
+        font_small(), LV_TEXT_ALIGN_LEFT);
   label(parent, boot.c_str(),
-        {bounds.x + half, bounds.y - 6, bounds.width - half, bounds.height + 6},
-        &lv_font_montserrat_14, LV_TEXT_ALIGN_RIGHT);
+        {bounds.x + half, bounds.y, bounds.width - half, bounds.height},
+        font_small(), LV_TEXT_ALIGN_RIGHT);
 }
 
 void page_dots(lv_obj_t* parent, std::size_t page_index,
