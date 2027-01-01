@@ -1,0 +1,7 @@
+config RLCD_TEST_QEMU
+    bool "Replace the peripherals QEMU does not emulate"
+    default n
+
+config RLCD_TEST_LINK_BLOCKED
+    bool "Boot with the access point unreachable"
+    default n

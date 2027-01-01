@@ -5,10 +5,13 @@
 // deliberately does not), because the bug this file exists to catch - the
 // parameter being silently ignored - can only be observed by reading a real
 // lv_obj_t's own style back, not by inspecting bind_i1_canvas()'s inputs.
+#include "ui_data.hpp"
+#include "ui_fonts.hpp"
 #include "ui_theme.hpp"
 #include "test_support.hpp"
 
 #include <lvgl.h>
+#include <src/misc/lv_text_private.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -154,4 +157,49 @@ HOST_TEST(wifi_icon_uses_aligned_canvas_storage) {
                   lv_canvas_get_draw_buf(parts.disconnected)->data) %
                   LV_DRAW_BUF_ALIGN ==
               0);
+}
+
+// The hints stay inside the band they are given: whatever hangs out of it is
+// cut off by the page, because the band is the last thing above the edge.
+HOST_TEST(button_hints_stay_inside_their_band) {
+  lv_obj_t* parent = fresh_parent();
+  lv_obj_set_style_pad_all(parent, 0, 0);
+  lv_obj_set_style_border_width(parent, 0, 0);
+  lv_obj_set_size(parent, 388, 288);
+  const ui::Rect band{0, 288 - ui::kSetupLineHeight, 388,
+                      ui::kSetupLineHeight};
+  ui::button_hints(parent, band, ui::input_hints(ui::InputContext::Menu));
+  lv_obj_update_layout(parent);
+  EXPECT_EQ(lv_obj_get_child_count(parent), 2u);
+  for (uint32_t i = 0; i < lv_obj_get_child_count(parent); ++i) {
+    const lv_obj_t* hint = lv_obj_get_child(parent, i);
+    EXPECT_TRUE(lv_obj_get_y(hint) >= band.y);
+    EXPECT_TRUE(lv_obj_get_y(hint) + lv_obj_get_height(hint) <= band.bottom());
+  }
+}
+
+// The hints are translated, and only font_small() has the Chinese glyphs.
+HOST_TEST(button_hints_have_a_glyph_for_every_character_in_chinese) {
+  ui::fonts_init();
+  const ui::Language before = ui::language();
+  ui::set_language(ui::Language::TraditionalChinese);
+  const ui::InputHints hints = ui::input_hints(ui::InputContext::Menu);
+  lv_obj_t* parent = fresh_parent();
+  ui::button_hints(parent, {0, 0, 388, ui::kSetupLineHeight}, hints);
+  EXPECT_EQ(lv_obj_get_child_count(parent), 2u);
+  for (uint32_t i = 0; i < lv_obj_get_child_count(parent); ++i) {
+    // The font of the label, the characters of the string table: a label that
+    // has not been laid out yet may hold an ellipsis instead of its text.
+    const lv_font_t* font =
+        lv_obj_get_style_text_font(lv_obj_get_child(parent, i), LV_PART_MAIN);
+    for (const ui::Text id : {hints.key, hints.boot}) {
+      const char* text = ui::text(id);
+      for (uint32_t at = 0; text[at] != 0;) {
+        const uint32_t letter = lv_text_encoded_next(text, &at);
+        lv_font_glyph_dsc_t glyph;
+        EXPECT_TRUE(lv_font_get_glyph_dsc(font, &glyph, letter, 0));
+      }
+    }
+  }
+  ui::set_language(before);
 }

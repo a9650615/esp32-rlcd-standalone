@@ -10,7 +10,7 @@ TDD evidence:
 Build and safety evidence:
 
 - `./scripts/idf.sh build` passed; app binary `0xaec20` bytes with 77% partition free.
-- `./scripts/verify-factory-backup.sh` passed: 16 MiB, SHA-256 `68db31b92d8a37bd321101d9ffb093bf2f3213d3e0bf111368e9a8f59919650f`.
+- `./scripts/verify-factory-backup.sh` (run then with that dump's explicit path and manifest) passed: 16 MiB, SHA-256 recorded in the operator's private manifest (not reproduced here).
 - `git diff --cached --check` passed. Static audit found no PWR use and no GPIO0/GPIO18 output configuration; the RTC path only uses `i2c_master_transmit_receive` for register-pointer readback.
 - `build/layout_carousel.map` retains `app_main -> ui::start -> lv_timer_create`, `ui_app.cpp` references `render_page`/carousel/registry, and the linked ELF contains the UI call path.
 

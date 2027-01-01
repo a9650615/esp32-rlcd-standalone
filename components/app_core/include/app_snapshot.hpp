@@ -442,6 +442,18 @@ struct OtaData {
   // it, so it costs nothing to take the authoritative one.
   std::string version;
 
+  // Seconds left to answer while phase == AwaitingConfirm, re-published by
+  // the confirm wait once a second together with the prompt itself. Zero in
+  // every other phase. The prompt shows it as a countdown and the UI treats
+  // its change as a reason to re-render, so the prompt re-flushes every
+  // second instead of relying on one publish surviving an hour of ticks.
+  uint32_t confirm_remaining_s = 0;
+
+  // Which request the prompt is for, nonzero while phase == AwaitingConfirm.
+  // The UI hands it back with the answer, so a press can only ever answer the
+  // prompt it was made on.
+  uint32_t confirm_request = 0;
+
   // Deliberately no `notes` field here. This struct is what a LAN push's
   // confirm prompt renders (ota_confirm.cpp's request_confirm(), driven from
   // components/wifi_provision/portal.cpp, via main/app_main.cpp's
@@ -450,7 +462,7 @@ struct OtaData {
   // different amount of trust (see components/ota/include/ota_notes.hpp) and
   // is shown from a different place entirely: the settings row that reports
   // an update check (main/app_main.cpp's update_check_task(), through
-  // ui::set_update_status()), which never touches OtaData at all. Adding a
+  // the OTA check snapshot), which never touches OtaData at all. Adding a
   // notes field here would make it one call site's mistake away from
   // showing a pusher's free text on the one screen where that text has
   // never been trustworthy.
@@ -468,6 +480,35 @@ constexpr bool ota_owns_screen(const OtaData& ota) {
 // can tell "ignore everything" from "these two keys mean yes and no".
 constexpr bool ota_awaits_confirm(const OtaData& ota) {
   return ota.phase == OtaPhase::AwaitingConfirm;
+}
+
+// Whether the UI should (re-)render the OTA page this tick. Entry and any
+// snapshot change render at once. While the confirm prompt is up it also
+// re-renders at least once a second even when no new snapshot arrives: the
+// prompt was published exactly once in the field and never seen, because
+// nothing re-asserted it after that single publish. The unsigned-tick
+// subtraction is wrap-safe at any tick rate.
+constexpr bool ota_prompt_needs_render(bool showing_ota, bool ota_changed,
+                                       const OtaData& ota,
+                                       uint32_t last_render_ms,
+                                       uint32_t now_ms) {
+  if (!showing_ota || ota_changed) {
+    return true;
+  }
+  return ota_awaits_confirm(ota) && (now_ms - last_render_ms) >= 1000u;
+}
+
+// Whether two OTA snapshots differ on anything the panel renders - phase,
+// progress, failure detail, the offered version, or the confirm countdown.
+// The countdown is load-bearing: it is the only field that changes while
+// the prompt merely waits, and a re-publish that drops it by one second
+// must re-render or the panel keeps showing a stale number.
+constexpr bool ota_snapshot_changed(const OtaData& a, const OtaData& b) {
+  return a.phase != b.phase || a.percent != b.percent ||
+         a.percent_known != b.percent_known || a.detail != b.detail ||
+         a.version != b.version ||
+         a.confirm_remaining_s != b.confirm_remaining_s ||
+         a.confirm_request != b.confirm_request;
 }
 
 // ASCII only - see the OtaPhase comment above.

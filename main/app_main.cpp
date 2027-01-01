@@ -19,7 +19,7 @@
 
 #include "history.hpp"
 #include "history_store.hpp"
-#include "ota_pull.hpp"
+#include "ota_offer.hpp"
 #include "ota_release.hpp"
 #include "ota_session.hpp"
 #include "shtc3.hpp"
@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <string>
 
 #include <driver/i2c_master.h>
@@ -43,6 +44,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/idf_additions.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 namespace {
@@ -167,8 +169,50 @@ void ota_guard_task(void*) {
   vTaskDelete(nullptr);
 }
 
-// How long the settings update row keeps the radio up.
+// How long one settings update check may keep the radio up while it runs.
+// This is the lapse bound, not a linger: the check releases its demand
+// when it finishes (online, offline, or superseded), so the bound only has
+// to cover a hung check, never the minutes after a completed one. Five
+// minutes matches the other operator windows on this board (boot window,
+// setup demand).
 constexpr uint32_t kOperatorWindowMs = 5 * 60 * 1000;
+
+// The operator demand is reference-counted at this owner: the policy hold
+// slot is a single state (idempotent by design), so two overlapping checks
+// sharing one slot would let the first finisher's release drop the link
+// under the second. Each check acquires on start and releases on every
+// exit path; only the last release drops the slot.
+connectivity::HoldId operator_hold_id() {
+  static const connectivity::HoldId id =
+      connectivity::add_hold("operator", connectivity::Need::Online);
+  return id;
+}
+
+SemaphoreHandle_t operator_mutex() {
+  static StaticSemaphore_t storage;
+  static SemaphoreHandle_t mutex =
+      xSemaphoreCreateMutexStatic(&storage);
+  return mutex;
+}
+
+int g_operator_refs = 0;
+
+void acquire_operator_window() {
+  xSemaphoreTake(operator_mutex(), portMAX_DELAY);
+  ++g_operator_refs;
+  xSemaphoreGive(operator_mutex());
+  // Every acquire (re)asserts the bound; the policy keeps the later
+  // deadline, so overlapping checks extend rather than shorten it.
+  connectivity::hold_for(operator_hold_id(), kOperatorWindowMs);
+}
+
+void release_operator_window() {
+  bool last = false;
+  xSemaphoreTake(operator_mutex(), portMAX_DELAY);
+  if (g_operator_refs > 0 && --g_operator_refs == 0) last = true;
+  xSemaphoreGive(operator_mutex());
+  if (last) connectivity::release(operator_hold_id());
+}
 
 // Runs one release check and reports the outcome to the settings page. Its own
 // task because the check is a blocking HTTPS round trip and the caller is the
@@ -334,31 +378,8 @@ void apply_volume_preset_change() {
   }
 }
 
-// Where the last check left its download URL. Written by the check task and
-// read by the LVGL thread when the install row is selected, so it is guarded
-// rather than merely assumed to be quiescent between the two.
-portMUX_TYPE g_found_lock = portMUX_INITIALIZER_UNLOCKED;
-std::string g_found_url;
-
-void set_found_url(const std::string& url) {
-  // Copy before the lock and let the old value die after it: a portMUX section
-  // runs with interrupts off, and neither malloc nor free belongs in one.
-  std::string copy = url;
-  taskENTER_CRITICAL(&g_found_lock);
-  copy.swap(g_found_url);
-  taskEXIT_CRITICAL(&g_found_lock);
-}
-
-std::string take_found_url() {
-  taskENTER_CRITICAL(&g_found_lock);
-  std::string url;
-  url.swap(g_found_url);
-  taskEXIT_CRITICAL(&g_found_lock);
-  return url;
-}
-
 // HTTPS plus a JSON parse - never touches flash, so its stack lives in
-// PSRAM (see run_update_action()'s xTaskCreateWithCaps call) rather than
+// PSRAM (see start_update_check) rather than
 // costing internal DRAM: this exact task, on demand at the exact moment a
 // button was pressed, is what starved net_log's listener when it was made
 // permanent instead - see the git history on this function for that
@@ -366,46 +387,40 @@ std::string take_found_url() {
 // not vTaskDelete: required for a task created via xTaskCreateWithCaps,
 // and self-deletion through it is explicitly supported (idf_additions.c's
 // prvTaskDeleteWithCapsTask()).
-void update_check_task(void*) {
+void update_check_task(void* argument) {
+  auto* requested_epoch = static_cast<uint64_t*>(argument);
+  const uint64_t epoch = *requested_epoch;
+  delete requested_epoch;
   // Pressing this row is the way a person brings a board that is offline onto
-  // the network on purpose, so the check is also an online window: the link
-  // comes up for the check and stays for kOperatorWindowMs, long enough to push
-  // firmware, read the log or install what the check found. The only buttons
-  // involved are the ones that already open the settings menu (BOOT held) and
-  // choose its update row (BOOT).
-  static const connectivity::HoldId window =
-      connectivity::add_hold("operator", connectivity::Need::Online);
-  connectivity::hold_for(window, kOperatorWindowMs);
+  // the network on purpose: the check takes the operator demand at start,
+  // waits (bounded) for the link it just asked for, and releases the demand
+  // on every exit below - completed, no network, or superseded by leaving
+  // the settings menu. Installing what the check found takes its own
+  // demand in the pull task, so nothing needs to linger after the check.
+  acquire_operator_window();
   if (!connectivity::wait_online(30'000)) {
     ESP_LOGW(kTag, "update check: the network did not come up");
+    if (!ota::complete_check(epoch, "No network - check Wi-Fi setup")) {
+      ESP_LOGI(kTag, "update check epoch=%llu superseded",
+               static_cast<unsigned long long>(epoch));
+    }
+  } else if (!ota::read_check(epoch)) {
+    // Cancelled (settings left) or superseded while waiting: release the
+    // demand below without spending a request nobody is waiting for.
+    ESP_LOGI(kTag, "update check epoch=%llu superseded before request",
+             static_cast<unsigned long long>(epoch));
+  } else {
+    const ota::ReleaseInfo release = ota::check_latest_release();
+    ESP_LOGI(kTag, "update check: ok=%d newer=%d version=%s", release.ok,
+             release.update_available, release.version.c_str());
+    if (ota::complete_release_check(epoch, release, true)) {
+      board::lvgl_wake();
+    } else {
+      ESP_LOGI(kTag, "update check epoch=%llu superseded",
+               static_cast<unsigned long long>(epoch));
+    }
   }
-  const ota::ReleaseInfo release = ota::check_latest_release();
-  ESP_LOGI(kTag, "update check: ok=%d newer=%d version=%s", release.ok,
-           release.update_available, release.version.c_str());
-  const bool installable =
-      release.update_available && !release.firmware_url.empty();
-  // Found, not installed. Pulling firmware stays a decision, and making a
-  // check silently reflash the device would mean there was no way to ask "is
-  // there an update?" without getting one. What changes is only that the
-  // answer is now reachable from the board: the row that asked the question
-  // becomes the row that acts on it.
-  if (installable) {
-    set_found_url(release.firmware_url);
-    ESP_LOGW(kTag, "update %s available at %s", release.version.c_str(),
-             release.firmware_url.c_str());
-  }
-  // Notes ride along only when there is an actual decision to help with -
-  // showing them next to "up to date" or an error answers a question nobody
-  // is being asked. release.notes is already ASCII-safe and pre-truncated
-  // (see ota_notes.hpp); this is the one and only place they reach the
-  // panel, through the same ui::set_update_status() the plain message
-  // always used, not through OtaData - see that struct's own comment on why
-  // it stays that way.
-  std::string status = release.message;
-  if (installable && !release.notes.empty()) {
-    status += " - " + release.notes;
-  }
-  ui::set_update_status(status, installable);
+  release_operator_window();
   vTaskDeleteWithCaps(nullptr);
 }
 
@@ -413,53 +428,32 @@ void update_check_task(void*) {
 // wifi_provision like every other snapshot change rather than letting the ota
 // component reach into the UI.
 void show_update_prompt(bool showing, const std::string& peer,
-                        const std::string& version) {
+                        const std::string& version, uint32_t remaining_s,
+                        uint32_t request) {
   app_core::OtaData data;
   if (showing) {
     data.phase = app_core::OtaPhase::AwaitingConfirm;
     data.detail = peer;
     data.version = version;
+    data.confirm_remaining_s = remaining_s;
+    data.confirm_request = request;
   }
   wifi_provision::set_ota(data);
 }
 
-// The settings update row, both halves of it. Called on the LVGL thread, so
-// neither branch may block: each hands off to a task and returns.
-void run_update_action(bool install) {
-  if (install) {
-    const std::string url = take_found_url();
-    if (url.empty()) {
-      // The offer outlived the URL - a reboot, or a second install after the
-      // first consumed it. Re-check rather than reflash something stale.
-      ui::set_update_status("Check again before installing");
-      return;
-    }
-    // The same downloader POST /ota-url runs, feeding the same ota::Session as
-    // a push, so all three routes share one set of header checks, one progress
-    // screen and one rollback path.
-    if (!ota::start_pull(url)) ui::set_update_status("Device busy");
+// HTTPS and JSON parsing use a 16 KiB on-demand PSRAM stack. Carry the
+// full epoch into the task, even though this target has 32-bit pointers.
+void start_update_check(uint64_t epoch) {
+  auto* requested_epoch = new (std::nothrow) uint64_t(epoch);
+  if (requested_epoch != nullptr &&
+      xTaskCreateWithCaps(&update_check_task, "ota_check", 16384,
+                          requested_epoch, tskIDLE_PRIORITY + 1, nullptr,
+                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
     return;
   }
-  // 16384 B: an HTTPS handshake plus a JSON parse, the same shape as
-  // weather_monitor_task, which needed this much for the same reasons. In
-  // PSRAM (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), not internal RAM - see
-  // update_check_task's own comment. This is still created on demand, right
-  // here, at the moment the row is pressed: that used to be the fragile
-  // part (a 16 KiB *internal* request at the worst possible moment for the
-  // heap to grant it); moving it to PSRAM removes the internal-RAM cost
-  // entirely instead of moving it to boot, so on-demand creation stops
-  // being a problem rather than needing to be avoided.
-  if (xTaskCreateWithCaps(&update_check_task, "ota_check", 16384, nullptr,
-                          tskIDLE_PRIORITY + 1, nullptr,
-                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-    ESP_LOGE(kTag,
-             "update check task creation failed: free PSRAM=%u largest "
-             "PSRAM block=%u",
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
-             static_cast<unsigned>(
-                 heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
-    ui::set_update_status("Device busy");
-  }
+  delete requested_epoch;
+  ESP_LOGE(kTag, "update check task creation failed");
+  ota::complete_check(epoch, "Device busy");
 }
 
 // Readings arrive far faster than a history slot. They are averaged here and
@@ -1465,11 +1459,16 @@ extern "C" void app_main() {
   // depending on it and inverting the layering.
   ota::set_progress_handler(&wifi_provision::set_ota);
   ui::set_setup_gesture_handler(&wifi_provision::toggle_setup);
-  ui::set_update_handler(&run_update_action);
+  ui::set_update_check_handler(&start_update_check);
   ui::set_volume_changed_handler(&apply_volume_preset_change);
   // Lets GET /shot answer with what is on the panel right now. No-op in a
-  // release build, where the route does not exist.
+  // release build, where the route does not exist - and there the snapshot
+  // function itself does not exist either (lvgl_port.hpp gates it on
+  // !NDEBUG), so the call has to be gated here too, not just inside
+  // set_screenshot_provider().
+#ifndef NDEBUG
   wifi_provision::set_screenshot_provider(&board::framebuffer_snapshot);
+#endif
   ota::set_confirm_prompt_handler(&show_update_prompt);
   // No wiring call here for audio's tray indicator (there used to be one):
   // audio_init() above already registered it directly with app_core's tray

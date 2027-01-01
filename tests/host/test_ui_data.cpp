@@ -371,6 +371,16 @@ HOST_TEST(settings_layout_fits_and_rows_do_not_overlap) {
   EXPECT_TRUE(layout.status.bottom() <= content.bottom());
 }
 
+// The line that says what the buttons do is a line of text, not a row of dots:
+// it was drawn in the dots' 5 px strip and lost its lower half to the edge of
+// the page. It needs a full text line, and the list above has to leave it one.
+HOST_TEST(settings_leaves_a_whole_line_for_the_button_hints) {
+  const ui::Rect canvas = ui::safe_canvas();
+  const ui::Rect content =
+      ui::content_bounds(canvas, app_core::PageId::Settings);
+  EXPECT_TRUE(content.bottom() + ui::kSetupLineHeight <= canvas.bottom());
+}
+
 // battery_percent_trustworthy() used to live here, gating whether any of
 // the three battery displays printed a number at all. It is gone - the
 // charger's contribution is measured and subtracted upstream now, so there
@@ -392,4 +402,23 @@ HOST_TEST(charging_is_the_samplers_measurement_and_nothing_else) {
   // separate concern from charging; each renderer combines the two itself.
   battery.valid = false;
   EXPECT_TRUE(ui::battery_is_charging(battery));
+}
+
+// The confirm prompt's detail line: who is pushing, and how long the
+// operator has left to answer. Zero remaining is the prompt going away, so
+// it collapses to the peer alone rather than printing a false 0:00.
+HOST_TEST(confirm_countdown_text_shows_peer_and_remaining) {
+  char buf[48];
+  ui::confirm_countdown_text("192.0.2.10", 272, buf, sizeof(buf));
+  EXPECT_TRUE(std::string(buf) == "192.0.2.10 4:32");
+  ui::confirm_countdown_text("192.0.2.10", 65, buf, sizeof(buf));
+  EXPECT_TRUE(std::string(buf) == "192.0.2.10 1:05");
+  ui::confirm_countdown_text("192.0.2.10", 9, buf, sizeof(buf));
+  EXPECT_TRUE(std::string(buf) == "192.0.2.10 0:09");
+  ui::confirm_countdown_text("192.0.2.10", 0, buf, sizeof(buf));
+  EXPECT_TRUE(std::string(buf) == "192.0.2.10");
+  // Bounded buffer: always NUL-terminated, never overruns.
+  char tiny[6];
+  ui::confirm_countdown_text("192.0.2.10", 272, tiny, sizeof(tiny));
+  EXPECT_TRUE(std::string(tiny).size() < sizeof(tiny));
 }

@@ -1,0 +1,274 @@
+name: Release (draft only)
+
+# Manual, maintainer-run draft-release flow. Dispatch it from the
+# default branch of the formal repository
+# (a9650615/esp32-rlcd-standalone - enforced by
+# scripts/verify-release-repository.sh in the verify-tag and
+# release jobs; build is reachable only after verify-tag succeeds
+# in the same run) with the name of a PRE-EXISTING strict vX.Y.Z tag; this
+# workflow never creates, moves, or publishes a tag or release.
+#
+# Trust shape, in three jobs with separate permissions:
+#   verify-tag  contents:read  - resolves the tag on the remote to
+#                                its peeled commit, proves it is in
+#                                the default branch's history and that
+#                                version.txt there matches the tag.
+#                                Runs only code from the dispatch
+#                                (default-branch) checkout.
+#   build       contents:read  - re-proves the tag still peels to the
+#                                pinned SHA, checks out that exact
+#                                commit, runs host tests, a clean
+#                                MinSizeRel build, formal-config and
+#                                asset verification, cross-checks the
+#                                real artifacts with ESP-IDF's own
+#                                esptool/gen_esp32part, re-proves the
+#                                tag again, and uploads the packaged
+#                                assets as a run artifact.
+#   release     contents:write - this job ONLY. Checks out the
+#                                trusted default branch (never the
+#                                tagged tree), re-verifies the
+#                                downloaded artifacts with the
+#                                default-branch scripts, proves the
+#                                formal repository and the complete
+#                                refs/heads/<default> dispatch ref,
+#                                re-proves the peeled tag and that no
+#                                release exists yet immediately before
+#                                creating a DRAFT release, then proves
+#                                the tag still has not moved. If it
+#                                moved after the draft was created,
+#                                the job fails and the unpublished
+#                                draft is left for a maintainer to
+#                                dispose of by hand - nothing here
+#                                deletes or overwrites a release.
+#
+# Race boundary: a movable tag cannot be pinned atomically through
+# the GitHub git and release APIs from a workflow. The repeated
+# peeled-SHA checks narrow the window (verify -> build -> write ->
+# after-create) but cannot close it, and this workflow claims no
+# atomic guarantee. That is why publishing stays a separate human
+# act in the GitHub UI, after the hardware acceptance gate in
+# docs/releases/release-runbook.md, where the maintainer re-verifies
+# the tag's current SHA and the flashed build's hashes before
+# un-drafting. A cancelled or failed run publishes and overwrites
+# nothing: the release job only runs after build succeeds, and its
+# single write creates a draft. Forks are refused.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag, strict vX.Y.Z (e.g. v0.1.57)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tag:
+    name: Verify release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag_sha: ${{ steps.check.outputs.tag_sha }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Refuse forks and non-default dispatch branches
+        id: repo
+        env:
+          IS_FORK: ${{ github.event.repository.fork }}
+        run: scripts/verify-release-repository.sh
+
+      - name: Check strict tag, history, and version.txt at the tag
+        id: check
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          DEFAULT_BRANCH: ${{ steps.repo.outputs.default_branch }}
+        run: scripts/check-release-tag.sh "$RELEASE_TAG" "$DEFAULT_BRANCH"
+
+  build:
+    name: Build and verify tagged commit
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      # Trusted dispatch-branch checkout first, only so the pinned
+      # peeled SHA can be re-proven against the remote before the
+      # tagged tree is checked out below.
+      - uses: actions/checkout@v4
+
+      - name: Confirm the tag still peels to the verified SHA (before build)
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ needs.verify-tag.outputs.tag_sha }}
+        run: scripts/check-tag-unchanged.sh "$RELEASE_TAG" "$EXPECTED_SHA"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag_sha }}
+
+      - name: Confirm version.txt matches the verified tag
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          actual="$(tr -d '[:space:]' < version.txt)"
+          test "$actual" = "$EXPECTED_VERSION"
+
+      - name: Install pinned ESP-IDF
+        run: scripts/bootstrap-idf.sh
+
+      - name: Build and run host tests
+        run: scripts/run-host-tests.sh build-host
+
+      - name: Require a clean tree (no sdkconfig)
+        run: test ! -f sdkconfig
+
+      - name: Build firmware (clean MinSizeRel from tracked defaults)
+        run: scripts/idf.sh -B build-public -DCMAKE_BUILD_TYPE=MinSizeRel build
+
+      - name: Verify the formal (shipped) configuration
+        run: scripts/verify-formal-config.sh build-public
+
+      - name: Package release assets (OTA bin + USB first-flash zip)
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: scripts/package-release-assets.sh build-public "$VERSION" dist
+
+      - name: Verify release assets against descriptor, tag, and hashes
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: scripts/verify-release-assets.sh dist "$VERSION" "$RELEASE_TAG"
+
+      - name: Cross-check real artifacts with ESP-IDF tools
+        run: |
+          scripts/run-with-idf-env.sh python3 -m esptool --chip esp32s3 \
+            image_info build-public/bootloader/bootloader.bin >/dev/null
+          scripts/run-with-idf-env.sh python3 -m esptool --chip esp32s3 \
+            image_info build-public/layout_carousel.bin >/dev/null
+          scripts/run-with-idf-env.sh bash -c \
+            'python3 "$IDF_PATH/components/partition_table/gen_esp32part.py" --flash-size 16MB build-public/partition_table/partition-table.bin >/dev/null'
+
+      - name: Confirm the tag still peels to the verified SHA (after build)
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ needs.verify-tag.outputs.tag_sha }}
+        run: scripts/check-tag-unchanged.sh "$RELEASE_TAG" "$EXPECTED_SHA"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Create draft release from verified artifacts
+    needs: [verify-tag, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # Trusted code only: this checkout is the dispatch (default
+      # branch) ref. The tagged tree is never checked out or executed
+      # in the write job; it contributes artifact bytes, which are
+      # re-verified below before anything is attached.
+      - uses: actions/checkout@v4
+
+      - name: Refuse forks and non-default dispatch branches
+        env:
+          IS_FORK: ${{ github.event.repository.fork }}
+        run: scripts/verify-release-repository.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Re-verify the downloaded artifacts
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: scripts/verify-release-assets.sh release-assets "$VERSION" "$RELEASE_TAG"
+
+      # The last two checks run immediately before the create: the
+      # peeled tag is re-proven against the pinned SHA, and release
+      # absence is proven by one complete REST releases listing
+      # fetched with gh --paginate --slurp (this job's push token
+      # sees drafts; any query failure or malformed listing
+      # refuses - see check-release-absent.sh).
+      # The window between them and the create call cannot be made
+      # atomic; see the race note at the top of this file.
+      - name: Confirm the tag still peels to the verified SHA (before draft create)
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ needs.verify-tag.outputs.tag_sha }}
+        run: scripts/check-tag-unchanged.sh "$RELEASE_TAG" "$EXPECTED_SHA"
+
+      - name: Refuse to overwrite an existing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: scripts/check-release-absent.sh "$RELEASE_TAG"
+
+      - name: Create the draft release with the verified assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          TAG_SHA: ${{ needs.verify-tag.outputs.tag_sha }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Firmware $VERSION (commit $TAG_SHA). Hardware acceptance is pending: this draft must not be published until the gate in docs/releases/release-runbook.md passes on a real board."
+            echo
+            echo "| Asset | SHA-256 |"
+            echo "| --- | --- |"
+            (cd release-assets && sha256sum "layout_carousel-${VERSION}.bin" "layout_carousel-${VERSION}.bin.sha256" "firstflash-${VERSION}.zip" "firstflash-${VERSION}.zip.sha256") \
+              | while read -r sum file; do
+                  # shellcheck disable=SC2016 # literal markdown backticks
+                  printf '| `%s` | `%s` |\n' "$file" "$sum"
+                done
+            echo
+            echo "layout_carousel-${VERSION}.bin is the single OTA app asset; firstflash-${VERSION}.zip holds the four USB first-flash parts with firstflash-manifest.tsv."
+          } >"$notes"
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --title "layout_carousel $VERSION" \
+            --notes-file "$notes" \
+            "release-assets/layout_carousel-${VERSION}.bin" \
+            "release-assets/layout_carousel-${VERSION}.bin.sha256" \
+            "release-assets/firstflash-${VERSION}.zip" \
+            "release-assets/firstflash-${VERSION}.zip.sha256"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json url --jq '"draft release: \(.url)"' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # If the tag moved while the draft was being created, this
+      # fails the job but deliberately leaves the unpublished draft
+      # in place: a maintainer reviews it in the GitHub UI (publish
+      # nothing, delete the draft by hand if it does not match the
+      # verified SHA and hardware evidence). The workflow never
+      # deletes or overwrites a release automatically.
+      - name: Confirm the tag still peels to the verified SHA (after draft create)
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_SHA: ${{ needs.verify-tag.outputs.tag_sha }}
+        run: |
+          scripts/check-tag-unchanged.sh "$RELEASE_TAG" "$EXPECTED_SHA" \
+            || { echo "error: tag $RELEASE_TAG moved after the unpublished draft was created; the draft is left untouched for manual disposition in the GitHub UI - do not publish it" >&2; exit 1; }

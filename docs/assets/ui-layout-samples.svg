@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="380" viewBox="0 0 920 380" role="img" aria-labelledby="title description">
   <title id="title">ESP32-S3-RLCD-4.2 interface layout samples</title>
-  <desc id="description">Monochrome mockups of the default clock page and a Taiwan market page.</desc>
+  <desc id="description">Illustrative monochrome mockups, drawn from the UI layout geometry, of the default clock page and a Taiwan market page. Simulated graphics with sample values only; not a capture or photograph of hardware.</desc>
   <style>
     text { font-family: Arial, Helvetica, sans-serif; font-weight: 700; }
     .page-title { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; font-weight: 700; letter-spacing: 1px; fill: #f5f3e8; }

@@ -62,6 +62,11 @@ void Policy::hold(int hold, Ms until) {
   h.active = true;
 }
 
+void Policy::lapse(int hold, Ms until) {
+  if (hold < 0 || hold >= hold_count_ || !holds_[hold].active) return;
+  holds_[hold].until_ms = std::min(holds_[hold].until_ms, until);
+}
+
 void Policy::release(int hold) {
   if (hold < 0 || hold >= hold_count_) return;
   holds_[hold].active = false;
@@ -72,6 +77,13 @@ bool Policy::held(int hold, Ms now) const {
   if (hold < 0 || hold >= hold_count_) return false;
   const Hold& h = holds_[hold];
   return h.active && h.until_ms > now;
+}
+
+bool Policy::any_held_except(int except, Ms now) const {
+  for (int i = 0; i < hold_count_; ++i) {
+    if (i != except && held(i, now)) return true;
+  }
+  return false;
 }
 
 Policy::Decision Policy::decide(Ms now) const {
@@ -126,6 +138,14 @@ void Policy::link_failed(Ms now) {
 void Policy::link_ok() {
   consecutive_failures_ = 0;
   backoff_until_ms_ = 0;
+}
+
+Ms retry_pause_ms(const Policy::Decision& decision, Ms failed_at,
+                  Ms default_pause_ms) {
+  if (decision.wake_ms == kForever || decision.wake_ms <= failed_at) {
+    return decision.wake_ms == kForever ? default_pause_ms : 0;
+  }
+  return std::min(default_pause_ms, decision.wake_ms - failed_at);
 }
 
 }  // namespace connectivity

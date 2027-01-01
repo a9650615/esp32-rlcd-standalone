@@ -25,7 +25,11 @@ namespace connectivity {
 // in at start(), so that every component that needs a hold can depend on this
 // one without depending on Wi-Fi.
 struct LinkDriver {
-  // Associates and waits for an address. True if the link is up on return.
+  // Brings up the radio mode the current demand needs and waits, bounded,
+  // for readiness. True means that demanded mode is serving (failure-
+  // accounting for the shell) - NOT necessarily that the station holds an
+  // address: AP-only setup serving is up() true with connected() false.
+  // Station-online is always the separate connected() fact.
   bool (*up)(uint32_t timeout_ms);
   void (*down)();
   bool (*connected)();
@@ -71,14 +75,30 @@ esp_err_t start(const LinkDriver& driver);
 //   hold()      - I need the link until I say otherwise.
 //   hold_for()  - I need it for this long; renewing extends, never shortens.
 //   release()   - I no longer need it; harmless if I never did.
+//   lapse_in()  - I am done, but let it go only after this long.
 // hold_for() is what a holder uses when "I no longer need it" might never be
 // said, so that a missed release costs a lapse and not a dead battery.
 void hold(HoldId id);
 void hold_for(HoldId id, uint32_t ms);
+// Holds until an absolute monotonic deadline (the caller's own, already
+// sampled): the expiry is stored as given, never recomputed as
+// now + TTL, so one deadline has exactly one expiry everywhere it is
+// mirrored. Policy semantics still apply: renewing never shortens.
+void hold_until(HoldId id, uint64_t until_ms);
+void lapse_in(HoldId id, uint32_t ms);
 void release(HoldId id);
+// Whether a hold is currently in force (taken and not yet lapsed/released).
+bool hold_active(HoldId id);
+// Whether any hold other than `except` is in force. For the link driver
+// ending its own session (setup expiry): its hold lapsing must not switch
+// the radio off under another operation's demand.
+bool any_other_hold_active(HoldId except);
 
-// Blocks until the link has an address or the timeout passes. Does not bring
-// the link up itself: take a hold first.
+// Blocks until the station holds an address (the driver connected() fact)
+// or the timeout passes. Does not bring the link up itself: take a hold
+// first. Every caller means network-reachable by the station - an OTA
+// pull, an update check, the rollback guard's reachability probe - never
+// "an AP is serving", so an AP-only setup must not satisfy this.
 bool wait_online(uint32_t timeout_ms);
 
 }  // namespace connectivity
